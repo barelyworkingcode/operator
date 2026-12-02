@@ -1,0 +1,592 @@
+package session
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"barelyworkingcode/operator/internal/adapter"
+	"barelyworkingcode/operator/internal/protocol"
+	"barelyworkingcode/operator/internal/serve"
+	"barelyworkingcode/operator/internal/topic"
+)
+
+const (
+	logInputRunes  = 200
+	logResultBytes = 4 << 10
+	logDefaultPage = 200
+	logMaxPage     = 1000
+)
+
+// TopicLogParams are the params of topic.log.
+type TopicLogParams struct {
+	ID    string `json:"id"`
+	After int    `json:"after,omitempty"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+// TopicLogResult is the answer of topic.log. Last is the number of the last line returned, or After when none.
+type TopicLogResult struct {
+	ID    string       `json:"id"`
+	Lines []topic.Line `json:"lines"`
+	Last  int          `json:"last"`
+	More  bool         `json:"more,omitempty"` // lines were left out to fit one frame; ask again after Last
+}
+
+// stateHook is the one call Record.updateLocked makes before it writes a state event. It is nil until a
+// node registers the topic methods, and every hook body returns at once with the setting off.
+var stateHook atomic.Pointer[func(r *Record, ev Event, prev, next Status)]
+
+func (m *Manager) registerTopicLog(srv *serve.Server) {
+	srv.Handle("topic.log", m.topicLog)
+	srv.Handle("topic.record", m.topicRecord)
+	h := func(r *Record, ev Event, prev, next Status) {
+		if ev.Kind == EventTurn {
+			m.logReply(r, ev.Turn)
+			return
+		}
+		if next.State == Busy && prev.State != Busy && !isChiefRecord(r) {
+			replyTopics.Store(r.Dir(), r.Meta().Topic)
+		}
+		m.logState(r, prev, next)
+	}
+	stateHook.Store(&h)
+	m.followReplies()
+}
+
+func (m *Manager) topicLog(_ context.Context, req serve.Request) (any, error) {
+	p := TopicLogParams{Limit: logDefaultPage}
+	if err := json.Unmarshal(req.Params, &p); err != nil || p.ID == "" || p.After < 0 {
+		return nil, badParams(`topic.log params are {"id", "after", "limit"}`)
+	}
+	if p.Limit == 0 {
+		p.Limit = logDefaultPage
+	}
+	if p.Limit < 1 || p.Limit > logMaxPage {
+		return nil, badParams("limit is 1 to %d", logMaxPage)
+	}
+	if _, err := m.topicStore(); err != nil {
+		return nil, err
+	}
+	if p.ID != topic.GeneralID && !topic.ValidID(p.ID) {
+		return nil, noTopic(p.ID)
+	}
+	lines, err := topic.OpenLog(m.stateDir()).Read(p.ID, p.After, p.Limit)
+	if errors.Is(err, topic.ErrNotFound) {
+		return nil, noTopic(p.ID)
+	}
+	if err != nil {
+		return nil, topicFailed(err)
+	}
+	lines, more := fitFrame(lines)
+	res := TopicLogResult{ID: p.ID, Lines: lines, Last: p.After, More: more}
+	if len(lines) > 0 {
+		res.Last = lines[len(lines)-1].N
+	}
+	return res, nil
+}
+
+// fitFrame keeps the leading lines whose encoding fits one frame, and at least one; more says some were left out.
+func fitFrame(lines []topic.Line) ([]topic.Line, bool) {
+	size := FrameHeadroom
+	for i, ln := range lines {
+		b, err := json.Marshal(ln)
+		if err != nil {
+			continue
+		}
+		size += len(b) + 1
+		if size > protocol.MaxFrameBytes && i > 0 {
+			return lines[:i], true
+		}
+	}
+	return lines, false
+}
+
+// appendLog writes one line; a log that cannot be written is logged and never fails the send or the turn.
+func (m *Manager) appendLog(id string, ln topic.Line, session string) {
+	if _, err := topic.OpenLog(m.stateDir()).Append(id, ln); err != nil {
+		m.log(session, "topic.log", "error", "cannot write the topic log", "", err)
+	}
+}
+
+// logMessage is the line of one delivered message, in the topic the node stamped, else General.
+func (m *Manager) logMessage(rec *Record, msg Message, c protocol.Caller, to string) {
+	node := m.nodeName()
+	ln := topic.Line{Kind: "message", Time: time.Now().UTC(), ID: msg.ID, Text: msg.Text, To: to, ToSession: node + "/" + rec.Name()}
+	if to != ChiefAlias {
+		ln.To = ln.ToSession
+	}
+	switch {
+	case c.Carrier == protocol.CarrierTailnet:
+		ln.From = tailnetSender(c)
+		ln.FromSession = ln.From
+	case c.Role == protocol.RoleChief || c.Role == protocol.RoleWorker:
+		ln.FromSession = node + "/" + c.Session
+		ln.From = ln.FromSession
+	default:
+		ln.From = "operator"
+	}
+	m.appendLog(msg.Topic, ln, rec.Name())
+}
+
+// joinTopic binds a worker with no topic to the topic a message to it carries.
+func (m *Manager) joinTopic(rec *Record, id string) {
+	if id == "" || isChiefRecord(rec) || rec.Meta().Topic != "" {
+		return
+	}
+	if err := m.bind(rec, id); err != nil {
+		m.log(rec.Name(), "topic.bind", "error", "cannot bind "+rec.Name()+" to "+id, "", err)
+	}
+}
+
+// chiefTurn is what the node knows of one chief's turn in progress.
+type chiefTurn struct {
+	mu     sync.Mutex
+	turn   topic.Turn
+	noted  bool
+	cursor int64 // byte offset of the journal already handled
+	known  bool  // cursor is set
+}
+
+var chiefTurns sync.Map // record folder -> *chiefTurn
+
+func chiefTurnOf(rec *Record) *chiefTurn {
+	v, _ := chiefTurns.LoadOrStore(rec.Dir(), &chiefTurn{})
+	return v.(*chiefTurn)
+}
+
+// noteChiefInput is Turn.Note for a message that reached a chief. The first one after the node starts also
+// fixes where this chief's journal is already handled, so a turn never logs the calls of an earlier one.
+func (m *Manager) noteChiefInput(rec *Record, id string) {
+	ct := chiefTurnOf(rec)
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if !ct.known {
+		if fi, err := os.Stat(filepath.Join(rec.Dir(), outFile)); err == nil {
+			ct.cursor, ct.known = fi.Size(), true
+		}
+	}
+	ct.turn.Note(id)
+	ct.noted = true
+}
+
+// logState is the hook of a state event: a chief's turn end, a bound worker's start, resume and stop. The
+// record's lock is held, so it reads files and never the record's status.
+func (m *Manager) logState(r *Record, prev, next Status) {
+	if next.State.Ended() && !prev.State.Ended() {
+		m.retainOwnerWait(r)
+	}
+	switch {
+	case prev.State == Busy && (next.State == Idle || next.State == NeedsYou) && isChiefRecord(r):
+		m.logTurn(r)
+	case r.Meta().Topic == "":
+	case next.Reason == "resume" && next.State == Starting:
+		m.logEvent(r, "resume", "resume")
+	case prev.State == Starting && prev.Reason == "start" && next.State != Starting:
+		m.logEvent(r, "start", "start")
+	case next.State.Ended() && !prev.State.Ended() && next.Reason == "stopped":
+		m.logEvent(r, "stop", next.Reason)
+	}
+}
+
+// logEvent is one line for a session bound to a topic.
+func (m *Manager) logEvent(r *Record, event, reason string) {
+	m.appendLog(r.Meta().Topic, topic.Line{Kind: "event", Time: time.Now().UTC(), Session: m.nodeName() + "/" + r.Name(), Event: event, Reason: reason}, r.Name())
+}
+
+// logTurn writes one line for each tool call the chief made in the turn that is ending, into the topic every
+// input of the turn shares, else General. It runs before the session settles, so a wait that returns finds
+// the lines on disk. A turn no send reached (typed in the terminal) logs nothing yet; its calls are logged with
+// the next turn that a send reached.
+func (m *Manager) logTurn(r *Record) {
+	ct := chiefTurnOf(r)
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if !ct.noted || !ct.known {
+		return
+	}
+	a, err := adapterOf(r)
+	if err != nil {
+		m.log(r.Name(), "topic.log", "error", "cannot read the journal of "+r.Name()+" to log its calls", "", err)
+		return
+	}
+	path := filepath.Join(r.Dir(), outFile)
+	if fi, err := os.Stat(path); err == nil && fi.Size() < ct.cursor {
+		ct.cursor = fi.Size()
+		ct.turn.Reset()
+		ct.noted = false
+		return
+	}
+	var lines []offLine
+	var raw [][]byte
+	end, err := eachLine(path, ct.cursor, func(off int64, line []byte) error {
+		cp := bytes.Clone(line)
+		lines = append(lines, offLine{off: off, text: cp})
+		raw = append(raw, cp)
+		return nil
+	})
+	if err != nil {
+		m.log(r.Name(), "topic.log", "error", "cannot read the journal of "+r.Name()+" to log its calls", "", err)
+		return
+	}
+	entries := entriesOf(a, lines, m.nodeName(), r.Dir())
+	id := ct.turn.Topic()
+	session := m.nodeName() + "/" + r.Name()
+	for _, e := range entries {
+		if e.Kind != "tool" || e.Parent != "" {
+			continue
+		}
+		ln := topic.Line{Kind: "tool", Time: time.Now().UTC(), Session: session, Tool: e.Tool, Input: firstLine(e.Text, logInputRunes)}
+		if cr, ok := a.(adapter.CallReader); ok && e.ID != "" {
+			if d, found := cr.Call(raw, e.ID); found {
+				ln.Input = firstLine(d.Input, logInputRunes)
+				ln.Result, ln.Truncated = capBytes(d.Output, logResultBytes)
+				ln.Failed = d.Failed
+			}
+		}
+		m.appendLog(id, ln, r.Name())
+	}
+	ct.cursor = end
+	ct.turn.Reset()
+	ct.noted = false
+}
+
+// capBytes cuts s to at most max bytes on a rune boundary.
+func capBytes(s string, max int) (string, bool) {
+	if len(s) <= max {
+		return s, false
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.ToValidUTF8(s[:cut], ""), true
+}
+
+// TopicRecordParams are the params of topic.record: a message this node's caller sent to a worker on
+// another node, which only that node saw.
+type TopicRecordParams struct {
+	Reply     *TopicReplyRecord `json:"reply,omitempty"`
+	To        string            `json:"to"` // "<node>/<name>", the worker as the caller addressed it
+	MessageID string            `json:"id,omitempty"`
+	Text      string            `json:"text"`
+}
+
+// TopicRecordResult says whether a topic listed the worker and took the line.
+type TopicRecordResult struct {
+	Logged bool   `json:"logged"`
+	Topic  string `json:"topic,omitempty"`
+}
+
+// topicRecord logs a local caller's send to a worker on another node in the open topic that lists the worker,
+// as a send to a local worker is. No such topic: nothing is logged and the answer says so.
+func (m *Manager) topicRecord(_ context.Context, req serve.Request) (any, error) {
+	var p TopicRecordParams
+	if err := json.Unmarshal(req.Params, &p); err != nil || !utf8.Valid(req.Params) {
+		return nil, badParams("invalid topic.record params")
+	}
+	if p.Reply != nil {
+		if p.To != "" || p.MessageID != "" || p.Text != "" {
+			return nil, badParams("reply and send fields are mutually exclusive")
+		}
+		return m.recordReply(req.Caller, *p.Reply, "")
+	}
+	if p.To == "" || strings.TrimSpace(p.Text) == "" {
+		return nil, badParams(`topic.record params are {"to", "id", "text"}`)
+	}
+	c := req.Caller
+	if !localOperatorOrChief(c) {
+		return nil, &protocol.Error{Code: protocol.CodeForbidden, Message: "only the operator or a chief on this node may record a send", Hint: "ask your operator: op ask \"…\""}
+	}
+	s, err := m.topicStore()
+	if err != nil {
+		return nil, err
+	}
+	recs, err := s.List()
+	if err != nil {
+		return nil, topicFailed(err)
+	}
+	var id string // List is oldest first, so the last match is the newest
+	for _, t := range recs {
+		if t.Status != topic.StatusOpen {
+			continue
+		}
+		for _, part := range t.Participants {
+			if part.Session == p.To {
+				id = t.ID
+			}
+		}
+	}
+	if id == "" {
+		return TopicRecordResult{}, nil
+	}
+	ln := topic.Line{Kind: "message", Time: time.Now().UTC(), ID: p.MessageID, Text: p.Text, To: p.To, ToSession: p.To, From: "operator"}
+	if c.Role == protocol.RoleChief {
+		ln.FromSession = m.nodeName() + "/" + c.Session
+		ln.From = ln.FromSession
+	}
+	m.appendLog(id, ln, "")
+	m.touchTopic(s, id, nil)
+	return TopicRecordResult{Logged: true, Topic: id}, nil
+}
+
+// TopicReplyRecord identifies one ordinary completed worker turn. Topic names the topic the sending node
+// bound the worker to; empty on older peers and on the local path.
+type TopicReplyRecord struct {
+	Session string    `json:"session"`
+	GUID    string    `json:"guid"`
+	Turn    int       `json:"turn"`
+	Time    time.Time `json:"time"`
+	Text    string    `json:"text"`
+	Topic   string    `json:"topic,omitempty"`
+}
+
+type topicReplyRecorder interface {
+	RecordTopicReply(context.Context, string, TopicRecordParams) (TopicRecordResult, error)
+}
+
+type pendingTopicReply struct {
+	Node  string           `json:"node"`
+	Reply TopicReplyRecord `json:"reply"`
+}
+
+type pendingTopicReplies struct {
+	Pending []pendingTopicReply `json:"pending"`
+}
+
+// This lock orders reply identity checks and their durable writes, and pending-file replacements.
+// Transport never holds it or a record lock.
+var replyTopics sync.Map
+var topicReplyMu sync.Mutex
+var replyGUID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func (m *Manager) recordReply(c protocol.Caller, p TopicReplyRecord, bound string) (TopicRecordResult, error) {
+	_, offset := p.Time.Zone()
+	if !protocol.ValidSessionName(p.Session) || !replyGUID.MatchString(p.GUID) || p.Turn < 1 || p.Time.IsZero() || offset != 0 || p.Text == "" || len(p.Text) > MaxReplyBytes || !utf8.ValidString(p.Text) {
+		return TopicRecordResult{}, badParams("invalid topic reply session, guid, turn, time or text")
+	}
+	node := m.nodeName()
+	if c.Remote() {
+		if !(c.Privileged() || c.WorkerNode() || c.HostNode()) || c.Node == "" {
+			return TopicRecordResult{}, replyForbidden()
+		}
+		node = c.Node
+	} else if !localOperatorOrChief(c) {
+		return TopicRecordResult{}, replyForbidden()
+	}
+	if p.Topic != "" && !topic.ValidID(p.Topic) {
+		return TopicRecordResult{}, badParams("invalid topic id")
+	}
+	worker, id := node+"/"+p.Session, fmt.Sprintf("reply/%s/%d", p.GUID, p.Turn)
+	s, err := m.topicStore()
+	if err != nil {
+		return TopicRecordResult{}, err
+	}
+	topicReplyMu.Lock()
+	defer topicReplyMu.Unlock()
+	recs, err := s.List()
+	if err != nil {
+		return TopicRecordResult{}, topicFailed(err)
+	}
+	var open, closed string
+	for _, t := range recs {
+		listed := false
+		for _, part := range t.Participants {
+			listed = listed || part.Session == worker
+		}
+		for after := 0; ; {
+			lines, err := topic.OpenLog(m.stateDir()).Read(t.ID, after, logMaxPage)
+			if err != nil {
+				return TopicRecordResult{}, topicFailed(err)
+			}
+			for _, ln := range lines {
+				if ln.FromSession == worker && ln.ID == id {
+					if ln.Text != p.Text {
+						return TopicRecordResult{}, badParams("conflicting reply for %s %s", worker, id)
+					}
+					return TopicRecordResult{Logged: true, Topic: t.ID}, nil
+				}
+			}
+			if len(lines) < logMaxPage {
+				break
+			}
+			after = lines[len(lines)-1].N
+		}
+		if !listed {
+			continue
+		}
+		if t.Status == topic.StatusOpen {
+			open = t.ID
+		} else {
+			closed = t.ID
+		}
+	}
+	target := open
+	if target == "" {
+		target = closed
+	}
+	if bound != "" {
+		for _, t := range recs {
+			if t.ID == bound {
+				for _, part := range t.Participants {
+					if part.Session == worker {
+						target = bound
+					}
+				}
+			}
+		}
+	}
+	if p.Topic != "" {
+		for _, t := range recs {
+			if t.ID == p.Topic {
+				target = p.Topic
+			}
+		}
+	}
+	if target == "" {
+		return TopicRecordResult{}, replyForbidden()
+	}
+	ln := topic.Line{Kind: "message", ID: id, Time: p.Time, From: worker, FromSession: worker, To: "operator", ToSession: "operator", Text: p.Text}
+	if _, err := topic.OpenLog(m.stateDir()).Append(target, ln); err != nil {
+		return TopicRecordResult{}, topicFailed(err)
+	}
+	m.touchTopic(s, target, nil)
+	return TopicRecordResult{Logged: true, Topic: target}, nil
+}
+
+func replyForbidden() error {
+	return &protocol.Error{Code: protocol.CodeForbidden, Message: "reply worker is not a listed participant for this caller"}
+}
+
+func (m *Manager) logReply(r *Record, turn int) {
+	if isChiefRecord(r) {
+		return
+	}
+	meta := r.Meta()
+	bound := meta.Topic
+	if saved, ok := replyTopics.LoadAndDelete(r.Dir()); ok {
+		bound = saved.(string)
+	}
+	if bound == "" && meta.TopicReplyNode == "" {
+		return
+	}
+	a, err := adapterOf(r)
+	var text string
+	if err == nil {
+		text, err = lastReply(r, a)
+	}
+	if err != nil {
+		m.log(r.Name(), "topic.reply", "error", "cannot read completed reply", "", err)
+		return
+	}
+	if text == "" {
+		return
+	}
+	p := TopicReplyRecord{Session: r.Name(), GUID: meta.GUID, Turn: turn, Time: time.Now().UTC(), Text: cutText(text, MaxReplyBytes)}
+	if meta.TopicReplyNode == "" {
+		_, err = m.recordReply(protocol.Caller{Role: protocol.RoleChief, Internal: true}, p, bound)
+	} else {
+		p.Topic = bound
+		topicReplyMu.Lock()
+		path := filepath.Join(r.Dir(), "topic-replies.json")
+		var queue pendingTopicReplies
+		err = readJSON(path, &queue)
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+		if err == nil {
+			queue.Pending = append(queue.Pending, pendingTopicReply{Node: meta.TopicReplyNode, Reply: p})
+			err = writeJSON(path, queue)
+		}
+		topicReplyMu.Unlock()
+	}
+	if err != nil {
+		m.log(r.Name(), "topic.reply", "error", "cannot persist completed reply", "", err)
+	}
+}
+
+func (m *Manager) retryReplies(ctx context.Context) {
+	m.notices.mu.Lock()
+	recorder, ok := m.notices.peers.(topicReplyRecorder)
+	m.notices.mu.Unlock()
+	if !ok {
+		return
+	}
+	m.mu.Lock()
+	records := append([]*Record(nil), m.records...)
+	m.mu.Unlock()
+	for _, r := range records {
+		path := filepath.Join(r.Dir(), "topic-replies.json")
+		topicReplyMu.Lock()
+		var queue pendingTopicReplies
+		err := readJSON(path, &queue)
+		topicReplyMu.Unlock()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			m.log(r.Name(), "topic.reply", "error", "cannot read pending replies", "", err)
+			continue
+		}
+		for _, item := range queue.Pending {
+			result, err := recorder.RecordTopicReply(ctx, item.Node, TopicRecordParams{Reply: &item.Reply})
+			if err != nil && permanentRefusal(err) {
+				m.log(r.Name(), "topic.reply", "error", "pending reply refused by "+item.Node+"; dropped", "", err)
+			} else if err != nil || !result.Logged {
+				m.log(r.Name(), "topic.reply", "error", "pending reply was not acknowledged", "", err)
+				continue
+			}
+			topicReplyMu.Lock()
+			var current pendingTopicReplies
+			err = readJSON(path, &current)
+			if err == nil {
+				kept := current.Pending[:0]
+				for _, p := range current.Pending {
+					if p.Node != item.Node || p.Reply.GUID != item.Reply.GUID || p.Reply.Turn != item.Reply.Turn {
+						kept = append(kept, p)
+					}
+				}
+				current.Pending = kept
+				err = writeJSON(path, current)
+			}
+			topicReplyMu.Unlock()
+			if err != nil {
+				m.log(r.Name(), "topic.reply", "error", "cannot remove acknowledged reply", "", err)
+			}
+		}
+	}
+}
+
+// permanentRefusal reports an answer the receiver will give again on every retry.
+func permanentRefusal(err error) bool {
+	var pe *protocol.Error
+	return errors.As(err, &pe) && (pe.Code == protocol.CodeForbidden || pe.Code == protocol.CodeBadParams)
+}
+
+// followReplies asks the scheduler for a replies run each time a reply is queued, until the manager closes.
+func (m *Manager) followReplies() {
+	w := m.feed.follow()
+	stop := m.stopSignal()
+	go func() {
+		defer w.close()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-w.wake():
+				w.take()
+				m.wakeJob("replies")
+			}
+		}
+	}()
+}

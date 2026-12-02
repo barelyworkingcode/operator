@@ -1,0 +1,373 @@
+#!/usr/bin/env -S python3 -I
+"""pick-tool <role> [--size S|M|L] [--hard] [--allow-api] [--cross <tool>] [--explain] [--no-record]
+
+Prints one line "<tool> [--config <c>] <model> <effort>" (a models.md tool "pi:<c>" prints "pi --config <c>") for a worker start, from the
+entries for <role> in models.md (the folder above this script). Entries whose pool is over its threshold are skipped; of the rest the pool with the most headroom wins (pace line minus used, less 5 per start of that pool in the last 10 minutes; rank breaks ties). Every entry over: prints "HOLD <reason>" and exits 3.
+Reads quota with bin/quota-check (claude, codex) and `agy -p /usage` (agy Gemini and 3p pools, cached 5 minutes in .agy-usage.json; op usage is the fallback). All local, zero tokens. Never reads a key file.
+Exit: 0 picked, 2 usage or bad models.md, 3 hold.
+The role picks the list of entries; --size keeps only the entries whose sizes column in models.md includes it (most serve SML, so size rarely changes the pick).
+--hard is --size L. No size means M.
+pick-tool --table prints the allowed week usage at several hours-left values.
+Reset times are read in this host's time zone, as quota-check prints them.
+Env: QUOTA_CHECK overrides the quota-check path and USAGE_JSON a file in place of agy and op usage --json (dry runs).
+"""
+import datetime, json, os, re, subprocess, sys
+
+os.environ["PATH"] = os.path.expanduser("~/.local/bin") + os.pathsep + os.environ.get("PATH", "")  # agy, codex live here
+HERE = os.path.dirname(os.path.realpath(__file__))
+MODELS = os.path.join(HERE, "..", "models.md")
+QUOTA = os.environ.get("QUOTA_CHECK", os.path.join(HERE, "quota-check"))
+TZ = datetime.datetime.now().astimezone().tzinfo
+POOL = {"claude": "claude", "codex": "codex", "agy": "agy"}
+ALIAS = {"watch-tests": "run-tests"}
+
+
+def tool_arg(t):
+    return "pi --config " + t.split(":", 1)[1] if t.startswith("pi:") else t
+
+
+def note(msg):
+    print(f"pick-tool: {msg}", file=sys.stderr)
+
+
+def die(code, msg):
+    print(msg) if code == 3 else note(msg)
+    sys.exit(code)
+
+
+def load_models():
+    try:
+        text = open(MODELS).read()
+    except OSError as e:
+        die(2, f"cannot read models.md: {e}")
+    conf = dict(re.findall(r"^([a-z0-9_]+):\s*(\S+)\s*$", text, re.M))
+    rows = []
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 7 and cells[1].isdigit():
+            rows.append(dict(zip(["role", "rank", "tool", "model", "effort", "sizes", "burn"], cells)))
+    for k in ("codex_hold_5h", "codex_hold_week", "claude_week_target", "claude_hold_5h"):
+        if k not in conf:
+            die(2, f"models.md lacks the threshold line '{k}:'")
+    return conf, rows
+
+
+_Q = None
+
+
+def quota(arg):
+    """Returns (pct, reset_text) for week, 5h, codex or codex5h, or None. One quota-check call where it can."""
+    global _Q
+    if _Q is None:
+        _Q = {}
+        try:
+            out = subprocess.run([QUOTA, "all"], capture_output=True, text=True, timeout=180).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = ""
+        for k, v in re.findall(r"^(week|5h|codex|codex5h): (.*)$", out, re.M):
+            _Q[k] = v.strip()
+    if arg not in _Q and arg in ("codex", "codex5h"):  # "all" stops early when claude is unreadable
+        try:
+            _Q[arg] = subprocess.run([QUOTA, arg], capture_output=True, text=True, timeout=60).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            _Q[arg] = ""
+    m = re.match(r"(\d+)\s+(.*)", _Q.get(arg, ""))
+    return (int(m.group(1)), m.group(2)) if m else None
+
+
+def parse_reset(text):
+    m = re.match(r"([A-Z][a-z]{2}) (\d+) at (\d+)(?::(\d+))?(am|pm)", text or "")
+    if not m:
+        return None
+    mon, day, hr, mi, ap = m.groups()
+    now = datetime.datetime.now(TZ)
+    hr = int(hr) % 12 + (12 if ap == "pm" else 0)
+    t = datetime.datetime.strptime(f"{mon} {day} {now.year}", "%b %d %Y").replace(hour=hr, minute=int(mi or 0), tzinfo=TZ)
+    if t < now - datetime.timedelta(days=1):  # reset in January seen from December
+        t = t.replace(year=now.year + 1)
+    return t
+
+
+WEEK = 7 * 86400
+
+
+def hours_left(reset_dt):
+    return min(168.0, max(0.0, (reset_dt - datetime.datetime.now(TZ)).total_seconds() / 3600))
+
+
+def allowed_at(cap, daily, h):
+    """Soft line: used may reach this many points with h hours left. daily at 168 h, the cap at 0 h, straight between."""
+    return cap - (cap - min(daily, cap)) * h / 168.0
+
+
+def line_of(cap, reset_dt):
+    """Old pace line, for pools without a daily allowance: cap times the elapsed share of the 7-day window (at least one day)."""
+    if reset_dt is None:
+        return float(cap)
+    left = (reset_dt - datetime.datetime.now(TZ)).total_seconds()
+    elapsed = min(1.0, max(1 / 7, 1 - left / WEEK))
+    return float(cap) * elapsed
+
+
+def pool_result(name, week, week_cap, week_reset, five, five_hold, five_reset, daily=None):
+    """One pool's verdict: held reason or None, and a score (line minus used, in points; higher goes first).
+    With daily set, the line is allowed_at(cap, daily, hours to reset) and used above it holds the pool."""
+    if five is not None and five > five_hold:
+        return {"held": f"{name} 5h at {five:.0f}% > {five_hold:.0f}%, resets {five_reset}"}
+    if week is None:
+        return {"held": None, "score": 0.0, "why": f"{name} week unreadable"}
+    if week > week_cap:
+        return {"held": f"{name} week at {week:.0f}% > cap {week_cap:.0f}%, resets {week_reset}"}
+    dt = week_reset if isinstance(week_reset, datetime.datetime) else None
+    if daily is not None and dt is not None:
+        h = hours_left(dt)
+        line = allowed_at(week_cap, daily, h)
+        if week > line:
+            return {"held": f"{name} week at {week:.0f}% > daily line {line:.0f}% ({h:.0f} h to reset, cap {week_cap:.0f}%, allowance {daily:.0f}), resets {week_reset.strftime('%b %d %H:%M')}"}
+        return {"held": None, "score": line - week, "why": f"{name} week {week:.0f}% vs line {line:.0f}% ({h:.0f} h left, cap {week_cap:.0f}%)"}
+    line = line_of(week_cap, dt)
+    return {"held": None, "score": line - week, "why": f"{name} week {week:.0f}% vs pace {line:.0f}% (cap {week_cap:.0f}%)"}
+
+
+def daily_of(conf, key):
+    v = conf.get(key + "_daily_allow")
+    return float(v) if v is not None else None
+
+
+def claude_state(conf):
+    week, five = quota("week"), quota("5h")
+    if week is None or five is None:
+        note("claude quota unreadable; treating claude as usable")
+        return None
+    reset = parse_reset(week[1])
+    return pool_result("claude", week[0], float(conf["claude_week_target"]), reset if reset else week[1], five[0], float(conf["claude_hold_5h"]), five[1], daily_of(conf, "claude"))
+
+
+AGY_CACHE = os.path.join(HERE, "..", ".agy-usage.json")
+AGY_TTL = 300
+AGY_POOL = {"gemini": "Gemini Models", "3p": "Claude and GPT models"}
+
+
+def agy_usage():
+    """{pool: {"5h": {used, resets_at}, "weekly": {...}}} from `agy -p /usage` (local, zero tokens), cached AGY_TTL seconds; None when agy fails.
+    Lines: <label> TAB <Weekly|Five Hour> Limit Remaining TAB <N>%|disabled TAB <UTC time>. used = 100 - remaining; a disabled window is left out."""
+    now = datetime.datetime.now().timestamp()
+    try:
+        c = json.load(open(AGY_CACHE))
+        if now - c["at"] < AGY_TTL:
+            return c["data"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        out = subprocess.run(["agy", "-p", "/usage"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    data = {}
+    for line in out.splitlines():
+        cells = [x.strip() for x in line.split("\t")]
+        if len(cells) < 3:
+            continue
+        pool = next((k for k, v in AGY_POOL.items() if cells[0] == v), None)
+        kind = "weekly" if cells[1].startswith("Weekly") else "5h" if cells[1].startswith("Five Hour") else None
+        m = re.match(r"(\d+)%$", cells[2])
+        if not pool or not kind:
+            continue
+        w = data.setdefault(pool, {})
+        if m and len(cells) > 3:
+            try:
+                reset = datetime.datetime.fromisoformat(cells[3].replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            w[kind] = {"used": 100 - int(m.group(1)), "resets_at": reset}
+    if not any("weekly" in w for w in data.values()):
+        return None
+    try:
+        json.dump({"at": now, "data": data}, open(AGY_CACHE, "w"))
+    except OSError:
+        pass
+    return data
+
+
+def usage_windows(prefix):
+    f = os.environ.get("USAGE_JSON")  # dry runs: a file in place of agy -p /usage and op usage --json
+    if not f:
+        d = agy_usage()
+        if d is not None and prefix in d:
+            w = d[prefix]
+            return (w.get("5h"), w.get("weekly"))
+    try:
+        out = open(f).read() if f else subprocess.run(["op", "usage", "--json"], capture_output=True, text=True, timeout=60, check=True).stdout
+        tools = json.loads(out)["tools"]
+        win = {w["name"]: w for t in tools if t["tool"] == "agy" for w in t["windows"]}
+        five, week = win.get(prefix + "-5h"), win.get(prefix + "-weekly")
+        return (five, week) if five is not None or week is not None else None
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return None
+
+
+def usage_state(conf, label, prefix, key):
+    w = usage_windows(prefix)
+    if w is None:
+        note(f"{label} quota unreadable (op usage); treating it as usable")
+        return None
+    five, week = w
+    def at(x):
+        r = x.get("resets_at") if x is not None else None
+        return datetime.datetime.fromtimestamp(r, TZ) if r else None
+    wr, fr = at(week), at(five)
+    return pool_result(label, week["used"] if week is not None else None, float(conf.get(key + "_hold_week", 75)), wr if wr else "later",
+                       five["used"] if five is not None else None, float(conf.get(key + "_hold_5h", 65)), fr.strftime("%b %d %H:%M") if fr else "later", daily_of(conf, key))
+
+
+def agy_state(conf):
+    return usage_state(conf, "agy gemini", "gemini", "agy")
+
+
+def agy3p_state(conf):
+    return usage_state(conf, "agy 3p", "3p", "agy3p")
+
+
+def codex_state(conf):
+    five, week = quota("codex5h"), quota("codex")
+    if five is None:
+        note("codex 5h quota unreadable; treating codex as usable")
+    reset = parse_reset(week[1]) if week else None
+    return pool_result("codex", week[0] if week else None, float(conf["codex_hold_week"]), reset if reset else (week[1] if week else ""),
+                       five[0] if five else None, float(conf["codex_hold_5h"]), five[1] if five else "")
+
+
+RECENT = os.path.join(HERE, "..", ".pick-recent.json")
+
+
+def recent_picks():
+    """Starts per pool in the last 10 minutes, so parallel starts spread out."""
+    try:
+        data = json.load(open(RECENT))
+    except (OSError, ValueError):
+        return {}
+    cut = datetime.datetime.now().timestamp() - 600
+    out = {}
+    for pool, stamps in data.items():
+        out[pool] = sum(1 for s in stamps if s > cut)
+    return out
+
+
+def record_pick(pool):
+    now = datetime.datetime.now().timestamp()
+    try:
+        data = json.load(open(RECENT))
+    except (OSError, ValueError):
+        data = {}
+    data[pool] = [s for s in data.get(pool, []) if s > now - 600] + [now]
+    try:
+        json.dump(data, open(RECENT, "w"))
+    except OSError:
+        note("could not record this pick")
+
+
+def sync_agent_rules():
+    """Keep the shared rules in agents/*/agent.md equal to their sources before any worker start."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync-agent-rules")
+    try:
+        subprocess.run([script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        note("sync-agent-rules did not run; the rules in agents/*/agent.md may be stale")
+
+
+def print_table(conf):
+    print("hours_left  " + "  ".join(k.ljust(6) for k in ("claude", "agy")))
+    for h in (168, 144, 120, 96, 72, 48, 24, 12, 6, 0):
+        print(f"{h:>10}  " + "  ".join(f"{allowed_at(float(conf[c]), float(conf[k + '_daily_allow']), h):>5.1f}%" for k, c in (("claude", "claude_week_target"), ("agy", "agy_hold_week"))))
+
+
+def main(argv):
+    if argv[:1] == ["--table"]:
+        print_table(load_models()[0]); return 0
+    sync_agent_rules()
+    role, size, allow_api, cross = None, None, False, None
+    explain, record = False, True
+    it = iter(argv)
+    for a in it:
+        if a == "--size":
+            size = next(it, "").upper()
+        elif a == "--hard":
+            size = "L"
+        elif a == "--cross":
+            cross = next(it, "")
+        elif a == "--allow-api":
+            allow_api = True
+        elif a == "--explain":
+            explain = True
+        elif a == "--no-record":
+            record = False
+        elif a in ("-h", "--help"):
+            print(__doc__.strip()); return 0
+        elif role is None:
+            role = a
+        else:
+            die(2, f"unexpected argument '{a}'")
+    if not role or (size and size not in ("S", "M", "L")):
+        die(2, "usage: pick-tool <role> [--size S|M|L] [--hard] [--allow-api] [--cross <tool>]")
+    size = size or "M"
+    role = ALIAS.get(role, role)
+    conf, rows = load_models()
+    entries = sorted((r for r in rows if r["role"] == role), key=lambda r: int(r["rank"]))
+    if not entries:
+        die(2, f"no role '{role}' in models.md; roles: {' '.join(sorted({r['role'] for r in rows}))}")
+    checks = {"claude": claude_state, "codex": codex_state, "agy": agy_state, "agy3p": agy3p_state}
+    cache, reasons = {}, []
+    if role == "review" and not cross:
+        note("review without --cross: the reviewer should come from the other family than the planner; pass --cross <planner tool>")
+    if cross:
+        other = [e for e in entries if e["tool"].split(":")[0] != cross.split(":")[0]]
+        if other:
+            entries = other + [e for e in entries if e not in other]
+            note(f"cross-check: skipping {cross} rows first")
+    recent = recent_picks()
+    cands, order = [], 0
+    for e in entries:
+        order += 1
+        if size not in e["sizes"]:
+            continue
+        pool = "api" if e["tool"].startswith("pi:") else POOL.get(e["tool"])
+        if pool == "agy" and e["model"].startswith("claude-"):
+            pool = "agy3p"  # Claude models through agy draw on the third-party pool
+        if pool is None:
+            note(f"unknown tool '{e['tool']}' in models.md; skipped"); continue
+        if pool == "api":
+            if not allow_api:
+                continue
+            cands.append((e, pool, None, order))
+            continue
+        if pool not in cache:
+            cache[pool] = checks[pool](conf)
+        st = cache[pool]
+        if st is None:
+            cands.append((e, pool, {"held": None, "score": 0.0, "why": f"{pool} quota unreadable"}, order))
+        elif st["held"] is None:
+            cands.append((e, pool, st, order))
+        else:
+            reasons.append(st["held"])
+    usable = [c for c in cands if c[1] != "api"]
+    if usable:
+        # Balance on headroom: pace line minus used, less 5 points per start of this pool in the last 10 minutes.
+        def score(c):
+            return c[2]["score"] - 5 * recent.get(c[1], 0)
+        best = sorted(usable, key=lambda c: (-score(c), c[3]))
+        if explain:
+            for c in best:
+                note(f"candidate {c[0]['tool']} {c[0]['model']}: score {score(c):.1f} ({c[2]['why']}; {recent.get(c[1], 0)} recent)")
+        e, pool, st, _ = best[0]
+        note(f"picked {e['tool']} {e['model']}: {st['why']}")
+        if record:
+            record_pick(pool)
+        print(f"{tool_arg(e['tool'])} {e['model']} {e['effort']}"); return 0
+    for e, pool, _, _ in cands:
+        if pool == "api":
+            note(f"{tool_arg(e['tool'])} is billed per token with no readable quota")
+            print(f"{tool_arg(e['tool'])} {e['model']} {e['effort']}"); return 0
+    die(3, "HOLD " + ("; ".join(dict.fromkeys(reasons)) or f"no entry for {role} size {size}"))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

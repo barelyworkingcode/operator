@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Writes the shared worker rules (workflows/worker-rules.md + rules-tests.md) into every worker agent's
+# agent.md, below the role text, between two marker lines. Only agent.md's body reaches a worker's prompt on
+# every harness, so the rules live there, not in a separate file. The role text above the marker is never touched.
+# The copy drops "<!-- maint:" comment lines and "(owner ...)" or "(<repo>#N)" tags; the sources keep them.
+# Usage: sync-agent-rules [--help]. The chief folder is $CHIEF_DIR, else the folder above this script.
+set -euo pipefail
+case "${1:-}" in
+  -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  "") ;;
+  *) echo "usage: sync-agent-rules [--help]" >&2; exit 2 ;;
+esac
+chief="${CHIEF_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+src="$chief/workflows/worker-rules.md"
+tests="$chief/rules-tests.md"
+begin='<!-- shared worker rules: generated, do not edit below -->'
+end='<!-- end rules -->'
+for f in "$src" "$tests"; do [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }; done
+ship() { grep -v '^<!-- maint:' "$1" | sed -E 's/ \((owner|[A-Za-z0-9_.-]+#[0-9]+)[^)]*\)//g'; }
+# Test-rule sections each role gets: the "## " headings of rules-tests.md, matched by prefix. all = every section.
+sections() {
+  case "$1" in
+    reviewer) echo all ;;
+    dev) echo 'Pick limit|Full runs|One red|Where tests run' ;;
+    test-writer) echo 'Test each|Happy path|Extend before|Browser|Where tests run' ;;
+    test-runner) echo 'Pick limit|Full runs|One red|Browser|Where tests run' ;;
+    planner) echo 'Test each|Happy path|Extend before' ;;
+    integrator) echo 'Full runs|One red' ;;
+    *) echo all ;;
+  esac
+}
+pick() { # $1 file, $2 section list: keep the "# " title and the chosen "## " sections
+  awk -v want="$2" 'BEGIN { n = split(want, w, "|") }
+    /^## / { keep = (want == "all"); for (i = 1; i <= n; i++) if (index(substr($0, 4), w[i]) == 1) keep = 1 }
+    /^# / { keep = 1 }
+    keep' "$1"
+}
+for dir in "$chief"/agents/*/; do
+  f="$dir/agent.md"
+  [ -f "$f" ] || continue
+  role=$(basename "$dir")
+  [ "$role" = pm ] && continue   # the PM is not a worker; it reads rules-tests.md itself
+  awk '/^<!-- (rules: generated|shared worker rules: generated)/ { exit } { print }' "$f" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' > "$f.tmp"
+  {
+    printf '\n%s\n\n' "$begin"
+    ship "$src"
+    printf '\n'; pick "$tests" "$(sections "$role")" > "$f.tests"; ship "$f.tests"; rm -f "$f.tests"
+    printf '%s\n' "$end"
+  } >> "$f.tmp"
+  mv "$f.tmp" "$f"
+  echo "synced $role"
+done

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>operator</title>
+<style>body{font:16px system-ui;max-width:28rem;margin:4rem auto;padding:0 1rem}button{font:inherit;padding:.6rem 1.2rem}#msg{margin-top:1.5rem}.ok{color:#176f2c}.bad{color:#b3261e}</style>
+<h1 id="h"></h1>
+<p id="lead"></p>
+<button id="go"></button>
+<p id="msg" role="status"></p>
+<script>
+const mode = "__MODE__";
+const isGet = mode === "login" || mode === "release_grant";
+const isGrant = mode === "release_grant";
+document.getElementById("h").textContent = isGrant ? "Approve release grant" : (isGet ? "Log in" : "Enrol a passkey");
+document.getElementById("lead").textContent = isGrant ? "Tap the button, then use your passkey to sign a 12-hour standing grant for op release add (up to 6 clean origin/main releases)." : (isGet ? "Tap the button, then use your passkey." : "Tap the button, then use this device to create the passkey.");
+document.getElementById("go").textContent = isGrant ? "Sign with passkey" : (isGet ? "Use passkey" : "Create passkey");
+const msg = document.getElementById("msg"), go = document.getElementById("go");
+const say = (t, cls) => { msg.textContent = t; msg.className = cls || ""; };
+const enc = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const dec = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+const post = async (path, body) => {
+  const r = await fetch(location.pathname + path, {method: "POST", body: body && JSON.stringify(body)});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || "the node refused (" + r.status + ")");
+  return j;
+};
+go.onclick = async () => {
+  go.disabled = true;
+  say("Waiting for your device...");
+  try {
+    const o = await post("/options");
+    if (isGet) {
+      const a = await navigator.credentials.get({publicKey: {
+        challenge: dec(o.challenge), rpId: o.rpId, userVerification: "preferred",
+        allowCredentials: o.allowCredentials.map(c => ({type: c.type, id: dec(c.id)})),
+      }});
+      await post("/finish", {
+        id: a.id, clientDataJSON: enc(a.response.clientDataJSON), authenticatorData: enc(a.response.authenticatorData),
+        signature: enc(a.response.signature), algorithm: -7,
+      });
+      say(isGrant ? "Done. The release grant is active. You can close this tab." : "Done. You are logged in. You can close this tab.", "ok");
+      return;
+    }
+    const cred = await navigator.credentials.create({publicKey: {
+      challenge: dec(o.challenge), rp: {id: o.rpId, name: "operator"},
+      user: {id: dec(o.user.id), name: o.user.name, displayName: o.user.displayName},
+      pubKeyCredParams: o.algs.map(alg => ({type: "public-key", alg})),
+      authenticatorSelection: {residentKey: "preferred", userVerification: "preferred"},
+      attestation: "none",
+    }});
+    const res = cred.response;
+    await post("/finish", {
+      id: cred.id, clientDataJSON: enc(res.clientDataJSON), authenticatorData: enc(res.getAuthenticatorData()),
+      publicKey: enc(res.getPublicKey()), algorithm: res.getPublicKeyAlgorithm(),
+    });
+    say("Done. The passkey is enrolled. You can close this tab.", "ok");
+  } catch (e) {
+    say("Failed: " + e.message + ". Run " + (isGrant ? "op owner approve --release-grant" : (isGet ? "op owner login" : "op owner login --enroll")) + " again.", "bad");
+  }
+};
+</script>
+</html>

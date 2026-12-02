@@ -1,0 +1,18 @@
+markdown-it 15.0.3 (MIT)
+https://registry.npmjs.org/markdown-it/-/markdown-it-15.0.3.tgz
+tarball integrity (registry dist.integrity): sha512-+Az7Ojz3iRGu8KYMvJ6xVhvrxP3eE+vEtJX75Ow88XBpcQNV/0lGX5ZynIIBftREo4DC2jsveAMDaeltmm8QvQ==
+dist/browser/markdown-it.umd.min.js from the tarball, copied unedited.
+
+DOMPurify 3.4.17 (MPL-2.0 OR Apache-2.0; we take Apache-2.0)
+https://registry.npmjs.org/dompurify/-/dompurify-3.4.17.tgz
+tarball integrity (registry dist.integrity): sha512-B/pSlYVHQ58kqISD/yDjuJ1yfzI34m1gF4lAod2bwSRhiN4K5Cl3H8Af7hqB2PmTL911tdEudnnXn5FnhRoz0w==
+dist/purify.min.js from the tarball, copied unedited.
+
+The source-map comment at the end of each script names a .map file that is not vendored and is not served.
+markdown-it's browser bundle also contains its dependencies, which are MIT (linkify-it, mdurl, punycode.js, uc.micro) and BSD-2-Clause (entities). LICENSE-markdown-it is the package's own MIT text, copied from the tarball.
+
+sha256 of the files here:
+391f2aa638e75e6c7859d0a5c5650ef0956722a45998f17e05b83bc655778e1e  markdown-it.umd.min.js
+cd37898f9782adf54820c413191b5691803f0f137c799d6edcfd38523b4c2c31  purify.min.js
+792c48c5a849a15fdf9e37e8bcf9e6d1dd13b32b46c642a748a0a46a9919d473  LICENSE-markdown-it
+cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  LICENSE-dompurify

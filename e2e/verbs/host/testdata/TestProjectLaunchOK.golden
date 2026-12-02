@@ -1,0 +1,4 @@
+docker create --name <host> --init --pull never --label com.barelyworkingcode.op.node-id=<hex> --label com.barelyworkingcode.op.project=<project> --cap-drop ALL --security-opt no-new-privileges --pids-limit 1024 --env OP_HOST_KEY_SHA256=<hex> --mount type=bind,source=<dir>,target=/work op-<tmpl>:<hex> /usr/local/bin/op node up --foreground --end-with-session 10s
+docker start -- <host>
+docker exec --interactive --user dev --workdir /work <host> sh -c exec /usr/local/bin/op node pipe --attach
+docker rm --force -v -- <host>

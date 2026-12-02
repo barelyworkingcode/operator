@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# quota-check [week|5h|codex|codex5h|all]: prints "<pct> <reset>" for one usage window, for example
+# "85 Oct 31 at 5pm (PST)", in this host's time zone. Exit 1 when the window cannot be read.
+#   week (default)  Claude, the all-models week        5h       Claude, the five-hour session
+#   codex           Codex, the weekly window            codex5h  Codex, the five-hour window
+#   all             every window, one labeled line each ("week: ...", "5h: ...", "codex: ...", "codex5h: ...")
+# Claude's windows come from `op usage --json`; Codex's from `codex app-server` (account/rateLimits/read).
+# Both are local reads: zero tokens, and no credential is printed.
+set -uo pipefail
+case "${1:-week}" in
+  -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  week|5h|codex|codex5h|all) which=${1:-week} ;;
+  *) echo "usage: quota-check [week|5h|codex|codex5h|all]" >&2; exit 2 ;;
+esac
+
+# fmt(epoch seconds) in Python: "<Mon> <day> at <h>[:<mm>]<am|pm> (<zone>)", local time.
+FMT='
+import datetime
+def fmt(ts):
+    t = datetime.datetime.fromtimestamp(ts).astimezone()
+    h = t.strftime("%I").lstrip("0") + (t.strftime(":%M") if t.minute else "") + t.strftime("%p").lower()
+    return f"{t:%b} {t.day} at {h} ({t.tzname()})"
+'
+
+codex_read() {
+  timeout 30 python3 -I -c "$FMT"'
+import subprocess, json, sys
+which = sys.argv[1]
+p = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def send(o):
+    p.stdin.write(json.dumps(o) + "\n"); p.stdin.flush()
+send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "quota-check", "version": "1"}}})
+res = None
+for line in p.stdout:
+    m = json.loads(line)
+    if m.get("id") == 1:
+        send({"method": "initialized"}); send({"id": 2, "method": "account/rateLimits/read"})
+    elif m.get("id") == 2:
+        res = m.get("result"); break
+p.kill()
+if not res:
+    sys.exit(1)
+rl = res["rateLimits"]
+# Windows are told apart by duration, not by their primary or secondary position.
+by = {w["windowDurationMins"]: w for w in (rl.get("primary"), rl.get("secondary")) if w}
+wk = by.get(10080) or max(by.values(), key=lambda w: w["windowDurationMins"])
+sh = by.get(300) or min(by.values(), key=lambda w: w["windowDurationMins"])
+w = wk if which == "codex" else sh
+print(str(round(w["usedPercent"])) + " " + fmt(w["resetsAt"]))
+' "$1" 2>/dev/null
+}
+
+claude_read() {
+  op usage --json 2>/dev/null | python3 -I -c "$FMT"'
+import sys, json
+which = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+name = {"week": "seven_day", "5h": "five_hour"}[which]
+for tool in d.get("tools", []):
+    if tool.get("tool") != "claude":
+        continue
+    for w in tool.get("windows", []):
+        if w.get("name") == name:
+            print(str(round(w["used"])) + " " + fmt(w["resets_at"])); sys.exit(0)
+sys.exit(1)
+' "$1"
+}
+
+read_one() {
+  case $1 in
+    codex|codex5h) codex_read "$1" ;;
+    *) claude_read "$1" ;;
+  esac
+}
+
+if [ "$which" = all ]; then
+  ok=0
+  for k in week 5h codex codex5h; do
+    if v=$(read_one "$k") && [ -n "$v" ]; then echo "$k: $v"; ok=1; fi
+  done
+  [ "$ok" = 1 ] || { echo "quota-check: could not read usage" >&2; exit 1; }
+  exit 0
+fi
+if v=$(read_one "$which") && [ -n "$v" ]; then echo "$v"; exit 0; fi
+echo "quota-check: could not read usage ($which)" >&2
+exit 1

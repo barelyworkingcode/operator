@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""merge-check: decide whether a PR may merge, and what its run report must carry (workflows/binding-github.md, Merge). Contract: CONTRACT.md."""
+
+import argparse
+import fnmatch
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any, Optional
+
+PASS, FAIL, REPORT, NA = "PASS", "FAIL", "REPORT", "NA"
+GATES, SECRETS = "2. The gates themselves", "3. Secrets"
+TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+PR_FIELDS = "number,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,body,author,comments,closingIssuesReferences"
+PR_FILE_CAP, COMPARE_FILE_CAP, MAX_FINDINGS = 3000, 300, 20
+GH_RETRY_DELAYS = (1, 2, 4)  # seconds before each retry of a gh call that failed with HTTP 5xx
+HTTP_5XX = re.compile(r"HTTP 5\d\d")
+
+EPIC_REF = re.compile(r"^epic/(\d+)-")
+SYNC_REF = re.compile(r"^sync/(\d+)-")
+CLOSING_LINE = re.compile(r"(?im)^[ \t]*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]+(?:([\w.-]+/[\w.-]+))?#(\d+)[ \t]*$")
+EVIDENCE_KEYS = ["Trivial", "Review", "Red on main", "Real-app check", "Journey", "Harness weakening",
+                 "Main harness vs head", "Break-and-restore", "Weakening reviewed", "Verified", "Main delta", "Criteria"]
+EVIDENCE_LINE = re.compile(r"^(?:\*\*)?(" + "|".join(map(re.escape, EVIDENCE_KEYS)) + r")(?:\*\*)?:(?:\*\*)?(.*)$",
+                           re.IGNORECASE)
+CONVENTION = {
+    "harness": re.compile(r"\*\*verify harness\*\*\s+is\s+`([^`]+)`"),
+    "feature_map": re.compile(r"\*\*feature map\*\*\s+is\s+\[?\s*`([^`]+)`"),
+}
+BACKTICKED = re.compile(r"`([^`\n]+)`")
+BULLET = re.compile(r"^\s*(?:[-*]|\d+\.)\s+(?:\[[ xX]\]\s+)?(.*\S)\s*$")
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+ROW_ID = re.compile(r"^[A-Z]+[0-9][0-9a-z]*\.[0-9]+$")
+TEST_FILE = {"js": re.compile(r"\.(?:spec|test)\.[cm]?[jt]sx?$"), "go": re.compile(r"_test\.go$"),
+             "py": re.compile(r"^(?:test_.*|.*_test)\.py$")}
+TEST_NAME = {
+    "js": re.compile(r"""\b(?:test|it)(?:\.(?:skip|only|fixme|fail|slow))?\s*\(\s*(['"`])((?:(?!\1).)+)\1"""),
+    "go": re.compile(r"^func\s+(Test\w+)\s*\("),
+    "py": re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\("),
+}
+SKIP_MARKER = {
+    "js": re.compile(r"\b(?:test|it|describe)\.(?:\w+\.)*(?:skip|only|fixme|fail)\b|\b(?:xit|xdescribe|xtest)\s*\("),
+    "go": re.compile(r"\bt\.(?:Skip|Skipf|SkipNow)\(|\btesting\.Short\(\)"),
+    "py": re.compile(r"@(?:unittest|pytest\.mark)\.(?:skip\w*|expectedFailure|xfail)\b|\bself\.skipTest\(|\bpytest\.(?:skip|xfail)\("),
+    "harness": re.compile(r"\bknownBug\s*(?::|=(?!=))|\bresult\{[^}]*\bstateNotRun\b"),
+}
+JOURNEY_LITERAL = re.compile(r'^\s*\{"([a-z0-9]+(?:-[a-z0-9]+)+)",\s*\[\]string\{')
+VERIFIED_SHA = re.compile(r"^\s*`?([0-9a-f]{7,40})\b")
+EDITS_QUERY = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number)"
+               "{userContentEdits(first:100){pageInfo{hasNextPage} nodes{editedAt diff}}}}}")
+
+class GhError(Exception):
+    """Any gh failure or usage error: printed as one line, exit 3."""
+
+@dataclass
+class Result:
+    id: str
+    status: str
+    reason: str
+
+@dataclass
+class Finding:
+    what: str
+    item: str
+    where: str
+    exact: bool  # exact findings are always reported; name-based ones a trusted `Weakening reviewed:` line clears
+
+# ---------------------------------------------------------------- GitHub
+
+def gh(args: list[str], parse: bool = True, absent: tuple = (), default: Any = None) -> Any:
+    """Run gh. A failure whose message contains one of `absent` returns `default`; any other raises GhError."""
+    for delay in (*GH_RETRY_DELAYS, None):
+        try:
+            done = subprocess.run(["gh", *args], capture_output=True, text=True)
+        except OSError as err:
+            raise GhError(f"gh {' '.join(args)}: {err}") from err
+        if done.returncode == 0 or delay is None or not HTTP_5XX.search(done.stderr):
+            break
+        time.sleep(delay)
+    if done.returncode != 0:
+        if any(phrase in done.stderr for phrase in absent):
+            return default
+        raise GhError(f"gh {' '.join(args)}: {done.stderr.strip()}")
+    if not parse:
+        return done.stdout
+    try:
+        if "--paginate" in args:  # with `--jq .[]`: one JSON value per line
+            return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+        return json.loads(done.stdout)
+    except json.JSONDecodeError as err:
+        raise GhError(f"gh {' '.join(args)}: output is not JSON: {err}") from err
+
+def gh_list(path: str, absent: tuple = ()) -> list:
+    return gh(["api", path, "--paginate", "--jq", ".[]"], absent=absent, default=[])
+
+def read_file(repo: str, path: str, ref: str) -> Optional[str]:
+    """A file's text at `ref`; None only on HTTP 404."""
+    return gh(["api", f"repos/{repo}/contents/{urllib.parse.quote(path)}?ref={ref}",
+               "-H", "Accept: application/vnd.github.raw"], parse=False, absent=("HTTP 404",))
+
+def read_compare(repo: str, base: str, head: str, page: int = 1) -> dict:
+    return gh(["api", f"repos/{repo}/compare/{base}...{head}?per_page=100&page={page}"]) or {}
+
+def read_compare_files(repo: str, base: str, head: str) -> list[dict]:
+    files: list[dict] = []
+    for page in range(1, COMPARE_FILE_CAP // 100 + 1):
+        batch = read_compare(repo, base, head, page).get("files") or []
+        files += batch
+        if len(batch) < 100:
+            return files
+    raise GhError(f"compare {base}...{head}: {COMPARE_FILE_CAP} or more files; list may be truncated")
+
+def read_issue(repo: str, number: int) -> dict:
+    return gh(["issue", "view", str(number), "-R", repo, "--json", "number,labels,body,comments"])
+
+def sub_issues(repo: str, number: int) -> dict[str, str]:
+    """`owner/repo#N` -> state for each sub-issue of `number`; empty when the issue is missing."""
+    return {(sub.get("repository_url") or "").split("/repos/")[-1] + f"#{sub.get('number')}": sub.get("state")
+            for sub in gh_list(f"repos/{repo}/issues/{number}/sub_issues", ("HTTP 404",))}
+
+# ---------------------------------------------------------------- parsing
+
+def is_trusted(item: dict) -> bool:
+    return (item or {}).get("authorAssociation") in TRUSTED
+
+def parse_evidence(texts: list[str]) -> dict[str, str]:
+    """Last line of each key wins; keys are returned in their canonical spelling."""
+    canonical = {key.lower(): key for key in EVIDENCE_KEYS}
+    evidence: dict[str, str] = {}
+    for text in texts:
+        for line in (text or "").splitlines():
+            match = EVIDENCE_LINE.match(line.lstrip("-* "))
+            if match:
+                evidence[canonical[match.group(1).lower()]] = match.group(2).strip()
+    return evidence
+
+def section(body: str, heading: str) -> Optional[str]:
+    """Text under `## <heading>` up to the next `## ` line; None if absent."""
+    lines = (body or "").splitlines()
+    for index, line in enumerate(lines):
+        if re.match(r"^##\s+" + re.escape(heading) + r"\s*$", line.rstrip()):
+            rest = lines[index + 1:]
+            end = next((i for i, following in enumerate(rest) if following.startswith("## ")), len(rest))
+            return "\n".join(rest[:end])
+    return None
+
+def ownership_tokens(text: Optional[str]) -> list[str]:
+    return [token for token in BACKTICKED.findall(text or "") if "/" in token or "." in token]
+
+def under(path: str, directory: str) -> bool:
+    directory = directory.rstrip("/")
+    return path == directory or path.startswith(directory + "/")
+
+def has_approval_line(comment: dict) -> bool:
+    return is_trusted(comment) and any(line.strip().startswith("Coordinator approval:")
+                                       for line in ((comment or {}).get("body") or "").splitlines())
+
+def label_removed(event: dict) -> bool:
+    return event.get("event") == "unlabeled" and (event.get("label") or {}).get("name") == "needs-review"
+
+# ---------------------------------------------------------------- conditions
+
+def check_approved(issue: Optional[dict], closes: int, timeline: list[dict], trivial: bool) -> Result:
+    if issue is None:
+        return Result("approved", FAIL, f"closes {closes} issues, needs exactly one")
+    labels = {(label or {}).get("name") for label in issue.get("labels") or []}
+    if "needs-review" in labels:
+        return Result("approved", FAIL, "issue still has needs-review")
+    if trivial:
+        return Result("approved", PASS, "trivial change")
+    if "bug" in labels:
+        return Result("approved", PASS, "proven bug, gate skipped")
+    if any(label_removed(event) for event in timeline):
+        return Result("approved", PASS, "needs-review removed")
+    if any(has_approval_line(comment) for comment in issue.get("comments") or []):
+        return Result("approved", PASS, "coordinator approval")
+    return Result("approved", FAIL, "never passed the gate")
+
+def check_target(pr: dict, default: str, epic: Optional[int], epic_problem: str,
+                 parent: Optional[int], main_in_head: bool, open_children: list[str]) -> Result:
+    """Open, not draft, not conflicting; aimed at the default branch or at its own epic's branch.
+    An epic PR to the default branch (`parent` set) contains the default head and has no open sub-issue."""
+    base = pr.get("baseRefName")
+    problems = [epic_problem] if epic_problem else []
+    if epic is None and base != default:
+        problems.append(f"stacked PR (base {base}, default {default})")
+    problems += [word for word, bad in (("draft", pr.get("isDraft")),
+                                        ("conflicting", pr.get("mergeable") == "CONFLICTING")) if bad]
+    if pr.get("state") != "OPEN":
+        problems.append(f"state {pr.get('state')}")
+    if parent is not None and not main_in_head:
+        problems.append(f"{default} head is not in the PR head; merge {default} into the epic first")
+    if open_children:
+        problems.append(f"open sub-issues of #{parent}: " + ", ".join(open_children))
+    if problems:
+        return Result("target", FAIL, "; ".join(problems))
+    return Result("target", PASS, "open, " + (
+        f"epic child of #{epic}, targets {base}" if epic is not None else
+        f"epic #{parent} PR to {default}; {default} in head; no open sub-issue" if parent is not None else
+        f"targets {default}"))
+
+def check_ci(checks: list[dict]) -> Result:
+    """No check is required; a check that was posted on the head and is not green still blocks."""
+    if not checks:
+        return Result("ci", NA, "no checks posted; the verification task is the proof")
+    problems = [f"{check.get('name')} ({check.get('bucket')})" for check in checks
+                if check.get("bucket") not in ("pass", "skipping")]
+    if problems:
+        return Result("ci", FAIL, "; ".join(problems))
+    return Result("ci", PASS, f"{len(checks)} posted checks green")
+
+def verified_lines(texts: list[str]) -> list[str]:
+    return [line for text in texts for line in (text or "").splitlines()
+            if (m := EVIDENCE_LINE.match(line.lstrip("-* "))) and m.group(1).lower() == "verified"]
+
+def main_delta_overlaps(value: str) -> bool:
+    """`Main delta: <PR>, files: none shared, tests: none shared`: true when a files or tests part is not `none shared`."""
+    parts = re.findall(r"\b(?:files|tests):\s*([^,;]*)", value, re.IGNORECASE)
+    # A line with neither part is malformed and counts as an overlap, so it fails closed.
+    return not parts or any(not re.match(r"none shared\s*$", part.strip(), re.IGNORECASE) for part in parts)
+
+def check_verified(lines: list[str], sha: str, into_default: bool, trivial: bool,
+                   main_delta: str = "", main_in_head: bool = True, union_required: str = "") -> Result:
+    """A PR to the default branch needs a trusted `Verified: <head sha> · ...` line, on the PR or its issue.
+    A `Main delta:` line that reports a shared file or test also needs the default head in the PR head."""
+    if not into_default:
+        return Result("verified", NA, "PR into an epic branch; verified on the epic head")
+    if trivial:
+        return Result("verified", NA, "trivial change")
+    if main_delta and main_delta_overlaps(main_delta) and not main_in_head:
+        return Result("verified", FAIL, f"Main delta reports an overlap ({main_delta.strip()}); merge the default branch in and verify the new head")
+    values = [EVIDENCE_LINE.match(line.lstrip("-* ")).group(2).strip() for line in lines]
+    failures = []
+    for value in values:
+        match = VERIFIED_SHA.match(value)
+        if match and sha.startswith(match.group(1)):
+            problems, notes = verified_results(value)
+            if not problems and union_required and not names_union(value):
+                failures.append([f"epic head needs a union run ({union_required}); no method segment says `union`"])
+                continue
+            if not problems:
+                if notes:
+                    return Result("verified", REPORT, "Verified line has a result form merge-check cannot read: " + "; ".join(notes))
+                return Result("verified", PASS, value)
+            failures.append(problems)
+    if failures:
+        return Result("verified", FAIL, "Verified line reports a failure: " + "; ".join(failures[-1]))
+    if not values:
+        return Result("verified", FAIL, "no Verified: line on the PR or its issue")
+    return Result("verified", FAIL, f"no Verified: line names the head {sha[:12]}; latest: {values[-1]}")
+
+UNION_SEGMENT = re.compile(r"^(?:repo-suite|selected-suite)\b[^:]*\bunion\b[^:]*:", re.IGNORECASE)
+
+def names_union(value: str) -> bool:
+    """True when a known method segment of a Verified line names `union` before its colon."""
+    return any(UNION_SEGMENT.match(seg.strip()) for seg in value.split("\u00b7")[1:])
+
+def union_exempt(children: list[dict], close_head: str, epic_head: str, sync_files: Optional[list],
+                 is_ancestor) -> tuple[bool, str]:
+    """May an epic head cite its children's Verified lines instead of a union run? Decided from git only.
+    `children`: merged non-sync child PRs in merge order, each {"head": sha, "verified": sha or ""}.
+    (1) each child's Verified sha is an ancestor of the next child's head; (2) the close child's head is the epic head;
+    (3) the sync PR's diff against the epic branch is empty (`sync_files` None: no sync PR, nothing to merge in).
+    Returns (exempt, reason); the reason names every failed condition. A worker's own claim is never an input."""
+    why = []
+    if not children:
+        why.append("(1) no merged child PRs found")
+    for child in children:
+        if not child.get("verified"):
+            why.append(f"(1) child {child['head'][:7]} has no Verified sha")
+        elif not child["head"].startswith(child["verified"]):
+            why.append(f"(1) child {child['head'][:7]} was pushed after its Verified sha {child['verified'][:7]}")
+    for prev, nxt in zip(children, children[1:]):
+        if prev.get("verified") and not is_ancestor(prev["verified"], nxt["head"]):
+            why.append(f"(1) {prev['verified'][:7]} is not an ancestor of the next child head {nxt['head'][:7]}")
+    if not close_head or close_head != epic_head:
+        why.append(f"(2) close child head {close_head[:7] or 'unknown'} is not the epic head {epic_head[:7]}")
+    if sync_files:
+        why.append(f"(3) sync PR diff against the epic branch is not empty ({len(sync_files)} files)")
+    return not why, "; ".join(why)
+
+VERIFIED_METHOD = re.compile(r"^(repo-suite|selected-suite|harness|real-app)\b[^:]*:\s*(.*)$", re.DOTALL)
+FAILURE_WORD = re.compile(r"\b(fail\w*|errors?|panic\w*|timed out)\b", re.IGNORECASE)
+NO_FAILURE = re.compile(r"\b(0|no|zero)\s+(\w+\s+)?(fail\w*|errors?)\b|\b(fail\w*|errors?)\s*[:=]\s*0\b", re.IGNORECASE)
+N_OF_M = re.compile(r"(?<!picked )\b(\d+) of (\d+)\b(?!\s+picked)", re.IGNORECASE)
+REST_NOT_RUN = re.compile(r"\b(not run|skipped)\b", re.IGNORECASE)
+PASS_WORD = re.compile(r"\b(pass\w*|ok)\b", re.IGNORECASE)
+OPTEST_SUMMARY = re.compile(r"\boptest: pass (\d+) fail (\d+) skip (\d+)\b")
+CRITERIA_LINE = re.compile(r"^(\d+)\s*/\s*(\d+)\b")
+
+def verified_results(value: str) -> tuple[list[str], list[str]]:
+    """Read the result of each known method on a Verified line: (failures, unreadable forms), each naming method and text."""
+    problems, notes = [], []
+    if not any(VERIFIED_METHOD.match(seg.strip()) for seg in value.split("\u00b7")[1:]):
+        notes.append("no repo-suite, selected-suite, harness or real-app result found")
+    for segment in value.split("\u00b7")[1:]:
+        match = VERIFIED_METHOD.match(segment.strip())
+        if not match:
+            continue
+        method, text = match.group(1), match.group(2).strip()
+        optest = OPTEST_SUMMARY.search(text)
+        if optest:  # optest's own summary line decides on its fail and skip counts; it is read as printed
+            if int(optest.group(2)) or int(optest.group(3)):
+                problems.append(f'{method}: "{optest.group(0)}" (fail and skip must both be 0)')
+            continue
+        short = [m for m in N_OF_M.finditer(text) if int(m.group(1)) < int(m.group(2))]
+        if FAILURE_WORD.search(NO_FAILURE.sub("", text)):
+            problems.append(f'{method}: "{text}"')
+        elif short and not REST_NOT_RUN.search(text):
+            problems.append(f'{method}: "{text}" ({short[0].group(0)})')
+        elif not PASS_WORD.search(text):
+            notes.append(f'{method}: "{text}"')
+    return problems, notes
+
+def check_contract(issue: Optional[dict], paths: list[str]) -> Result:
+    if issue is None:
+        return Result("contract", FAIL, "no single closing issue to check")
+    body = issue.get("body") or ""
+    contract = section(body, "Contract")
+    if contract is None:
+        return Result("contract", FAIL, "issue has no ## Contract section")
+    tokens = ownership_tokens(contract)
+    if not tokens:
+        return Result("contract", FAIL, "contract lists no file ownership")
+    tokens += ownership_tokens(section(body, "Decisions made for the owner"))
+    outside = [path for path in paths if not any(
+        path == token or fnmatch.fnmatchcase(path, token) or under(path, token) for token in tokens)]
+    if outside:
+        return Result("contract", FAIL, "files outside ownership: " + ", ".join(outside))
+    return Result("contract", PASS, f"{len(paths)} files inside ownership")
+
+def check_criteria(line: Optional[str], expected: Optional[int]) -> Optional[str]:
+    """Problem text for an enhancement PR's `Criteria: n/n` line, None when it is right."""
+    match = CRITERIA_LINE.match(line or "")
+    if not match or match.group(1) != match.group(2):
+        return f'bad `Criteria: n/n` line (got "{line}")' if line else "missing `Criteria: n/n` line"
+    if expected is not None and int(match.group(2)) != expected:
+        return f"`Criteria: {match.group(1)}/{match.group(2)}` differs from the issue's {expected} acceptance criteria"
+    return None
+
+def check_evidence(evidence: dict[str, str], bug: bool, harness: Optional[str], paths: list[str],
+                   trivial: bool, enhancement: bool = False, criteria_count: Optional[int] = None) -> Result:
+    problems = []
+    if not trivial:
+        review = evidence.get("Review")
+        if review is None:
+            problems.append("no Review line")
+        elif "no blocking" not in review.lower():
+            problems.append(f'Review: "{review}"')
+        if bug:
+            problems += [f"missing {key}" for key in ("Red on main", "Real-app check") if not evidence.get(key)]
+        if enhancement and (problem := check_criteria(evidence.get("Criteria"), criteria_count)):
+            problems.append(problem)
+        journey = evidence.get("Journey", "")
+        if harness is not None and (not journey or journey.lower().startswith("none")):
+            problems.append("missing Journey")  # deliberate: "n/a: <why>" counts
+    # A harness change is attested even when marked trivial.
+    if harness is not None and any(under(path, harness) and not path.endswith(".md") for path in paths):
+        weakening = evidence.get("Harness weakening", "").lower()
+        if "none" not in weakening and "no " not in weakening:
+            problems.append("Harness weakening does not state none")
+        problems += [f"missing {key}" for key in ("Main harness vs head", "Break-and-restore") if not evidence.get(key)]
+    if problems:
+        return Result("evidence", FAIL, "; ".join(problems))
+    return Result("evidence", NA, "trivial change") if trivial else Result("evidence", PASS, "evidence present")
+
+def check_owner(paths: list[str]) -> Result:
+    for path in paths:
+        if (path.startswith((".github/workflows/", ".githooks/")) or path.split("/")[-1] == "CODEOWNERS"
+                or "merge-check" in path):
+            return Result("owner", REPORT, f"{GATES} ({path})")
+        if any(any(word in seg for word in ("secret", "credential", "keychain")) or seg.endswith((".pem", ".p12", ".key"))
+               for seg in path.lower().split("/")):
+            return Result("owner", REPORT, f"{SECRETS} ({path})")
+    return Result("owner", PASS, "no gate paths touched")
+
+# ---------------------------------------------------------------- weakening
+
+def patch_lines(patch: str) -> tuple[list[str], list[str]]:
+    """(removed, added) lines of a unified diff."""
+    lines = [line for line in patch.splitlines() if not HUNK.match(line)]
+    return [l[1:] for l in lines if l.startswith("-")], [l[1:] for l in lines if l.startswith("+")]
+
+def multiset_diff(old: list[str], new: list[str]) -> tuple[list[str], list[str]]:
+    return list((Counter(old) - Counter(new)).elements()), list((Counter(new) - Counter(old)).elements())
+
+def feature_rows(text: str) -> dict[str, tuple[set[str], bool]]:
+    """Row id -> (proof items, pending). Duplicate ids union."""
+    rows: dict[str, tuple[set[str], bool]] = {}
+    fenced = False
+    for line in (text or "").splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        if fenced or not line.lstrip().startswith("|"):
+            continue
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+        row_id = cells[0].replace("`", "") if cells else ""
+        if len(cells) < 2 or not ROW_ID.match(row_id):
+            continue
+        last = cells[-1]
+        items = set(BACKTICKED.findall(last)) or {part.strip() for part in last.split(",") if part.strip()}
+        pending = last.lower().startswith("none yet") or any(i.startswith("pending:#") for i in items)
+        items = {re.sub(r"^deny\s+|@.*$", "", i) for i in items if not i.lower().startswith(("none yet", "pending:#"))}
+        known = rows.get(row_id, (set(), False))
+        rows[row_id] = (known[0] | items, known[1] or pending)
+    return rows
+
+def row_findings(base_text: str, head_text: str, path: str) -> list[Finding]:
+    base, head = feature_rows(base_text), feature_rows(head_text)
+    found = []
+    for row_id, (items, was_pending) in sorted(base.items()):
+        if row_id not in head:
+            found.append(Finding("feature row removed", row_id, path, True))
+        elif head[row_id][1] and not was_pending:
+            found.append(Finding("feature row moved to pending", row_id, path, True))
+        elif items - head[row_id][0]:
+            found.append(Finding("feature row lost proof", f"{row_id} {', '.join(sorted(items - head[row_id][0]))}", path, True))
+    return found
+
+def frozen_findings(base_text: Optional[str], head_text: Optional[str], path: str) -> list[Finding]:
+    def journeys(text: Optional[str]) -> dict:
+        data = json.loads(text) if text else {}
+        return {j["id"]: j.get("timeoutMs") for j in (data.get("journeys") or []) if isinstance(j, dict) and "id" in j}
+    try:
+        base = journeys(base_text)
+    except (ValueError, AttributeError, TypeError):
+        return []
+    try:
+        head = journeys(head_text)
+    except (ValueError, AttributeError, TypeError):
+        return [Finding("frozen list is not valid JSON", path, path, True)]
+    found = [Finding("journey removed", jid, path, True) for jid in base if jid not in head]
+    number = (int, float)
+    found += [Finding("journey timeout loosened", f"{jid} {old} -> {head[jid]} ms", path, True)
+              for jid, old in base.items() if jid in head and isinstance(old, number)
+              and isinstance(head[jid], number) and head[jid] > old]
+    return found
+
+def test_names(kind: str, lines: list[str]) -> list[str]:
+    return [m.group(m.lastindex) for m in map(TEST_NAME[kind].search, lines) if m]
+
+def marker_findings(kinds: list[str], path: str, removed: list[str], added: list[str]) -> list[Finding]:
+    def counts(lines):
+        return Counter(m.group(0) for line in lines for kind in kinds for m in SKIP_MARKER[kind].finditer(line))
+    was = counts(removed)
+    return [Finding("skip marker added", marker, path, False) for marker, n in counts(added).items() if n > was[marker]]
+
+def diff_findings(repo: str, files: list[dict], base: str, head_sha: str, conventions: dict) -> list[Finding]:
+    """Removed journeys, feature rows, pending growth, test names and added skip markers, from merge base to head."""
+    harness, feature_map = (conventions["harness"] or "").rstrip("/"), conventions["feature_map"]
+    merge_base: list[str] = []
+
+    def at_base(entry: dict) -> Optional[str]:
+        if entry.get("status") == "added":
+            return None
+        if not merge_base:
+            sha = (read_compare(repo, base, head_sha).get("merge_base_commit") or {}).get("sha")
+            if not sha:
+                raise GhError(f"compare {base}...{head_sha}: no merge base")
+            merge_base.append(sha)
+        return read_file(repo, entry.get("previous_filename") or entry["filename"], merge_base[0])
+
+    def at_head(entry: dict) -> Optional[str]:
+        return None if entry.get("status") == "removed" else read_file(repo, entry["filename"], head_sha)
+
+    found: list[Finding] = []
+    tests: list[tuple[str, str, list[str], list[str]]] = []
+    kept: set[str] = set()
+    harness_added: list[str] = []
+    harness_removed: list[tuple[str, str]] = []
+    for entry in files:
+        path = entry.get("filename", "")
+        name = path.rsplit("/", 1)[-1]
+        if name == "frozen.json" and entry.get("status") != "added":
+            found += frozen_findings(at_base(entry), at_head(entry), path)
+        if feature_map and feature_map in (path, entry.get("previous_filename")):
+            found += row_findings(at_base(entry) or "", at_head(entry) or "", feature_map)
+        kind = next((kind for kind, pattern in TEST_FILE.items() if pattern.search(name)), None)
+        in_harness = bool(harness) and under(path, harness) and not path.endswith(".md")
+        pending = name.endswith("pending.txt") and "testdata" not in path.split("/")
+        if not (kind or in_harness or pending):
+            continue
+        if entry.get("patch") is not None:
+            removed, added = patch_lines(entry["patch"])
+        elif entry.get("changes") == 0 and entry.get("status") in ("renamed", "copied"):
+            if kind:  # a pure rename or copy has no patch; its names stand at head
+                kept.update(test_names(kind, (at_head(entry) or "").splitlines()))
+            continue
+        else:
+            removed, added = multiset_diff((at_base(entry) or "").splitlines(), (at_head(entry) or "").splitlines())
+        if pending:  # a line re-pointed at another issue keeps its goal key, so it is not growth
+            keys = {line.split()[0] for line in removed if line.split()}
+            found += [Finding("pending list grew", line.strip(), path, True) for line in added
+                      if line.strip() and not line.lstrip().startswith("#") and line.split()[0] not in keys]
+        if kind:
+            tests.append((path, kind, removed, added))
+        if in_harness:
+            found += [] if kind else marker_findings(["harness"], path, removed, added)
+            harness_added += added
+            harness_removed += [(path, line) for line in removed] if path.endswith(".go") else []
+    added_names = kept.union(*(test_names(kind, added) for _, kind, _, added in tests))
+    status = {entry.get("filename"): entry.get("status") for entry in files}
+    for path, kind, removed, added in tests:
+        gone = [n for n in dict.fromkeys(test_names(kind, removed)) if n not in added_names]
+        found += [Finding("test removed", n, path, False) for n in gone]
+        if status.get(path) == "removed" and removed and not added and not test_names(kind, removed):
+            found.append(Finding("test file removed", path, path, False))
+        found += marker_findings([kind] + (["harness"] if harness and under(path, harness) else []), path, removed, added)
+    added_text = "\n".join(harness_added)
+    for path, line in harness_removed:
+        match = JOURNEY_LITERAL.match(line)
+        if match and f'"{match.group(1)}"' not in added_text:
+            found.append(Finding("journey removed", match.group(1), path, True))
+    return found
+
+def criterion_findings(repo: str, number: int, issue: Optional[dict] = None,
+                       timeline: Optional[list] = None) -> list[Finding]:
+    """Acceptance criteria present when the issue was approved and missing now (case and whitespace ignored)."""
+    issue = issue if issue is not None else read_issue(repo, number)
+    timeline = timeline if timeline is not None else gh_list(f"repos/{repo}/issues/{number}/timeline")
+    removed_at = [e.get("created_at") for e in timeline if label_removed(e) and e.get("created_at")]
+    approvals = [c.get("createdAt") or c.get("created_at") for c in issue.get("comments") or [] if has_approval_line(c)]
+    approvals = [t for t in approvals if t]
+    approved_at = max(removed_at) if removed_at else (min(approvals) if approvals else None)
+    if not approved_at:
+        return []
+    owner, _, name = repo.partition("/")
+    data = gh(["api", "graphql", "-f", f"query={EDITS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}",
+               "-F", f"number={number}"])
+    try:
+        edits = data["data"]["repository"]["issue"]["userContentEdits"]
+        more, nodes = edits["pageInfo"]["hasNextPage"], edits["nodes"] or []
+    except (KeyError, TypeError) as err:
+        raise GhError(f"graphql: no edit history for {repo}#{number}") from err
+    if more:
+        raise GhError(f"graphql: {repo}#{number} has more than 100 edits; history may be truncated")
+    body = issue.get("body") or ""
+    earlier = [e for e in nodes if e.get("editedAt") and e["editedAt"] <= approved_at]
+    approved_body = max(earlier, key=lambda e: e["editedAt"]).get("diff") or "" if earlier else body
+    norm = lambda text: " ".join(text.lower().split())
+    bullets = lambda text: [m.group(1) for m in map(BULLET.match, (text or "").splitlines()) if m]
+    current = {norm(item) for item in bullets(section(body, "Acceptance criteria"))}
+    return [Finding("criterion removed", text, f"issue {repo}#{number}", True)
+            for text in bullets(section(approved_body, "Acceptance criteria")) if norm(text) not in current]
+
+def criteria_total(issue: Optional[dict]) -> Optional[int]:
+    """Count of bullets under the issue's `## Acceptance criteria`; None when the section is absent or empty."""
+    found = section((issue or {}).get("body") or "", "Acceptance criteria")
+    return sum(1 for line in (found or "").splitlines() if BULLET.match(line)) or None
+
+def check_weakening(diff: Optional[list[Finding]], criteria: list[Finding], reviewed: str) -> Result:
+    findings = (diff or []) + criteria
+    if not findings:
+        if diff is None:
+            return Result("weakening", NA, "diff judged child by child; no approved criterion removed")
+        return Result("weakening", PASS, "no removed or weakened verification")
+    if reviewed and not any(f.exact for f in findings):
+        return Result("weakening", PASS, f"reviewed: {reviewed}")
+    reasons = [f"{GATES}: {f.what} {f.item} ({f.where})" + ("" if f.exact else " [name-based]")
+               for f in findings[:MAX_FINDINGS]]
+    if len(findings) > MAX_FINDINGS:
+        reasons.append(f"{GATES}: and {len(findings) - MAX_FINDINGS} more removed or weakened items")
+    return Result("weakening", REPORT, "; ".join(reasons))
+
+# ---------------------------------------------------------------- evaluate
+
+def epic_union_facts(repo: str, base_epic: str, sha: str, default: str) -> tuple[bool, str]:
+    """Read the epic's merged PRs from GitHub and ask `union_exempt`. Any read gap leaves the union run required."""
+    prs = gh(["pr", "list", "-R", repo, "--base", base_epic, "--state", "merged", "--limit", "200", "--json",
+              "number,headRefName,headRefOid,mergeCommit,mergedAt,body,comments"]) or []
+    for item in prs:  # gh pr list has no authorAssociation field: read it per PR through the API, as evaluate_pr does
+        item["authorAssociation"] = (gh(["api", f"repos/{repo}/pulls/{item['number']}"]) or {}).get("author_association", "")
+    prs.sort(key=lambda item: item.get("mergedAt") or "")
+    def verified_sha(item: dict) -> str:
+        texts = [item.get("body") or ""] if is_trusted(item) else []
+        texts += [(c or {}).get("body") or "" for c in item.get("comments") or [] if is_trusted(c)]
+        for line in reversed(verified_lines(texts)):
+            if m := VERIFIED_SHA.match(EVIDENCE_LINE.match(line.lstrip("-* ")).group(2).strip()):
+                return m.group(1)
+        return ""
+    children = [{"head": item["headRefOid"], "verified": verified_sha(item)} for item in prs
+                if not SYNC_REF.match(item.get("headRefName") or "")]
+    syncs = [item for item in prs if SYNC_REF.match(item.get("headRefName") or "")]
+    last = prs[-1] if prs else {}
+    close_head = sha if sha in {last.get("headRefOid"), (last.get("mergeCommit") or {}).get("oid")} else ""
+    sync_files = gh_list(f"repos/{repo}/pulls/{syncs[-1]['number']}/files") if syncs else None
+    def is_ancestor(old: str, new: str) -> bool:
+        return (gh(["api", f"repos/{repo}/compare/{old}...{new}"], absent=("HTTP 404",), default={}) or {}).get("status") in ("identical", "ahead")
+    return union_exempt(children, close_head, sha, sync_files, is_ancestor)
+
+def evaluate_pr(repo: str, number: int) -> tuple[list[Result], str]:
+    """The eight conditions in output order, and the head commit they were judged on (a merge pins it)."""
+    pr = gh(["pr", "view", str(number), "-R", repo, "--json", PR_FIELDS])
+    pr["authorAssociation"] = (gh(["api", f"repos/{repo}/pulls/{number}"]) or {}).get("author_association", "")
+    default = (gh(["repo", "view", repo, "--json", "defaultBranchRef"]).get("defaultBranchRef") or {}).get("name", "")
+    base, head_ref, sha = pr.get("baseRefName", ""), pr.get("headRefName") or "", pr.get("headRefOid", "")
+    claude_md = read_file(repo, "CLAUDE.md", base) or ""  # the base, never the head: a PR cannot edit its own gate
+    conventions = {name: (m.group(1) if (m := pattern.search(claude_md)) else None) for name, pattern in CONVENTION.items()}
+    harness = conventions["harness"]
+
+    # GitHub records no closing issue off the default branch; an epic child names it in one bare body line.
+    # A closing issue may live in another repo (`owner/repo#N`); it is read from there.
+    closes = [(f"{owner}/{name}" if (owner := ((ref.get("repository") or {}).get("owner") or {}).get("login"))
+               and (name := (ref.get("repository") or {}).get("name")) else repo, ref.get("number"))
+              for ref in pr.get("closingIssuesReferences") or []]
+    if not closes and base != default and EPIC_REF.match(base):
+        closes = sorted({(ref or repo, int(n)) for ref, n in CLOSING_LINE.findall(pr.get("body") or "")})
+    issue_repo, issue_number = closes[0] if len(closes) == 1 else (repo, None)
+    issue, timeline = None, []
+    if issue_number:
+        issue = read_issue(issue_repo, issue_number)
+        timeline = gh_list(f"repos/{issue_repo}/issues/{issue_number}/timeline")
+
+    # A PR into epic/<N>-slug must close a sub-issue of epic N; that is what earns the guards-only ci.
+    epic, epic_problem = None, ""
+    if base != default and base.startswith("epic/"):
+        match = EPIC_REF.match(base)
+        epic = int(match.group(1)) if match else None
+        if epic is None:
+            epic_problem = f"epic branch {base} does not name an epic issue number (epic/<N>-slug)"
+        elif issue_number is None:
+            epic_problem = f"base {base} is for epic #{epic}; PR has no single closing issue to be its child"
+        elif f"{issue_repo}#{issue_number}".lower() not in {k.lower() for k in sub_issues(repo, epic)}:
+            epic_problem = f"base {base} is for epic #{epic}; issue #{issue_number} is not a sub-issue of epic #{epic}"
+    epic_child = epic is not None and not epic_problem
+    sync = epic_child and bool(SYNC_REF.match(head_ref)) and int(SYNC_REF.match(head_ref).group(1)) == epic
+
+    # An epic PR to the default branch: its head ref names the parent issue.
+    head_match = EPIC_REF.match(head_ref) if base == default else None
+    parent = int(head_match.group(1)) if head_match else None
+    main_in_head, open_children = True, []
+    if parent is not None:
+        compare = gh(["api", f"repos/{repo}/compare/{default}...{sha}"], absent=("HTTP 404",), default={})
+        main_in_head = compare.get("status") in ("identical", "ahead")
+        open_children = [ref for ref, state in sub_issues(repo, parent).items() if state != "closed" and ref.lower() != f"{issue_repo}#{issue_number}".lower()]
+
+    union_required = ""
+    if parent is not None:
+        exempt, union_required = epic_union_facts(repo, base_epic=head_ref, sha=sha, default=default)
+        if exempt:
+            union_required = ""
+
+    texts = [pr.get("body") or ""] if is_trusted(pr) else []
+    texts += [(c or {}).get("body") or "" for c in pr.get("comments") or [] if is_trusted(c)]
+    evidence = parse_evidence(texts)
+    if parent is None and base == default and main_delta_overlaps(evidence.get("Main delta", "")):
+        compare = gh(["api", f"repos/{repo}/compare/{default}...{sha}"], absent=("HTTP 404",), default={})
+        main_in_head = compare.get("status") in ("identical", "ahead")
+    trivial = (evidence.get("Trivial", "").split() or [""])[0].lower().rstrip(".,;") == "yes"
+    files = gh_list(f"repos/{repo}/pulls/{number}/files")
+    if len(files) >= PR_FILE_CAP:
+        raise GhError(f"PR files: {PR_FILE_CAP} or more files; list may be truncated")
+    # A sync PR carries main's already-merged files; judge its delta from the default branch instead.
+    delta = read_compare_files(repo, default, sha) if sync else files
+    paths = [p for entry in delta for p in (entry.get("filename", ""), entry.get("previous_filename")) if p is not None]
+    bug = issue is not None and any((label or {}).get("name") == "bug" for label in issue.get("labels") or [])
+    checks = gh(["pr", "checks", str(number), "-R", repo, "--json", "name,state,bucket"],
+                absent=("no checks reported",), default=[]) or []
+    verified = verified_lines(texts + [(c or {}).get("body") or "" for c in (issue or {}).get("comments") or []
+                                       if is_trusted(c)])
+
+    # Sync PRs and the epic PR carry the whole epic's diff, judged child by child; their criteria still count.
+    diff = None if parent is not None or sync else diff_findings(repo, files, base, sha, conventions)
+    criteria = [f for n in dict.fromkeys([issue_number, parent if parent is not None else epic]) if n
+                for f in (criterion_findings(issue_repo, n, issue, timeline) if n == issue_number else criterion_findings(repo, n))]
+
+    return [
+        check_approved(issue, len(closes), timeline, trivial),
+        check_target(pr, default, epic, epic_problem, parent, main_in_head, open_children),
+        check_ci(checks),
+        check_verified(verified, sha, base == default, trivial, evidence.get("Main delta", ""), main_in_head, union_required),
+        Result("contract", NA, "trivial change" if trivial else "sync PR; no contract applies")
+        if trivial or sync else check_contract(issue, paths),
+        check_evidence(evidence, bug, harness, paths, trivial, issue is not None and not bug and not sync,
+                       criteria_total(issue)),
+        check_owner(paths),
+        check_weakening(diff, criteria, evidence.get("Weakening reviewed", "")),
+    ], sha
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="merge-check", description="Decide whether one PR may merge (CONTRACT.md).")
+    parser.add_argument("pr", help="PR number")
+    parser.add_argument("-R", dest="repo", help="owner/repo (default: the current directory's repo)")
+    parser.add_argument("--merge", action="store_true", help="merge when every condition is PASS or NA")
+    parser.error = lambda message: (_ for _ in ()).throw(GhError(message))  # argparse would exit 2; usage errors are 3
+    stage = "parse arguments"
+    try:
+        args = parser.parse_args(argv)
+        if not args.pr.isdigit() or int(args.pr) <= 0:
+            raise GhError(f"not a PR number: {args.pr}")
+        stage = "resolve the current repo"
+        repo = args.repo or gh(["repo", "view", "--json", "nameWithOwner"]).get("nameWithOwner", "")
+        if not repo:
+            raise GhError("could not determine the repo; pass -R owner/repo")
+        number, stage = int(args.pr), f"evaluate {repo}#{args.pr}"
+        results, sha = evaluate_pr(repo, number)
+        reported = [r.reason for r in results if r.status == REPORT]
+        failed = [r.id for r in results if r.status == FAIL]
+        for r in results:
+            print(f"{r.status} {r.id}: {r.reason}")
+        if failed:
+            print(f"BLOCKED ({', '.join(failed)})")
+            return 1
+        print("MERGEABLE" + ("; report: " + "; ".join(reported) if reported else ""))
+        if args.merge:
+            stage = f"merge {repo}#{args.pr}"
+            gh(["pr", "merge", str(number), "-R", repo, "--merge", "--delete-branch", "--match-head-commit", sha],
+               parse=False)
+            passed = ", ".join(r.id for r in results if r.status == PASS)
+            body = f"merge-check: merged. {passed}" + ("\nReport: " + "; ".join(reported) if reported else "")
+            try:
+                gh(["pr", "comment", str(number), "-R", repo, "--body", body], parse=False)
+            except GhError as err:
+                print(f"merge-check: warning: merged {repo}#{args.pr} but the comment failed: {err}", file=sys.stderr)
+        return 0
+    except GhError as err:
+        print(f"merge-check: {stage}: {err}", file=sys.stderr)
+        return 3
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

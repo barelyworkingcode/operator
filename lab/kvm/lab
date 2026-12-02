@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+export LC_ALL=C
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+STATE="$ROOT/lab/.state/kvm"
+STORE=/var/lib/libvirt/images/oplab-kvm
+GOLDEN="$STORE/golden.qcow2"
+VM=oplab-kvm-linux
+NET=oplab-kvm
+SUBNET=${LAB_KVM_SUBNET:-192.168.247}   # first three parts of the lab /24; set LAB_KVM_SUBNET to move it
+MAC=52:54:00:6f:70:01
+KEY=${LAB_SSH_KEY:-$HOME/.ssh/id_ed25519}
+usage() { echo 'usage: lab/kvm/lab {up|down|reset|ip|build} linux [--rebuild] | ls [--json]'; }
+die() { echo "lab: linux: $*" >&2; exit 1; }
+trap 'die "command failed at line $LINENO; check dependencies and libvirt"' ERR
+lv() { sudo -n virsh -c qemu:///system "$@"; }
+cmd=${1:-}; shift || true
+case "$cmd" in
+  help|--help|-h) usage; exit 0 ;;
+  ls) [[ $# = 0 || ( $# = 1 && $1 = --json ) ]] || { usage >&2; exit 2; } ;;
+  up|down|reset|ip|build)
+    [[ ${1:-} = linux ]] || { usage >&2; exit 2; }; shift
+    if [[ $cmd = build ]]; then
+      [[ $# = 0 || ( $# = 1 && $1 = --rebuild ) ]] || { usage >&2; exit 2; }
+    else [[ $# = 0 ]] || { usage >&2; exit 2; }; fi ;;
+  *) usage >&2; exit 2 ;;
+esac
+# Include lock acquisition and libvirt in the startup deadline, not just SSH.
+if [[ $cmd = up || $cmd = reset ]] && [[ ${LAB_KVM_DEADLINE_CHILD:-} != 1 ]]; then
+  rc=0
+  timeout --kill-after=2s 110s env LAB_KVM_DEADLINE_CHILD=1 "$0" "$cmd" linux || rc=$?
+  if [[ $rc = 124 || $rc = 137 ]]; then
+    die "startup exceeded 110s (SSH or libvirt did not answer); inspect $STATE/ssh-error and sudo virsh -c qemu:///system console $VM"
+  fi
+  exit "$rc"
+fi
+mkdir -p "$STATE"
+exec 9>"$STATE/lock"
+flock -w 300 9 || die 'another lab command is busy; retry'
+lv list >/dev/null
+exists() { lv dominfo "$VM" >/dev/null 2>&1; }
+address() { lv net-dhcp-leases "$NET" --mac "$MAC" 2>/dev/null | awk '$4 == "ipv4" {sub(/\/.*/, "", $5); print $5; exit}'; }
+ssh_guest() {
+  local identity=() bounded=()
+  [[ ${LAB_SSH_PROBE:-} != 1 ]] || bounded=(timeout --kill-after=1s 3s)
+  [[ ! -r $KEY ]] || identity=(-i "$KEY")
+  "${bounded[@]}" ssh "${identity[@]}" -o BatchMode=yes -o ConnectTimeout=2 -o ConnectionAttempts=1 \
+    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$STATE/known_hosts" \
+    -o HostKeyAlias=oplab-kvm-linux "alice@$1" "${@:2}"
+}
+require_identity() {
+  [[ ! -r $KEY ]] || return 0
+  if [[ -z ${SSH_AUTH_SOCK:-} ]]; then
+    die "no SSH private key at $KEY and no SSH agent; forward the agent holding the golden image's authorized key or set LAB_SSH_KEY to its private key"
+  fi
+  if ! timeout 3s ssh-add -l >/dev/null 2>&1; then
+    die "SSH agent at $SSH_AUTH_SOCK is unavailable or has no identities; forward an agent with the golden image's authorized key"
+  fi
+}
+wait_ssh() {
+  local limit=${LAB_SSH_TIMEOUT:-90} ip last='no DHCP lease was assigned'
+  [[ $limit =~ ^[1-9][0-9]*$ && ${#limit} -le 3 ]] || die 'LAB_SSH_TIMEOUT must be a positive integer no greater than 90'
+  ((limit <= 90)) || die 'LAB_SSH_TIMEOUT must be no greater than 90'
+  local end=$((SECONDS + limit))
+  : >"$STATE/ssh-error"
+  while ((SECONDS < end)); do
+    ip=$(address || true)
+    if [[ -n $ip ]]; then
+      if LAB_SSH_PROBE=1 ssh_guest "$ip" 'exit 0' >/dev/null 2>"$STATE/ssh-error"; then echo "linux.lab $ip"; return; fi
+      last=$(tail -n 1 "$STATE/ssh-error" | tr -d '\r')
+      [[ -n $last ]] || last="SSH handshake did not finish at alice@$ip"
+      case "$last" in
+        *'Permission denied'*) die "SSH authentication rejected at alice@$ip: $last; forward the authorized agent or set LAB_SSH_KEY to the matching private key" ;;
+        *'Host key verification failed'*) die "SSH host key verification failed at alice@$ip; inspect $STATE/known_hosts before retrying" ;;
+      esac
+    fi
+    sleep 1
+  done
+  die "SSH did not answer within ${limit}s: $last; inspect sudo virsh -c qemu:///system console $VM"
+}
+network() {
+  if ! lv net-info "$NET" >/dev/null 2>&1; then
+    if ip -j -4 route | python3 -c 'import ipaddress,json,sys; lab=ipaddress.ip_network(sys.argv[1] + ".0/24"); sys.exit(not any(lab.overlaps(ipaddress.ip_network(r["dst"], strict=False)) for r in json.load(sys.stdin) if r.get("dst", "default") != "default"))' "$SUBNET"; then
+      die "$SUBNET.0/24 overlaps an existing route; set LAB_KVM_SUBNET to a free lab subnet"
+    fi
+    cat >"$STATE/network.xml" <<XML
+<network><name>$NET</name><forward mode='nat'/><bridge name='virbr-oplab' stp='on' delay='0'/><ip address='$SUBNET.1' prefix='24'><dhcp><range start='$SUBNET.10' end='$SUBNET.99'/><host mac='$MAC' name='oplab-kvm-linux' ip='$SUBNET.10'/></dhcp></ip></network>
+XML
+    lv net-define "$STATE/network.xml" >/dev/null
+  fi
+  if ! lv net-info "$NET" | awk '/^Active:/ {exit ($2 != "yes")}'; then lv net-start "$NET" >/dev/null; fi
+}
+start() {
+  local disk=$1 seed=${2:-}
+  cat >"$STATE/domain.xml" <<XML
+<domain type='kvm'><name>$VM</name><memory unit='MiB'>4096</memory><vcpu>4</vcpu><os><type arch='x86_64' machine='q35'>hvm</type></os><features><acpi/><apic/></features><cpu mode='host-passthrough'/><on_poweroff>destroy</on_poweroff><on_reboot>restart</on_reboot><on_crash>destroy</on_crash><devices><emulator>/usr/bin/qemu-system-x86_64</emulator><disk type='file' device='disk'><driver name='qemu' type='qcow2'/><source file='$disk'/><target dev='vda' bus='virtio'/></disk>
+XML
+  if [[ -n $seed ]]; then
+    echo "<disk type='file' device='disk'><driver name='qemu' type='raw'/><source file='$seed'/><target dev='vdb' bus='virtio'/><readonly/></disk>" >>"$STATE/domain.xml"
+  fi
+  cat >>"$STATE/domain.xml" <<XML
+<interface type='network'><mac address='$MAC'/><source network='$NET'/><model type='virtio'/></interface><serial type='pty'><target port='0'/></serial><console type='pty'><target type='serial' port='0'/></console><rng model='virtio'><backend model='random'>/dev/urandom</backend></rng></devices></domain>
+XML
+  lv create "$STATE/domain.xml" >/dev/null
+}
+down() {
+  if exists; then lv destroy "$VM" >/dev/null; fi
+  sudo -n rm -f "$STORE/linux.qcow2"
+}
+up() {
+  [[ -f $GOLDEN ]] || die 'golden image missing; run lab/kvm/lab build linux'
+  require_identity
+  network
+  if ! exists; then
+    sudo -n qemu-img create -q -f qcow2 -F qcow2 -b "$GOLDEN" "$STORE/linux.qcow2"
+    sudo -n chown libvirt-qemu:kvm "$STORE/linux.qcow2"
+    start "$STORE/linux.qcow2"
+  fi
+  wait_ssh
+}
+build() {
+  exists && die 'guest exists; run lab/kvm/lab down linux before building'
+  if [[ -f $GOLDEN && ${1:-} != --rebuild ]]; then echo 'lab: linux: skip, golden image exists (use --rebuild)'; return; fi
+  local pub image=noble-server-cloudimg-amd64.img url=https://cloud-images.ubuntu.com/noble/current
+  local public_key=${LAB_SSH_PUBKEY:-${LAB_SSH_PUBLIC_KEY:-$KEY.pub}}
+  if [[ -r $public_key ]]; then
+    pub=$(cat "$public_key")
+  elif [[ -n ${LAB_SSH_PUBKEY:-${LAB_SSH_PUBLIC_KEY:-}} ]]; then
+    die "public key file $public_key is unreadable; supply the owner's public key"
+  elif [[ -n ${SSH_AUTH_SOCK:-} ]]; then
+    pub=$(timeout 3s ssh-add -L) || die 'cannot read agent public keys; forward the authorized agent'
+  else
+    die "no public key at $public_key; set LAB_SSH_PUBLIC_KEY to the owner's public key"
+  fi
+  pub=$(printf '%s\n' "$pub" | python3 -c 'import json,sys; keys=[s.strip() for s in sys.stdin if s.strip() and not s.lstrip().startswith("#")]; sys.exit("expected exactly one SSH public key; set LAB_SSH_PUBLIC_KEY explicitly") if len(keys)!=1 or not keys[0].startswith("ssh-ed25519 ") else print(json.dumps(keys))') || die 'build requires exactly one ED25519 public key; set LAB_SSH_PUBLIC_KEY explicitly'
+  # Public-key selection never appends unrelated identities from an agent.
+  network
+  mkdir -p "$ROOT/lab/images/kvm"
+  (cd "$ROOT/lab/images/kvm"
+    curl -fL --retry 3 -o SHA256SUMS "$url/SHA256SUMS"
+    [[ -f $image ]] || curl -fL --retry 3 -o "$image.part" "$url/$image"
+    [[ -f $image ]] || mv "$image.part" "$image"
+    awk -v name="$image" '$2 == name || $2 == "*"name {print}' SHA256SUMS > image.sha256
+    [[ -s image.sha256 ]] && sha256sum -c image.sha256
+  )
+  sudo -n install -d -m 0755 "$STORE"
+  sudo -n cp "$ROOT/lab/images/kvm/$image" "$STORE/build.qcow2"
+  sudo -n qemu-img resize "$STORE/build.qcow2" 16G >/dev/null
+  cat >"$STATE/user-data" <<YAML
+#cloud-config
+users:
+  - name: alice
+    groups: [sudo]
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys: $pub
+ssh_pwauth: false
+package_update: false
+package_upgrade: false
+runcmd:
+  - [bash, -ec, 'systemctl enable --now ssh; sudo -u alice sudo -n true; test -s /home/alice/.ssh/authorized_keys; touch /etc/cloud/cloud-init.disabled']
+power_state:
+  mode: poweroff
+  delay: now
+  timeout: 30
+  condition: [test, -f, /etc/cloud/cloud-init.disabled]
+YAML
+  printf 'instance-id: oplab-kvm-golden\nlocal-hostname: linux\n' >"$STATE/meta-data"
+  cloud-localds "$STATE/seed.img" "$STATE/user-data" "$STATE/meta-data"
+  sudo -n install -m 0644 "$STATE/seed.img" "$STORE/seed.img"
+  sudo -n chown libvirt-qemu:kvm "$STORE/build.qcow2"
+  rm -f "$STATE/known_hosts" "$STATE/known_hosts.old"
+  start "$STORE/build.qcow2" "$STORE/seed.img"
+  # Cloud-init shuts down only after provisioning has passed its checks.
+  # A public key is sufficient; the host never needs to authenticate to build.
+  local end=$((SECONDS + 180))
+  while exists; do
+    ((SECONDS < end)) || die "provisioning did not shut down within 180s; inspect sudo virsh -c qemu:///system console $VM (golden unchanged)"
+    sleep 1
+  done
+  sudo -n chown root:kvm "$STORE/build.qcow2"
+  sudo -n chmod 0444 "$STORE/build.qcow2"
+  sudo -n mv -f "$STORE/build.qcow2" "$GOLDEN"
+  sudo -n rm -f "$STORE/seed.img"
+  rm -f "$STATE/seed.img" "$STATE/user-data" "$STATE/meta-data"
+  rm -f "$STATE/known_hosts" "$STATE/known_hosts.old"
+  echo 'lab: linux: golden image ready'
+}
+case "$cmd" in
+  up) up ;; down) down ;; reset) down; up ;; build) build "$@" ;;
+  ip) ip=$(address || true); [[ -n $ip ]] || die 'no DHCP lease; run lab/kvm/lab up linux'; echo "$ip" ;;
+  ls)
+    state=absent; ip=; golden=false
+    [[ ! -f $GOLDEN ]] || golden=true
+    if exists; then state=started; ip=$(address || true); fi
+    if [[ ${1:-} = --json ]]; then
+      addr=null; [[ -z $ip ]] || addr=\"$ip\"
+      printf '[{"os":"linux","vm":"%s","state":"%s","address":%s,"golden":%s,"orphan_pids":[]}]\n' "$VM" "$state" "$addr" "$golden"
+    else printf 'linux %s %s %s golden=%s\n' "$VM" "$state" "${ip:--}" "$golden"; fi ;;
+esac

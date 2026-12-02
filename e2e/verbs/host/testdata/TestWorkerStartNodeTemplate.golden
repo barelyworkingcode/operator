@@ -1,0 +1,16 @@
+docker build --file <node>/.op/templates/<nodetpl>.Containerfile --tag op-<nodetpl>:<hex> --label com.barelyworkingcode.op.built=<time> --label com.barelyworkingcode.op.built-by=<hex> --label com.barelyworkingcode.op.recipe=<hex> --label com.barelyworkingcode.op.template=<nodetpl> <tmp>/op-build-<n>
+docker create --name default-1 --init --cpus 4 --memory 2g --pull never --label com.barelyworkingcode.op.node-id=<hex> --label com.barelyworkingcode.op.project=default --cap-drop ALL --security-opt no-new-privileges --pids-limit 1024 --env OP_HOST_KEY_SHA256=<hex> op-<nodetpl>:<hex> /usr/local/bin/op node up --foreground --end-with-session 10s
+docker start -- default-1
+docker exec --interactive --user dev --workdir /work default-1 sh -c exec /usr/local/bin/op node pipe --attach
+docker rm --force -v -- default-1
+docker build --file <node>/.op/templates/worker.Containerfile --tag op-worker:<hex> --label com.barelyworkingcode.op.built=<time> --label com.barelyworkingcode.op.built-by=<hex> --label com.barelyworkingcode.op.recipe=<hex> --label com.barelyworkingcode.op.template=worker <tmp>/op-build-<n>
+docker volume create --label com.barelyworkingcode.op=1 --label com.barelyworkingcode.op.node-id=<hex> -- op-cache-<pinned>
+docker create --name <pinned>-1 --init --cpus 4 --memory 2g --pull never --label com.barelyworkingcode.op.node-id=<hex> --label com.barelyworkingcode.op.project=<pinned> --cap-drop ALL --security-opt no-new-privileges --pids-limit 1024 --env OP_HOST_KEY_SHA256=<hex> --mount type=bind,source=<node>/.op/mirrors/<pinned>.git,target=/mirror,readonly --mount type=volume,source=op-cache-<pinned>,target=/home/dev/.cache op-worker:<hex> /usr/local/bin/op node up --foreground --end-with-session 10s
+docker start -- <pinned>-1
+docker exec --interactive --user dev --workdir /work <pinned>-1 sh -c exec /usr/local/bin/op node pipe --attach
+docker rm --force -v -- <pinned>-1
+docker volume create --label com.barelyworkingcode.op=1 --label com.barelyworkingcode.op.node-id=<hex> -- op-cache-<other>
+docker create --name <other>-1 --init --cpus 4 --memory 2g --pull never --label com.barelyworkingcode.op.node-id=<hex> --label com.barelyworkingcode.op.project=<other> --cap-drop ALL --security-opt no-new-privileges --pids-limit 1024 --env OP_HOST_KEY_SHA256=<hex> --mount type=bind,source=<node>/.op/mirrors/<other>.git,target=/mirror,readonly --mount type=volume,source=op-cache-<other>,target=/home/dev/.cache op-worker:<hex> /usr/local/bin/op node up --foreground --end-with-session 10s
+docker start -- <other>-1
+docker exec --interactive --user dev --workdir /work <other>-1 sh -c exec /usr/local/bin/op node pipe --attach
+docker rm --force -v -- <other>-1

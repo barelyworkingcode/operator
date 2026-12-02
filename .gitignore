@@ -1,0 +1,4 @@
+dist/
+/.op-test.local
+/test-place
+cover-*/

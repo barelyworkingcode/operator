@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# publish-public <release-tag> [--dry-run]
+# Chief (CoS) only, on the chief node. Pushes ONE squashed snapshot of a private repo, at a release tag,
+# to its public twin. No private history is ever pushed: the public repo gets the tree as one new commit
+# on top of its own history.
+# Steps: tag check -> export tree (git archive, no .git) -> drop the excluded paths -> leak patterns
+# -> secret scan -> commit -> push. Any failure stops with nothing pushed. There is no override.
+#
+# Config dir $PUBLISH_CONF, default ~/.config/chief-publish (outside ~/.op, this folder and every project
+# or worker binding; the owner places these files, the chief never creates, stores or moves them):
+#   target      one line: the public repo URL (the only place this script pushes)
+#   deploy-key  ssh private key, deploy key of the PUBLIC repo only, mode 600 (not needed for a non-ssh target)
+#   known_hosts the public host's ssh key, for an ssh target
+#   exclude     optional: paths to drop from the export, one per line, relative to the repo root
+#   patterns    leak patterns: one extended regex per line, case-sensitive; any match in the export refuses
+# Source clone: $PUBLISH_SRC, default ~/source/op. Secret scan: the clone's scripts/secret-scan if present,
+# else gitleaks. The tag must be release-<YYMMDD.HHMM> and its commit must carry a verified-<12> tag
+# (bin/release-gate).
+set -uo pipefail
+die() { echo "publish-public: $1" >&2; exit 1; }
+usage="usage: publish-public release-<YYMMDD.HHMM> [--dry-run]"
+
+case "${1:-}" in -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+TAG=${1:-}; MODE=${2:-}
+[[ $TAG =~ ^release-[0-9]{6}\.[0-9]{4}$ ]] || die "$usage"
+[ -z "$MODE" ] || [ "$MODE" = --dry-run ] || die "$usage"
+[ "$(id -u)" -ne 0 ] || die "do not run as root"
+[ -z "${OP_SESSION:-}" ] || [[ ${OP_SESSION} == local/chief* || ${OP_SESSION} == chief* ]] || die "only the chief (CoS) publishes; workers and PMs never hold the public credential or push"
+
+CONF=${PUBLISH_CONF:-$HOME/.config/chief-publish}
+SRC=${PUBLISH_SRC:-$HOME/source/op}
+[ -d "$SRC/.git" ] || die "no git clone at $SRC (set PUBLISH_SRC)"
+[ -f "$CONF/target" ] || die "no $CONF/target: the owner places the public repo URL there (one line)"
+[ -s "$CONF/patterns" ] || die "no $CONF/patterns: the owner places the leak patterns there; nothing is published without them"
+URL=$(head -n1 "$CONF/target")
+[ -n "$URL" ] || die "$CONF/target is empty"
+git -C "$SRC" remote -v | awk '{print $2}' | grep -qxF "$URL" && die "target equals a remote of the source clone; refused"
+
+if [[ $URL == *@*:* || $URL == ssh://* ]]; then
+  [ -f "$CONF/deploy-key" ] || die "no $CONF/deploy-key: the owner places a deploy key for the public repo only"
+  perm=$(stat -c %a "$CONF/deploy-key" 2>/dev/null || stat -f %Lp "$CONF/deploy-key")
+  [ "$perm" = 600 ] || die "$CONF/deploy-key must be mode 600"
+  export GIT_SSH_COMMAND="ssh -i $CONF/deploy-key -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$CONF/known_hosts -o StrictHostKeyChecking=yes"
+fi
+
+SHA=$(git -C "$SRC" rev-parse --verify -q "refs/tags/$TAG^{commit}") || die "tag $TAG not in $SRC (fetch tags first)"
+git -C "$SRC" show-ref -q --verify "refs/tags/verified-${SHA:0:12}" || die "no verified-${SHA:0:12} tag: only verified, released commits are published"
+
+W=$(mktemp -d) || die "no temp dir"; trap 'rm -rf "$W"' EXIT
+mkdir "$W/tree" || die "mkdir"
+git -C "$SRC" archive "$SHA" | tar -x -C "$W/tree" || die "export failed"
+if [ -f "$CONF/exclude" ]; then
+  while IFS= read -r p; do
+    [[ -z "$p" || $p == \#* ]] && continue
+    [[ $p == /* || $p == *..* ]] && die "exclude entry must be a relative path inside the repo: $p"
+    rm -rf "${W:?}/tree/$p"
+  done < "$CONF/exclude"
+fi
+
+leak=0
+while IFS= read -r pat; do
+  [[ -z "$pat" || $pat == \#* ]] && continue
+  if grep -rnE -e "$pat" "$W/tree" >"$W/hits" 2>/dev/null; then
+    echo "publish-public: leak pattern hit (pattern not shown):" >&2
+    head -5 "$W/hits" | cut -d: -f1,2 | sed "s|$W/tree/||" >&2
+    leak=1
+  fi
+done < "$CONF/patterns"
+[ -z "$(find "$W/tree" -name '*[0-9][0-9][0-9][0-9]*')" ] || { echo "publish-public: 4-digit file name in export" >&2; leak=1; }
+[ "$leak" = 0 ] || die "leak check failed; nothing pushed"
+if [ -x "$SRC/scripts/secret-scan" ]; then
+  "$SRC/scripts/secret-scan" tree "$W/tree" || die "secret scan blocked the snapshot; nothing pushed. Tell the owner; the chief has no override"
+else
+  command -v gitleaks >/dev/null || die "no scripts/secret-scan in the clone and no gitleaks on PATH; nothing pushed"
+  gitleaks dir "$W/tree" --redact --no-banner || die "gitleaks blocked the snapshot; nothing pushed. Tell the owner; the chief has no override"
+fi
+
+git clone -q "$URL" "$W/pub" || die "cannot clone the public repo (credential or URL)"
+find "$W/pub" -mindepth 1 -maxdepth 1 -not -name .git -exec rm -rf {} +
+cp -a "$W/tree/." "$W/pub/" || die "copy failed"
+git -C "$W/pub" add -A
+git -C "$W/pub" diff --cached --quiet && die "no change from the public head; nothing to publish"
+git -C "$W/pub" -c user.name=release -c user.email=release@invalid commit -q -m "Release $TAG" || die "commit failed"
+git -C "$W/pub" diff --stat HEAD~1 HEAD 2>/dev/null | tail -1
+if [ "$MODE" = --dry-run ]; then echo "publish-public: dry run ok, $TAG ${SHA:0:12} would be pushed"; exit 0; fi
+git -C "$W/pub" push -q origin HEAD || die "push failed"
+echo "publish-public: pushed $TAG ${SHA:0:12}"

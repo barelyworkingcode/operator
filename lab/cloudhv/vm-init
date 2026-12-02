@@ -1,0 +1,51 @@
+#!/bin/sh
+# Minimal PID 1 init for Cloud Hypervisor microVMs:
+# - Mounts writable overlayfs (/dev/vdb) over read-only rootfs (/dev/vda)
+# - Copies kernel ip= DNS nameservers from /proc/net/pnp to /etc/resolv.conf
+# - With op.node=1 on the kernel cmdline, starts op node up --foreground as dev
+# - Starts AF_VSOCK control agent (port 5252) and prints VM_READY on console
+set -eu
+
+if [ "${1:-}" != "--stage2" ]; then
+  mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+  mount -t proc proc /proc 2>/dev/null || true
+  mount -t sysfs sysfs /sys 2>/dev/null || true
+  mount -t tmpfs tmpfs /mnt 2>/dev/null || true
+
+  mkdir -p /mnt/overlay /mnt/newroot
+  mount -t ext4 /dev/vdb /mnt/overlay
+  mkdir -p /mnt/overlay/upper /mnt/overlay/work
+  mount -t overlay overlay \
+    -o lowerdir=/,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work \
+    /mnt/newroot
+
+  mkdir -p /mnt/newroot/mnt/lower /mnt/newroot/dev /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/run /mnt/newroot/tmp
+  mount --move /dev /mnt/newroot/dev
+  mount --move /proc /mnt/newroot/proc
+  mount --move /sys /mnt/newroot/sys
+
+  cd /mnt/newroot
+  pivot_root . mnt/lower
+  exec chroot . /sbin/vm-init --stage2 </dev/console >/dev/console 2>&1
+fi
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null || true
+mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || { mkdir -p /dev/pts && mount -t devpts devpts /dev/pts; }
+
+ip link set lo up || true
+
+# Kernel ip= writes nameservers to /proc/net/pnp, not /etc/resolv.conf.
+if [ -r /proc/net/pnp ] && grep -q '^nameserver ' /proc/net/pnp; then
+  grep '^nameserver ' /proc/net/pnp > /etc/resolv.conf
+else
+  printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > /etc/resolv.conf
+fi
+
+# op.node=1 starts the worker's CMD (op node up --foreground) as dev; its log stays in guest memory.
+if grep -qw 'op.node=1' /proc/cmdline && [ -x /usr/local/bin/op-as-dev ]; then
+  /usr/local/bin/op-as-dev /usr/local/bin/op node up --foreground >/run/op-node.log 2>&1 &
+fi
+
+exec /usr/bin/python3 /usr/local/bin/vsock-agent.py

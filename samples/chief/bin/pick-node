@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# pick-node [--help]: lists each worker host in nodes.conf with its live job count and cap, and prints
+# "pick: <host>" for the online host under its cap with the fewest live jobs (spread, not fill-first).
+# Ties go to the host not picked last (kept in .pick-node-last), then to nodes.conf order. Live jobs are
+# the host's sessions that are not exited or dead. Exit 1 when every host is full or offline.
+# Files: $NODES_CONF, else nodes.conf beside bin/; $PICK_LAST_FILE, else .pick-node-last there.
+set -uo pipefail
+case "${1:-}" in
+  -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  "") ;;
+  *) echo "usage: pick-node [--help]" >&2; exit 2 ;;
+esac
+chief=$(cd "$(dirname "$0")/.." && pwd)
+conf=${NODES_CONF:-$chief/nodes.conf}
+last_file=${PICK_LAST_FILE:-$chief/.pick-node-last}
+[ -r "$conf" ] || { echo "pick-node: cannot read $conf" >&2; exit 2; }
+last=$(cat "$last_file" 2>/dev/null)
+ps_out=$(op ps --json 2>/dev/null | python3 -I -c 'import sys, json
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for r in (d if isinstance(d, list) else d.get("sessions", [])):
+    if r.get("state") not in ("exited", "dead"):
+        print(r.get("target", ""))')
+node_out=$(op node ls 2>&1)
+pick=""; pick_live=999999; pick_is_last=1
+while read -r host cap _; do
+  [[ -z "$host" || "$host" == \#* ]] && continue
+  [[ "$cap" =~ ^[0-9]+$ ]] || { echo "pick-node: bad cap for $host in $conf" >&2; exit 2; }
+  live=$(awk -v h="$host/" 'index($1, h) == 1 {n++} END {print n + 0}' <<<"$ps_out")
+  state=$(awk -v h="$host" '$1 == h {print ($3 == "online") ? "online" : "offline"; exit}' <<<"$node_out")
+  note=""
+  [[ "$state" == online ]] || note=" (offline)"
+  echo "$host  live $live of $cap$note"
+  [[ -n "$note" || $live -ge $cap ]] && continue
+  is_last=0; [[ "$host" == "$last" ]] && is_last=1
+  if [[ -z "$pick" || $live -lt $pick_live || ( $live -eq $pick_live && $is_last -lt $pick_is_last ) ]]; then
+    pick=$host; pick_live=$live; pick_is_last=$is_last
+  fi
+done < "$conf"
+if [[ -n "$pick" ]]; then
+  echo "pick: $pick"
+  printf '%s\n' "$pick" > "$last_file"
+else
+  echo "pick: none, all full or offline"
+  exit 1
+fi

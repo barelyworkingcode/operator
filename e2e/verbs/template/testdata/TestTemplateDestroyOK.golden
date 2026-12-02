@@ -1,0 +1,2 @@
+docker build --file <own>/.op/templates/<name>.Containerfile --tag op-<name>:<hex> --label com.barelyworkingcode.op.built=<time> --label com.barelyworkingcode.op.built-by=<hex> --label com.barelyworkingcode.op.recipe=<hex> --label com.barelyworkingcode.op.template=<name> <tmp>/op-build-<n>
+docker image rm -- op-<name>:<hex>

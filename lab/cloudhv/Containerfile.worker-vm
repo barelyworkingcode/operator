@@ -1,0 +1,14 @@
+# Thin microVM layer over the real op worker image (op template show worker -> worker.Containerfile).
+# The ext4 export drops the image config (USER, ENV, WORKDIR, ENTRYPOINT, CMD), so vm-init and
+# op-as-dev replay it. python3, iproute2 and ping serve the spike's vsock agent and probes only.
+ARG BASE=localhost/op-worker:s0
+FROM ${BASE}
+USER root
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 iproute2 iputils-ping \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /mnt/overlay /mnt/newroot /mnt/lower
+COPY vm-init /sbin/vm-init
+COPY vsock-agent.py /usr/local/bin/vsock-agent.py
+COPY op-as-dev /usr/local/bin/op-as-dev
+RUN chmod 0755 /sbin/vm-init /usr/local/bin/vsock-agent.py /usr/local/bin/op-as-dev

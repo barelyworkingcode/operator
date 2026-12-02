@@ -1,0 +1,19 @@
+{"software": {
+  "pi": {"kind": "tarball", "version": "1.5.2",
+         "url": "https://github.com/badlogic/pi-mono/releases/download/v{version}/pi-linux-{arch}.tar.gz",
+         "arch": {"arm64": "arm64", "amd64": "x64"}, "dir": "/usr/local/pi", "strip": 1,
+         "path": ["/usr/local/pi"], "check": "pi --version"},
+  "git": {"kind": "apt", "packages": ["git"], "check": "git --version"},
+  "go": {"kind": "tarball", "version": "1.27.3", "url": "https://go.dev/dl/go{version}.linux-{arch}.tar.gz",
+         "arch": {"arm64": "arm64", "amd64": "amd64"}, "dir": "/usr/local",
+         "path": ["/usr/local/go/bin"], "check": "go version"},
+  "node": {"kind": "tarball", "version": "24.22.1", "url": "https://nodejs.org/dist/v{version}/node-v{version}-linux-{arch}.tar.xz",
+           "arch": {"arm64": "arm64", "amd64": "x64"}, "dir": "/usr/local/node", "strip": 1, "requires": ["xz-utils"],
+           "path": ["/usr/local/node/bin"], "check": "node --version"},
+  "claude": {"kind": "script", "url": "https://claude.ai/install.sh", "shell": "bash",
+             "path": ["/home/dev/.local/bin"], "check": "claude --version"},
+  "codex": {"kind": "script", "url": "https://chatgpt.com/codex/install.sh", "shell": "sh",
+            "path": ["/home/dev/.local/bin"], "check": "codex --version"},
+  "agy": {"kind": "script", "url": "https://antigravity.google/cli/install.sh", "shell": "bash",
+          "path": ["/home/dev/.local/bin"], "check": "agy --version"}
+}}

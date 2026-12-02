@@ -1,0 +1,10 @@
+# Pins for services/tts. The README install reads these values.
+PIPER_TAG=2023.11.14-2
+PIPER_URL=https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz
+PIPER_SHA256=a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992
+VOICE_NAME=en_US-lessac-low
+VOICE_REV=7d1912925c997866f80a3948d2122926c87a6058
+VOICE_URL=https://huggingface.co/rhasspy/piper-voices/resolve/7d1912925c997866f80a3948d2122926c87a6058/en/en_US/lessac/low/en_US-lessac-low.onnx
+VOICE_SHA256=f7d01dde371555732c4c314111ac79672b1a5ce2fc19266ab42178fd8df7f375
+VOICE_JSON_URL=https://huggingface.co/rhasspy/piper-voices/resolve/7d1912925c997866f80a3948d2122926c87a6058/en/en_US/lessac/low/en_US-lessac-low.onnx.json
+VOICE_JSON_SHA256=45754dfdebb3b8661c3fc564713772deec6e064feeb5b4e9594857dc7305193a

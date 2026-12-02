@@ -1,0 +1,16 @@
+#cloud-config
+users:
+  - name: lab
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - @PUBKEY@
+package_update: true
+packages: [docker.io, docker-buildx, git, rsync, curl, ca-certificates, jq, kmod, iptables, make, xz-utils]
+runcmd:
+  - [bash, -c, "curl -fsSL https://go.dev/dl/go@GOVER@.linux-amd64.tar.gz | tar -C /usr/local -xzf -"]
+  - [bash, -c, "echo 'export PATH=$PATH:/usr/local/go/bin' > /etc/profile.d/go.sh"]
+  - [usermod, -aG, docker, lab]
+  - [sed, -i, "/\\/boot\\/efi/d;/LABEL=BOOT/d", /etc/fstab]
+  - [touch, /var/lib/provisioned]
+power_state: {mode: poweroff, condition: true}

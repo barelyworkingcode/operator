@@ -1,0 +1,7 @@
+#!/bin/sh
+# Runs a command as dev with the worker image's ENV and WORKDIR, which the ext4 export does not carry.
+cd /work || exit 1
+exec setpriv --reuid=1000 --regid=1000 --init-groups env -i \
+  HOME=/home/dev USER=dev LOGNAME=dev TERM=dumb \
+  PATH=/home/dev/.local/bin:/usr/local/pi:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  OP_WORKERS=host OP_CONTAINER=1 "$@"

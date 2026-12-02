@@ -1,0 +1,13 @@
+buildah build --file Containerfile --tag op-worker:abc --label com.barelyworkingcode.op.template=worker <dir>/003
+buildah inspect --type image op-worker:abc
+buildah unshare sh -euc cid=$(buildah from "$1")
+trap 'buildah umount "$cid" >/dev/null 2>&1 || true; buildah rm "$cid" >/dev/null 2>&1 || true' EXIT
+mnt=$(buildah mount "$cid")
+used=$(du -sm "$mnt" | cut -f1)
+rm -f "$2"
+truncate -s "$((used + used / 2 + 128))M" "$2"
+"$3" -q -t ext4 -O ^has_journal -L op-root -d "$mnt" "$2" sh op-worker:abc <dir>/001/vm/images/op-worker_abc.ext4.tmp <dir>/001/bin/mke2fs
+buildah rmi op-worker:abc
+mke2fs -q -F -t ext4 <dir>/001/vm/instances/w-1/overlay.ext4
+mke2fs -q -F -t ext4 -O ^has_journal -d <dir>/001/vm/instances/w-1/seed-<n> <dir>/001/vm/instances/w-1/seed.img
+cloud-hypervisor --kernel <dir>/001/vmlinux --cmdline console=ttyS0 root=/dev/vda ro rootfstype=ext4 panic=1 ip=10.77.0.10::10.77.0.1:255.255.255.0::eth0:off:1.1.1.1:9.9.9.9 init=/usr/local/bin/op -- vm-init --cpus boot=2 --memory size=2048M --disk path=<dir>/001/vm/images/op-worker_abc.ext4,readonly=on,image_type=raw path=<dir>/001/vm/instances/w-1/overlay.ext4,image_type=raw path=<dir>/001/vm/instances/w-1/seed.img,readonly=on,image_type=raw --net tap=op-vm-tap0,mac=02:77:00:00:00:0a --vsock cid=3,socket=<dir>/001/vm/instances/w-1/vsock.sock --api-socket path=<dir>/001/vm/instances/w-1/api.sock --serial file=<dir>/001/vm/instances/w-1/serial.log --console off --seccomp true

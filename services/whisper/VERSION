@@ -1,0 +1,6 @@
+# Pins for services/whisper/Dockerfile. Keep the three values in step with its ARG defaults.
+WHISPER_COMMIT=48f628a84833905ee4a0658ee6d4a5c915ce1997
+WHISPER_TAG=v1.8.7
+MODEL_NAME=ggml-tiny.en.bin
+MODEL_URL=https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
+MODEL_SHA256=921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f

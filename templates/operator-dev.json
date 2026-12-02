@@ -1,0 +1,109 @@
+{
+  "name": "operator-dev",
+  "from": "debian:trixie-slim",
+  "software": [
+    "git",
+    "procps",
+    "iproute2",
+    "jq",
+    "netcat-openbsd",
+    "go",
+    "node",
+    "docker",
+    "cloud-hypervisor",
+    "cloud-hypervisor-kernel",
+    "e2fsprogs",
+    "busybox-static",
+    "pi",
+    "gh",
+    "gstreamer1.0-plugins-base",
+    "gstreamer1.0-plugins-good",
+    "gstreamer1.0-plugins-bad",
+    "gstreamer1.0-libav",
+    "pwdeps",
+    "gitleaks",
+    "playwright",
+    "pwbrowsers",
+    "claude",
+    "codex",
+    "agy"
+  ],
+  "aliases": {
+    "playwright": {
+      "kind": "command",
+      "dir": "/opt/pw",
+      "run": "mkdir -p /opt/pw && cd /opt/pw && npm init -y >/dev/null && npm install --no-audit --no-fund playwright-core@1.64.1 && ln -sf /opt/pw/node_modules/playwright-core/cli.js /opt/pw/cli.js",
+      "requires": [
+        "node"
+      ],
+      "check": "test -f /opt/pw/cli.js"
+    },
+    "pwbrowsers": {
+      "kind": "command",
+      "dir": "/opt/pw-browsers",
+      "run": "mkdir -p /opt/pw-browsers && PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers node /opt/pw/cli.js install-deps webkit chromium && PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers node /opt/pw/cli.js install webkit chromium && apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "env": {
+        "PLAYWRIGHT_BROWSERS_PATH": "/opt/pw-browsers"
+      },
+      "requires": [
+        "playwright",
+        "pwdeps"
+      ],
+      "check": "ls /opt/pw-browsers | grep -q webkit && ls /opt/pw-browsers | grep -q chromium"
+    },
+    "gitleaks": {
+      "kind": "tarball",
+      "version": "8.30.1",
+      "url": "https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_{arch}.tar.gz",
+      "arch": {"arm64": "arm64", "amd64": "x64"},
+      "dir": "/usr/local/gitleaks",
+      "path": ["/usr/local/gitleaks"],
+      "check": "gitleaks version | grep -qx 8.30.1"
+    },
+    "pwdeps": {
+      "kind": "apt",
+      "packages": [
+        "libnss3",
+        "libnspr4"
+      ],
+      "check": "ls /usr/lib/*/libnss3.so"
+    },
+    "docker": {
+      "kind": "apt",
+      "packages": [
+        "docker.io",
+        "docker-cli",
+        "iptables"
+      ],
+      "check": "docker --version && dockerd --version"
+    },
+    "cloud-hypervisor": {
+      "kind": "command",
+      "run": "arch=$(uname -m); case \"$arch\" in x86_64) bin=cloud-hypervisor-static; sha=ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59 ;; aarch64) bin=cloud-hypervisor-static-aarch64; sha=\"\" ;; *) echo \"unsupported arch: $arch\" >&2; exit 1 ;; esac && curl -fsSLo /usr/local/bin/cloud-hypervisor \"https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/$bin\" && { [ -z \"$sha\" ] || printf '%s  /usr/local/bin/cloud-hypervisor\\n' \"$sha\" | sha256sum -c -; } && chmod 0755 /usr/local/bin/cloud-hypervisor",
+      "check": "cloud-hypervisor --version | grep -q v55.0"
+    },
+    "cloud-hypervisor-kernel": {
+      "kind": "command",
+      "run": "arch=$(uname -m); case \"$arch\" in x86_64) bin=vmlinux-x86_64; sha=77690853bc1ebe56aa316e602c3b98f8cbb708c280980d90c4e4d00169ae15e4 ;; *) echo \"unsupported arch: $arch\" >&2; exit 1 ;; esac && install -d -m 0755 /usr/local/share/cloud-hypervisor && curl -fsSLo /usr/local/share/cloud-hypervisor/vmlinux \"https://github.com/cloud-hypervisor/linux/releases/download/ch-release-v7.2.8-20261125/$bin\" && printf '%s  /usr/local/share/cloud-hypervisor/vmlinux\\n' \"$sha\" | sha256sum -c - && chmod 0644 /usr/local/share/cloud-hypervisor/vmlinux",
+      "check": "printf '77690853bc1ebe56aa316e602c3b98f8cbb708c280980d90c4e4d00169ae15e4  /usr/local/share/cloud-hypervisor/vmlinux\\n' | sha256sum -c -"
+    },
+    "e2fsprogs": {
+      "kind": "apt",
+      "packages": [
+        "e2fsprogs"
+      ],
+      "check": "mke2fs -V"
+    },
+    "busybox-static": {
+      "kind": "apt",
+      "packages": [
+        "busybox-static"
+      ],
+      "check": "test -x /bin/busybox"
+    }
+  },
+  "cpus": 4,
+  "memory": "6g",
+  "mounts": [],
+  "work": "/work"
+}

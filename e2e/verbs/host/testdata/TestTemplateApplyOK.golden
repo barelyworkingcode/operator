@@ -1,0 +1,9 @@
+docker build --file <root>/op1/.op/templates/<tmpl>.Containerfile --tag op-<tmpl>:<hex> --label com.barelyworkingcode.op.built=<time> --label com.barelyworkingcode.op.built-by=<hex> --label com.barelyworkingcode.op.recipe=<hex> --label com.barelyworkingcode.op.template=<tmpl> <tmp>/op-build-<n>
+docker volume create --label com.barelyworkingcode.op=1 --label com.barelyworkingcode.op.node-id=<hex> -- <host>-work
+docker volume create --label com.barelyworkingcode.op=1 --label com.barelyworkingcode.op.node-id=<hex> -- <host>-node
+docker create --name <host> --init --pull never --label com.barelyworkingcode.op.node-id=<hex> --env OP_HOST_KEY_SHA256=<hex> --mount type=volume,source=<host>-work,target=/work --mount type=volume,source=<host>-node,target=/home/dev/.op/node/tailnet op-<tmpl>:<hex>
+docker build --file <root>/op1/.op/templates/<tmpl>.Containerfile --tag op-<tmpl>:<hex> --label com.barelyworkingcode.op.built=<time> --label com.barelyworkingcode.op.built-by=<hex> --label com.barelyworkingcode.op.recipe=<hex> --label com.barelyworkingcode.op.template=<tmpl> <tmp>/op-build-<n>
+docker rm --force -v -- <host>
+docker create --name <host> --init --pull never --label com.barelyworkingcode.op.node-id=<hex> --env OP_HOST_KEY_SHA256=<hex> --mount type=volume,source=<host>-work,target=/work --mount type=volume,source=<host>-node,target=/home/dev/.op/node/tailnet op-<tmpl>:<hex>
+docker rm --force -v -- <host>
+docker build --file <root>/op1/.op/templates/<tmpl>.Containerfile --tag op-<tmpl>:<hex> --label com.barelyworkingcode.op.built=<time> --label com.barelyworkingcode.op.built-by=<hex> --label com.barelyworkingcode.op.recipe=<hex> --label com.barelyworkingcode.op.template=<tmpl> <tmp>/op-build-<n>

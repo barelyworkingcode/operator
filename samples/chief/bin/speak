@@ -1,0 +1,25 @@
+#!/bin/sh
+# speak <text>: says the text aloud through a node's tts/1 service (`op service test`) and plays it here.
+# The node is $SPEAK_HOST (a name from `op node ls`); unset, this node's own service.
+# macOS: afplay. Linux: paplay, aplay or ffplay if present. A host with no player keeps the
+# audio and prints its path so it can be fetched.
+case "${1:-}" in
+  -h|--help|"") sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; [ -n "${1:-}" ]; exit $? ;;
+esac
+dir=$(mktemp -d "${TMPDIR:-/tmp}/speak.XXXXXX") || exit 1
+in=$dir/text.txt
+out=$dir/speech.wav
+printf '%s' "$*" > "$in"
+if [ -n "${SPEAK_HOST:-}" ]; then
+  op service test tts/1 "$in" --host "$SPEAK_HOST" --out "$out" >/dev/null || { rc=$?; rm -rf "$dir"; exit $rc; }
+else
+  op service test tts/1 "$in" --out "$out" >/dev/null || { rc=$?; rm -rf "$dir"; exit $rc; }
+fi
+rm -f "$in"
+for p in "afplay" "paplay" "aplay -q" "ffplay -nodisp -autoexit -loglevel quiet"; do
+  # shellcheck disable=SC2086 # $p is a player command with its flags
+  set -- $p
+  if command -v "$1" >/dev/null 2>&1; then "$@" "$out"; rc=$?; rm -rf "$dir"; exit $rc; fi
+done
+echo "speak: no audio player on this host; audio kept at $out" >&2
+echo "$out"

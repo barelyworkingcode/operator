@@ -1,0 +1,9 @@
+docker volume create --label com.barelyworkingcode.op=1 --label com.barelyworkingcode.op.node-id=<hex> -- <host>-work
+docker volume create --label com.barelyworkingcode.op=1 --label com.barelyworkingcode.op.node-id=<hex> -- <host>-node
+docker create --name <host> --init --pull never --label com.barelyworkingcode.op.node-id=<hex> --env OP_HOST_KEY_SHA256=<hex> --mount type=volume,source=<host>-work,target=/work --mount type=volume,source=<host>-node,target=/home/dev/.op/node/tailnet op-<tmpl>:<hex>
+docker start -- <host>
+docker exec --user root <host> chown dev:dev /work
+docker exec --user root <host> sh -c [ -d "$1" ] || exit 0; chown dev:dev "$1" && chmod 0700 "$1" sh /home/dev/.op/node/tailnet
+docker exec --interactive --user dev --workdir /work <host> sh -c exec /usr/local/bin/op node pipe --attach
+docker exec --interactive --user dev --workdir /work <host> sh -c exec /usr/local/bin/op node pipe --attach
+docker stop -- <host>

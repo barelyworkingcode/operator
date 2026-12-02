@@ -1,0 +1,20 @@
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      iproute2 \
+      iputils-ping \
+      python3 \
+      util-linux \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 1000 -s /bin/bash dev \
+    && mkdir -p /work /mnt/overlay /mnt/newroot /mnt/lower \
+    && chown dev:dev /work
+
+COPY vm-init /sbin/vm-init
+COPY vsock-agent.py /usr/local/bin/vsock-agent.py
+RUN chmod 0755 /sbin/vm-init /usr/local/bin/vsock-agent.py

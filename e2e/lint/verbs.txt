@@ -1,0 +1,122 @@
+version
+help
+whoami
+node refusals
+start
+stop
+cancel
+resume
+kill
+ps
+peek
+assets
+send
+slash
+attach
+wait
+questions
+answer
+logs
+stats
+trace
+note
+ask
+rename
+waiting
+topic new
+topic show
+topic ls
+topic log
+topic rename
+topic done
+topic reopen
+topic members
+topic audit
+pair add
+pair rm
+pair ls
+chief set
+start chief
+goal add
+goal ls
+goal done
+goal rm
+release add
+release ls
+secret add
+secret ls
+secret rm
+project create
+project set
+project launch
+project ls
+project show
+project rm
+project grant add
+project grant rm
+project grant ls
+project rotate
+tool add
+tool ls
+tool rm
+tool config add
+tool config rm
+tool config default
+tool show
+mcp add
+mcp ls
+mcp rm
+mcp bridge
+service add
+service ls
+service rm
+service test
+agent ls
+agent show
+git-credential
+container add
+container up
+container down
+container rm
+container ls
+container show
+container set
+container shell
+template create
+template add
+template rm
+template show
+template build
+template apply
+template destroy
+template ls
+template update
+node up
+node down
+node add
+node set
+node sweep
+node jobs ls
+node jobs run
+node sync
+node show
+node pipe
+node top
+node repair
+node join
+node leave
+node restart
+node ls
+setup
+owner login
+owner status
+owner passkey
+owner recovery
+owner approve
+page link
+page focus
+page mockup
+notify test
+notify send
+notify log
+usage

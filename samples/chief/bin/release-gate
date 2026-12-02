@@ -1,0 +1,111 @@
+#!/usr/bin/env -S python3 -I
+"""Release gate: a verified full run is an annotated git tag on the released commit.
+
+  release-gate head [branch]           full sha of main, or of a named branch (gh, read only)
+  release-gate cmd <sha>               the one command a worker runs in its container: full run, then tag and push
+  release-gate check <sha>             exit 0 only if tag verified-<12 chars> exists in the clone
+                                       and points at exactly that 40-char sha (or override-<12> does)
+  release-gate override <sha> --quote <owner's words> --reason <why>
+                                       create the local tag override-<12> for ONE release (owner's typed word only)
+
+The clone is $RELEASE_GATE_REPO, default ~/source/op; its GitHub repo is $RELEASE_GATE_GH_REPO
+(owner/repo), else what `gh repo view` says in the clone. check reads the clone only (run
+`git fetch --tags origin` there first; the release step does). The full run is $RELEASE_GATE_TEST,
+default op's own `go run ./e2e/cmd/optest run --in-place --full`; it must print one summary line
+`<label>: pass N fail M skip S`. The runner pushes verified-<12> only after GATE-EXIT 0 and exactly
+one clean line (fail 0 skip 0); the tag message holds that line, the node and the time. The tag name is a lookup; the full sha is compared.
+Trust: the runner is a model worker with a project credential, so the tag is a record, not a proof.
+A tag covers the SOURCE at that sha, not a built or signed binary.
+"""
+import os, re, subprocess, sys, datetime
+
+CLONE = os.environ.get("RELEASE_GATE_REPO") or os.path.expanduser("~/source/op")
+TEST = os.environ.get("RELEASE_GATE_TEST") or "go run ./e2e/cmd/optest run --in-place --full"
+SHA = re.compile(r"[0-9a-f]{40}")
+SUMMARY = re.compile(r"^[A-Za-z0-9_.-]+: pass ([0-9]+) fail ([0-9]+) skip ([0-9]+)\b.*$", re.M)
+
+def die(msg, code=1):
+    print("release-gate: " + msg, file=sys.stderr); sys.exit(code)
+
+def full_sha(s):
+    if not SHA.fullmatch(s or ""): die("need the full 40-char lowercase hex sha, never a branch or short sha: %r" % s, 2)
+    return s
+
+def git(*a):
+    r = subprocess.run(["git", "-C", CLONE] + list(a), capture_output=True, text=True)
+    return r.returncode, r.stdout.strip()
+
+def gh_repo():
+    repo = os.environ.get("RELEASE_GATE_GH_REPO")
+    if repo: return repo
+    r = subprocess.run(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=CLONE, capture_output=True, text=True)
+    if r.returncode or "/" not in r.stdout: die("cannot tell the GitHub repo; set RELEASE_GATE_GH_REPO=owner/repo")
+    return r.stdout.strip()
+
+def cmd_head(branch="main"):
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", branch) or ".." in branch: die("bad branch name", 2)
+    if not os.path.isdir(CLONE) and not os.environ.get("RELEASE_GATE_GH_REPO"): die("clone not found: " + CLONE)
+    r = subprocess.run(["gh", "api", "repos/%s/commits/%s" % (gh_repo(), branch), "--jq", ".sha"], capture_output=True, text=True)
+    s = r.stdout.strip()
+    if r.returncode or not SHA.fullmatch(s): die("cannot read the head of %s: %s" % (branch, r.stderr.strip()))
+    print(s)
+
+def cmd_cmd(sha):
+    sha = full_sha(sha); tag = "verified-" + sha[:12]
+    # Runs in the repo's checkout inside the worker's box. Marker lines are printed by the shell, not typed by anyone.
+    # The tag is created and pushed only on exit 0 and exactly one clean summary line.
+    print("git fetch -q origin main && git checkout -q --detach %s && "
+          "[ \"$(git rev-parse HEAD)\" = %s ] && [ -z \"$(git status --porcelain)\" ] && "
+          "{ echo \"GATE-HEAD $(git rev-parse HEAD)\"; echo \"GATE-NODE $(hostname)\"; "
+          "%s >/tmp/gate.out 2>&1; rc=$?; tail -n 40 /tmp/gate.out; echo \"GATE-EXIT $rc\"; "
+          "sum=$(grep -E '^[A-Za-z0-9_.-]+: pass [1-9][0-9]* fail 0 skip 0( |$)' /tmp/gate.out); "
+          "if [ $rc -eq 0 ] && [ \"$(printf %%s \"$sum\" | grep -c .)\" = 1 ]; then "
+          "git -c user.name=release-gate -c user.email=release-gate@localhost tag -a %s %s -m \"$sum; node $(hostname); $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)\" && "
+          "git push origin refs/tags/%s; echo \"GATE-TAG $?\"; else echo \"GATE-TAG none\"; fi; }"
+          % (sha, sha, TEST, tag, sha, tag))
+
+def tag_info(name, sha):
+    """(message, None) if annotated tag `name` exists and points at the full sha, else (None, why)."""
+    rc, t = git("cat-file", "-t", "refs/tags/" + name)
+    if rc: return None, "no tag " + name
+    if t != "tag": return None, "tag %s is not annotated" % name
+    rc, c = git("rev-parse", "refs/tags/%s^{commit}" % name)
+    if rc or c != sha: return None, "tag %s points at %s, not %s" % (name, c, sha)
+    rc, m = git("tag", "-l", "--format=%(contents)", name)
+    return m, None
+
+def cmd_override(sha, quote, reason):
+    sha = full_sha(sha); name = "override-" + sha[:12]
+    if not quote.strip() or not reason.strip(): die("--quote (the owner's typed words) and --reason are both required", 2)
+    rc, _ = git("rev-parse", "--verify", "-q", sha + "^{commit}")
+    if rc: die("commit %s is not in the clone %s" % (sha, CLONE))
+    msg = "OVERRIDE: %s; %s" % (" ".join(quote.split()), " ".join(reason.split()))
+    rc, out = git("-c", "user.name=release-gate", "-c", "user.email=release-gate@localhost", "tag", "-a", name, sha, "-m", msg)
+    if rc: die("cannot create %s (already there?): %s" % (name, out))
+    print("override tag %s created locally in %s; push it with: git -C %s push origin refs/tags/%s" % (name, CLONE, CLONE, name))
+
+def cmd_check(sha):
+    sha = full_sha(sha)
+    if not os.path.isdir(CLONE): die("clone not found: " + CLONE)
+    vname = "verified-" + sha[:12]
+    m, why = tag_info(vname, sha)
+    if m is not None:
+        s = SUMMARY.search(m)
+        if not s or int(s.group(2)) or int(s.group(3)) or not int(s.group(1)): die("tag %s is not a clean run: %r" % (vname, m))
+        print("verified ok " + sha); print(m); return
+    oname = "override-" + sha[:12]
+    om, owhy = tag_info(oname, sha)
+    if om is not None:
+        if not om.startswith("OVERRIDE:"): die("tag %s lacks an OVERRIDE message" % oname)
+        print("OVERRIDE (verification skipped by the owner) " + sha); print(om); return
+    die("no verified tag for %s (%s); fetch tags, or start a full run" % (sha, why))
+
+a = sys.argv[1:]
+try:
+    if a[:1] in (["-h"], ["--help"]): print(__doc__.strip()); sys.exit(0)
+    if a[:1] == ["head"] and len(a) in (1, 2): cmd_head(*a[1:])
+    elif a[:1] == ["override"] and len(a) == 6 and a[2] == "--quote" and a[4] == "--reason": cmd_override(a[1], a[3], a[5])
+    elif a[:1] == ["cmd"] and len(a) == 2: cmd_cmd(a[1])
+    elif a[:1] == ["check"] and len(a) == 2: cmd_check(a[1])
+    else: die(__doc__.split("\n\n")[0].strip(), 2)
+except FileNotFoundError as e: die(str(e))
