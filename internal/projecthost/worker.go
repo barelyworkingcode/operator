@@ -77,7 +77,6 @@ type WorkerOptions struct {
 	Mirror              string // host path of the bare mirror
 	Cache               string // a volume name, a host folder, or "" for none
 	Home                string // the image user's home in the container, e.g. /home/dev
-	CodexAuthDir        string // "" mounts nothing
 	Topic, Node         string // topic the container serves and the node that made it; "" sets no label
 	NodeID              string // the id of the node that made it; labels the container
 }
@@ -105,11 +104,6 @@ func WorkerSpec(o WorkerOptions) (hosts.Host, container.CreateSpec) {
 			rowMounts = append(rowMounts, hosts.Mount{Mount: mount.Mount{Source: o.Cache, Target: cacheTarget, Mode: "rw"}, Origin: hosts.OriginHost})
 		}
 	}
-	host := hosts.Host{Name: o.Host, Kind: hosts.KindContainer, Container: &hosts.Container{
-		Template: o.Template.Name, TemplateRevision: o.Rev, Image: o.Image, Lifetime: hosts.Persistent,
-		CPUs: cpus, Memory: mem, Mounts: rowMounts, NodeMain: true, Runtime: o.Runtime, Project: o.Key, Worker: true,
-		Dir: o.Dir, Topic: o.Topic,
-	}}
 	labels := map[string]string{container.ProjectLabel: o.Key, container.NodeIDLabel: o.NodeID}
 	if o.Topic != "" {
 		labels[container.TopicLabel] = o.Topic
@@ -117,14 +111,17 @@ func WorkerSpec(o WorkerOptions) (hosts.Host, container.CreateSpec) {
 	if o.Node != "" {
 		labels[container.NodeLabel] = o.Node
 	}
-	spec := container.CreateSpec{
-		Name: o.Host, Image: o.Image, CPUs: cpus, Memory: mem, Init: true, Mounts: mounts,
-		Labels:     labels,
-		CapDropAll: true, NoNewPrivs: true, PidsLimit: 1024,
-		Cmd: append([]string(nil), NodeCmd...), TZ: HostZone(),
-	}
-	host.Container.HostKey, spec.HostKeySum = hosts.NewHostKey()
-	return host, spec
+	return hardenedSpec(
+		o.Host,
+		&hosts.Container{
+			Template: o.Template.Name, TemplateRevision: o.Rev, Image: o.Image, Lifetime: hosts.Persistent,
+			CPUs: cpus, Memory: mem, Mounts: rowMounts, Runtime: o.Runtime, Project: o.Key, Worker: true,
+			Dir: o.Dir, Topic: o.Topic,
+		},
+		mounts,
+		labels,
+		false,
+	)
 }
 
 // storageMount mounts a worker's cache: a host folder when source is a path, else the engine's volume of that name.

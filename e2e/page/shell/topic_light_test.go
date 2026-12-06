@@ -4,7 +4,6 @@
 package shell
 
 import (
-	"strconv"
 	"strings"
 	"testing"
 
@@ -12,7 +11,7 @@ import (
 	"barelyworkingcode/operator/e2e/page"
 )
 
-// TestTopicLight: an open topic row shows its whole title, folds its details and Mark done behind the status light, and keeps the light and
+// TestTopicLight: an open topic row shows its title on one line (the full title on hover), its PM and worker summary, folds its details and Mark done behind the status light, and keeps the light and
 // the title as two separate targets. The light is 44px on the phone.
 func TestTopicLight(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
@@ -22,12 +21,10 @@ func TestTopicLight(t *testing.T) {
 			title += " wrapping"
 		}
 		title = title[:79] + "x"
-		id := newTopic(t, op1, title)
+		id := op1.NewTopic(t, title)
 		w := op1.Session(t)
 		op1.WaitState(t, w, "idle")
-		if r := op1.Op(t, "send", w, "--topic", id, "hello"); r.Exit != 0 {
-			t.Fatalf("send --topic: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", w, "--topic", id, "hello")
 		rec := showTopic(t, op1, id)
 		op1.WaitState(t, rec.Lead, "idle")
 		op1.WaitState(t, w, "idle")
@@ -39,20 +36,28 @@ func TestTopicLight(t *testing.T) {
 		tab.WaitSel(t, row)
 		tab.Settled(t)
 
-		// the title wraps in full; no light state or chip is lit on a fresh topic
-		var tn struct {
-			Cut  bool
-			Wrap string
+		// one Overview pane holds Status, Nodes and Usage; the title stays on one line with the full text on hover; no chip is lit on a fresh topic
+		if tab.Count(t, `.pane[data-kind="status"]`) != 0 || tab.Count(t, `.pane[data-kind="nodes"] [data-part="status"]`) != 1 || tab.Count(t, `.pane[data-kind="nodes"] [data-part="nodes"]`) != 1 {
+			t.Fatal("Status and Nodes are not one Overview pane")
 		}
-		tab.Eval(t, `(() => { const e = document.querySelector('`+row+` .tn'); return {cut: e.scrollWidth > e.clientWidth, wrap: getComputedStyle(e).whiteSpace}; })()`, &tn)
-		if tn.Cut || tn.Wrap == "nowrap" {
-			t.Fatalf("title is cut: scrollWidth over clientWidth %v, white-space %q", tn.Cut, tn.Wrap)
+		if v.IsTablet() && tab.Count(t, `.pane[data-kind="nodes"] > .phead > [data-act="pane-pin"]`) != 1 {
+			t.Fatal("Overview header has no pin button")
+		}
+		var tn struct {
+			Wrap, Title string
+		}
+		tab.Eval(t, `(() => { const e = document.querySelector('`+row+` .tn'); return {wrap: getComputedStyle(e).whiteSpace, title: e.title}; })()`, &tn)
+		if tn.Wrap != "nowrap" || tn.Title != title {
+			t.Fatalf("title white-space %q, title attribute %q", tn.Wrap, tn.Title)
+		}
+		if got := tab.Text(t, row+" .tmeta"); !strings.HasPrefix(got, "PM idle") || !strings.Contains(got, "1 worker") || tab.Count(t, row+" .tlast") != 1 {
+			t.Fatalf("row meta %q, want PM idle and 1 worker, and a last line", got)
 		}
 		if got := tab.Text(t, row+" .tn"); got != title {
 			t.Fatalf("title %q, want %q", got, title)
 		}
-		if n := tab.Count(t, row+" .tasks"); n != 0 {
-			t.Fatalf("fresh topic shows %d asks-you chips", n)
+		if n := tab.Count(t, row+` [data-act="tree-answer"]`) + tab.Count(t, row+" .taskrow"); n != 0 {
+			t.Fatalf("fresh topic shows %d asks-you elements", n)
 		}
 		tab.Wait(t, `(sel) => document.querySelector(sel).classList.contains("idle")`, row+" .tlight .light")
 
@@ -74,20 +79,11 @@ func TestTopicLight(t *testing.T) {
 		tab.Tap(t, light)
 		tab.WaitSel(t, detail)
 		tab.Wait(t, `(sel) => document.querySelector(sel).getAttribute("aria-expanded") === "true"`, light)
+		if tab.Count(t, ".nodes .srow.mem") == 0 {
+			t.Fatal("expanded row lists no member sessions")
+		}
 		if tab.Count(t, done) != 1 || tab.Count(t, row+` .tdetail [data-act="tree-open"]`) != 1 {
 			t.Fatal("expanded row lacks Mark done or Open")
-		}
-		if got := tab.Text(t, detail); !strings.Contains(got, "idle") {
-			t.Fatalf("detail %q does not show the idle state", got)
-		}
-		// Sessions counts the members the topic lists; Waits on names nobody on a fresh topic (it is not the owner).
-		var rows map[string]string
-		tab.Eval(t, `(() => { const o = {}; document.querySelectorAll('`+detail+` .tdetail-row').forEach(r => { const s = r.querySelectorAll("span"); o[s[0].textContent] = s[1].textContent; }); return o; })()`, &rows)
-		if want := strconv.Itoa(len(topicMembers(showTopic(t, op1, id)))); !strings.HasPrefix(rows["Sessions"], want+" ") {
-			t.Fatalf("Sessions row %q, topic has %s members", rows["Sessions"], want)
-		}
-		if w, ok := rows["Waits on"]; !ok || w == "" || w == "you" {
-			t.Fatalf("Waits on row %q on a topic nobody waits on", w)
 		}
 		tab.Tap(t, light)
 		tab.WaitGone(t, detail)
@@ -115,6 +111,21 @@ func TestTopicLight(t *testing.T) {
 		tab.WaitSel(t, leadWin)
 		back()
 		tab.WaitSel(t, detail)
+
+		// a worker asking the owner turns the row to Asks you with an Answer button that opens the asking worker
+		op1.MustAsWorker(t, w, "ask", "which-road-"+id+"?", "--no-forward")
+		tab.WaitSel(t, row+` [data-act="tree-answer"]`)
+		tab.Tap(t, row+` [data-act="tree-answer"]`)
+		tab.WaitSel(t, `form.compose[data-sid$="/`+w+`"]`)
+		back()
+		tab.WaitSel(t, detail)
+
+		// no sideways scroll on the phone, with the long title and the asks-you row
+		var over bool
+		tab.Eval(t, `document.documentElement.scrollWidth > window.innerWidth || (document.querySelector(".phone") !== null && document.querySelector(".phone").scrollWidth > document.querySelector(".phone").clientWidth)`, &over)
+		if over && v.Touch {
+			t.Fatal("the page scrolls sideways")
+		}
 
 		// Mark done is in the expanded row: the first tap arms (a PM runs), the second closes the topic
 		tab.Tap(t, done)

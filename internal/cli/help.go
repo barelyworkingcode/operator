@@ -102,6 +102,7 @@ var verbScopes = map[string]verbScope{
 	"owner approve":       {Method: "approve"},
 	"page link":           {Method: "page.link"},
 	"page focus":          {Method: "page.focus"},
+	"page apps":           {Method: "page.apps"},
 	"page mockup":         {Method: "mockup.open"},
 	"project create":      {Method: "project.put"},
 	"project set":         {Method: "project.put"},
@@ -220,14 +221,12 @@ func helpVerb(deps base.Deps, verbs *[]base.Verb) base.Verb {
 				return helpList(*verbs, ""), nil
 			}
 			if len(c.Args) == 0 {
-				caller, online := helpCaller(deps, c.Trace)
+				scoped, online := scopeVerbs(deps, c.Trace, *verbs)
+				note := ""
 				if !online {
-					return helpList(filterVerbs(*verbs, allowOffline), offlineHelpNote), nil
+					note = offlineHelpNote
 				}
-				if _, scoped := helpRoleKind(caller); !scoped {
-					return helpList(*verbs, ""), nil
-				}
-				return helpList(filterVerbs(*verbs, allowCaller(caller)), ""), nil
+				return helpList(scoped, note), nil
 			}
 			if c.Args[0] == exitCodesTopic {
 				if len(c.Args) > 1 {
@@ -352,15 +351,15 @@ func filterVerbs(verbs []base.Verb, allow func(verbScope) bool) []base.Verb {
 	return out
 }
 
-func scopeVerbs(deps base.Deps, trace string, verbs []base.Verb) []base.Verb {
+func scopeVerbs(deps base.Deps, trace string, verbs []base.Verb) ([]base.Verb, bool) {
 	caller, online := helpCaller(deps, trace)
 	if !online {
-		return filterVerbs(verbs, allowOffline)
+		return filterVerbs(verbs, allowOffline), false
 	}
 	if _, scoped := helpRoleKind(caller); !scoped {
-		return verbs
+		return verbs, true
 	}
-	return filterVerbs(verbs, allowCaller(caller))
+	return filterVerbs(verbs, allowCaller(caller)), true
 }
 
 // sessionVerbs is the order of the verbs that act on a session; they head the list.

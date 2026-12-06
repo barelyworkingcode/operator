@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os/exec"
@@ -109,17 +110,7 @@ func failureMessage(stderr []byte) string {
 			s = s[1:]
 		}
 	}
-	return string(trimSpace(s))
-}
-
-func trimSpace(b []byte) []byte {
-	for len(b) > 0 && b[0] == ' ' {
-		b = b[1:]
-	}
-	for len(b) > 0 && b[len(b)-1] == ' ' {
-		b = b[:len(b)-1]
-	}
-	return b
+	return string(bytes.Trim(s, " "))
 }
 
 var extByType = map[string]string{

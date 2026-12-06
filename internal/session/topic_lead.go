@@ -55,7 +55,14 @@ func leadInstructions(stateDir, id string) string {
 	return fmt.Sprintf(leadSkill, id, title, id) + projectText
 }
 
-func leadName(id string) string { return "lead-" + id[len(id)-6:] }
+func leadName(id string) string {
+	if ref := topic.Short(id); ref != id {
+		project, issue, _ := strings.Cut(ref, "#")
+		name := "lead-" + issue + "-" + project
+		return name[:min(len(name), 24)]
+	}
+	return "lead-" + id[len(id)-6:]
+}
 
 // LeadOf is the topic the session leads, or "" for any other session. The node's ask label reads it.
 func (m *Manager) LeadOf(name string) string {

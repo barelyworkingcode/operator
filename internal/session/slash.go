@@ -89,12 +89,13 @@ func isOpSlash(name string) bool {
 	return slices.ContainsFunc(opSlash, func(c adapter.SlashCommand) bool { return c.Name == name })
 }
 
-// slashTable is what a session lists: op's rows first, then the tool's. A terminal session has no
-// /cancel, since that would fail; a tool with no table adds nothing.
+// slashTable is what a session lists: op's rows first, then the tool's. A terminal session, or one whose
+// tool cannot be interrupted, has no /cancel, since that would fail; a tool with no table adds nothing.
 func slashTable(rec *Record, a adapter.Adapter) []adapter.SlashCommand {
 	var table []adapter.SlashCommand
+	_, interrupts := a.(adapter.Interrupter)
 	for _, c := range opSlash {
-		if c.Name == "cancel" && isTerminalSession(rec) {
+		if c.Name == "cancel" && (isTerminalSession(rec) || !interrupts) {
 			continue
 		}
 		table = append(table, c)

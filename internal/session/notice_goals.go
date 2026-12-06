@@ -32,13 +32,29 @@ func (m *Manager) setGoalNoticed(since time.Time) {
 	m.notices.mu.Unlock()
 }
 
-func (m *Manager) clearGoalResumeIfProgressed(turns int) {
-	m.notices.mu.Lock()
+func (m *Manager) clearGoalResumeLocked(turns int) {
 	if len(m.notices.goalResumeAttempts) > 0 && turns > m.notices.goalResumeTurns+1 {
 		m.notices.goalResumeAttempts = nil
 		m.notices.goalResumeCappedFor = time.Time{}
 	}
+}
+
+func (m *Manager) clearGoalResumeIfProgressed(turns int) {
+	m.notices.mu.Lock()
+	m.clearGoalResumeLocked(turns)
 	m.notices.mu.Unlock()
+}
+
+func (m *Manager) sendGoalsNotice(rec *Record, lines []string, goals []Goal, now, noticedSince time.Time) {
+	if pending := rec.Pending(); len(pending) > 0 {
+		lines = append(lines, formatPendingQuestionsLine(pending, now))
+	}
+	lines = append(lines, formatGoalLines(goals)...)
+	if _, _, err := m.noticeTarget(rec.Name(), NoticeGoals, strings.Join(lines, "\n")); err != nil {
+		m.log(rec.Name(), "session.notice", "error", "cannot send the goals notice to "+rec.Name(), "", err)
+		return
+	}
+	m.setGoalNoticed(noticedSince)
 }
 
 func (m *Manager) loadGoalsForWatch() ([]Goal, bool) {
@@ -78,20 +94,11 @@ func (m *Manager) goalRemindTick(chief *Record, cfg watchConfig, now time.Time) 
 	if !ok || len(goals) == 0 {
 		return
 	}
-	lines := []string{
+	m.sendGoalsNotice(chief, []string{
 		fmt.Sprintf("local/%s %s for %s since %s with %d active goal(s)",
 			chief.Name(), st.State, now.Sub(st.Since).Truncate(time.Second),
 			st.Since.UTC().Format(time.RFC3339), len(goals)),
-	}
-	if pending := chief.Pending(); len(pending) > 0 {
-		lines = append(lines, formatPendingQuestionsLine(pending, now))
-	}
-	lines = append(lines, formatGoalLines(goals)...)
-	if _, _, err := m.noticeTarget(chief.Name(), NoticeGoals, strings.Join(lines, "\n")); err != nil {
-		m.log(chief.Name(), "session.notice", "error", "cannot send the goals notice to "+chief.Name(), "", err)
-		return
-	}
-	m.setGoalNoticed(st.Since)
+	}, goals, now, st.Since)
 }
 
 func isUnexpectedChiefExit(st Status) bool {
@@ -154,23 +161,12 @@ func (m *Manager) goalAutoResume(ctx context.Context, now time.Time) {
 	if len(unanswered) > 0 {
 		lines = append(lines, "unanswered messages before exit: "+strings.Join(unanswered, ", "))
 	}
-	if pending := rec.Pending(); len(pending) > 0 {
-		lines = append(lines, formatPendingQuestionsLine(pending, now))
-	}
-	lines = append(lines, formatGoalLines(goals)...)
-	if _, _, err := m.noticeTarget(rec.Name(), NoticeGoals, strings.Join(lines, "\n")); err != nil {
-		m.log(rec.Name(), "session.notice", "error", "cannot send the goals notice to "+rec.Name(), "", err)
-		return
-	}
-	m.setGoalNoticed(rec.Status().Since)
+	m.sendGoalsNotice(rec, lines, goals, now, rec.Status().Since)
 }
 
 func (m *Manager) allowGoalResume(name string, st Status, now time.Time) bool {
 	m.notices.mu.Lock()
-	if len(m.notices.goalResumeAttempts) > 0 && st.Turns > m.notices.goalResumeTurns+1 {
-		m.notices.goalResumeAttempts = nil
-		m.notices.goalResumeCappedFor = time.Time{}
-	}
+	m.clearGoalResumeLocked(st.Turns)
 	cutoff := now.Add(-goalResumeWindow)
 	kept := m.notices.goalResumeAttempts[:0]
 	for _, t := range m.notices.goalResumeAttempts {

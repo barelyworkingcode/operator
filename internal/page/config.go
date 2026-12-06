@@ -92,9 +92,13 @@ func (c Config) BaseURL() string {
 // TailnetURL is the page's HTTPS address on the node's tailnet name, the one a phone on the tailnet
 // reaches; the port is left out when it is 443.
 func (c Config) TailnetURL(name string) string {
+	return tailnetURL(name, c.tailnetPort())
+}
+
+func tailnetURL(name string, port int) string {
 	u := "https://" + name
-	if p := c.tailnetPort(); p != 443 {
-		u += ":" + strconv.Itoa(p)
+	if port != 443 && port != 0 {
+		u += ":" + strconv.Itoa(port)
 	}
 	return u
 }

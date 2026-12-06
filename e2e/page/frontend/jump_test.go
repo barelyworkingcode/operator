@@ -6,8 +6,6 @@ package frontend
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,25 +14,20 @@ import (
 	"barelyworkingcode/operator/e2e/page"
 )
 
-// journalSay has the stand-in say each text as one assistant message and waits until op's peek shows the last.
-func journalSay(t *testing.T, op1 *fx.Node, name string, texts []string) {
+// journalSay has the stand-in say each text as one assistant message and waits until op's peek shows last (or the last text).
+func journalSay(t *testing.T, op1 *fx.Node, name string, texts []string, last string) {
 	t.Helper()
 	var lines []string
 	for _, x := range texts {
 		b, _ := json.Marshal(x)
 		lines = append(lines, fmt.Sprintf(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":%s}]}}`, b))
 	}
-	path := filepath.Join(t.TempDir(), "journal")
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
+	op1.SendJournal(t, name, lines...)
+	if last == "" {
+		last = texts[len(texts)-1]
 	}
-	if r := op1.Op(t, "send", name, "standin journal "+path); r.Exit != 0 {
-		t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	last := texts[len(texts)-1]
 	fx.Eventually(t, 30*time.Second, func() bool {
-		r := op1.Op(t, "peek", name, "-n", "1000", "--json")
-		return r.Exit == 0 && strings.Contains(r.Stdout, last)
+		return strings.Contains(strings.Join(op1.PeekLines(t, name, "-n", "1000"), "\n"), last)
 	})
 	op1.WaitState(t, name, "idle")
 }
@@ -45,16 +38,6 @@ func lines(prefix string, n int) []string {
 		out = append(out, fmt.Sprintf("%s line %02d", prefix, i))
 	}
 	return out
-}
-
-// openSessions saves ids as the open set: cards on the phone, panes on the tablet.
-func openSessions(t *testing.T, v *page.View, tab *page.Tab, ids ...string) {
-	t.Helper()
-	if v.Touch {
-		openCards(t, tab, ids...)
-		return
-	}
-	openPanes(t, tab, ids...)
 }
 
 // logPos is a log's scroll geometry.
@@ -76,13 +59,13 @@ func TestJumpToLatest(t *testing.T) {
 		op1.WaitState(t, a, "idle")
 		op1.WaitState(t, b, "idle")
 		pa, pb := fx.Name(t, "a"), fx.Name(t, "b")
-		journalSay(t, op1, a, lines(pa, 40))
-		journalSay(t, op1, b, lines(pb, 40))
-		host := localHost(t, op1)
+		journalSay(t, op1, a, lines(pa, 40), "")
+		journalSay(t, op1, b, lines(pb, 40), "")
+		host := page.LocalHost(t, op1)
 		ida, idb := host+"/"+a, host+"/"+b
 
 		tab := v.Open(t)
-		openSessions(t, v, tab, ida, idb)
+		tab.OpenPanes(t, ida, idb)
 		paneOf := func(id string) string {
 			if v.Touch {
 				return ".pane"
@@ -122,7 +105,7 @@ func TestJumpToLatest(t *testing.T) {
 
 		// new lines arrive while the reader is up
 		const added = 3
-		journalSay(t, op1, a, lines(pa+" new", added))
+		journalSay(t, op1, a, lines(pa+" new", added), "")
 		tab.Wait(t, `(a) => { const t = T[a[0]], b = document.querySelector(a[1]); return (t.first || 0) + t.entries.length >= a[2] + a[3] && !b.hidden && b.textContent.trim() === String((t.first || 0) + t.entries.length - a[2]); }`, []any{ida, jump(ida) + " .jbadge", before, added})
 		settleLog(ida)
 		var counts struct{ Count, Total int }

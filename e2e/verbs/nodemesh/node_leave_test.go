@@ -33,9 +33,7 @@ func TestNodeLeaveOK(t *testing.T) {
 	if _, err := readMesh(n); err != nil {
 		t.Fatalf("mesh.json gone while the ask waits: %v", err)
 	}
-	if r := n.Op(t, "owner", "approve", id); r.Exit != 0 {
-		t.Fatalf("owner approve %s: exit %d: %s%s", id, r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "owner", "approve", id)
 	if r := p.Wait(t); r.Exit != 0 {
 		t.Fatalf("the chief's node leave after the owner's yes: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}

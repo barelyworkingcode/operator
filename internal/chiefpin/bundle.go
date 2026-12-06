@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +33,9 @@ type Bundle struct {
 	// Isolation is the caller's row of the chief's hosts.json: its minimum isolation and engines. Absent: no record.
 	Isolation json.RawMessage `json:"isolation,omitempty"`
 	Secrets   []Secret        `json:"secrets,omitempty"`
+	// MCPs are the chief's MCP entries this node runs; MCPGrants names the MCPs each of its projects may use.
+	MCPs      json.RawMessage     `json:"mcps,omitempty"`
+	MCPGrants map[string][]string `json:"mcp_grants,omitempty"`
 	// Waiting is set by config.get on a node that looks for a chief: why it has none yet.
 	Waiting string `json:"waiting,omitempty"`
 }
@@ -51,12 +55,20 @@ var (
 // that has not synced reads an empty copy and never its old files.
 func Set(b *Bundle) {
 	mu.Lock()
-	defer mu.Unlock()
 	if b != nil {
 		b = applyOverlays(b)
 	}
 	mem = b
+	mu.Unlock()
+	if f := onSet.Load(); f != nil {
+		(*f)()
+	}
 }
+
+var onSet atomic.Pointer[func()]
+
+// SetOnSet gives the node process the call that runs after each Set, outside the lock.
+func SetOnSet(f func()) { onSet.Store(&f) }
 
 // InNode is true in the node process, where the copy lives.
 func InNode() bool {

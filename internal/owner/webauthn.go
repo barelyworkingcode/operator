@@ -18,6 +18,22 @@ const LocalRPID = "localhost"
 // algES256 is the COSE id of ES256, the only algorithm the node accepts.
 const algES256 = -7
 
+// AllowCredentials formats credential ids for WebAuthn allowCredentials.
+func AllowCredentials(ids []string) []map[string]string {
+	allow := make([]map[string]string, len(ids))
+	for i, id := range ids {
+		allow[i] = map[string]string{"type": "public-key", "id": id}
+	}
+	return allow
+}
+
+func createOptions(challenge, rpID, userID string) map[string]any {
+	return map[string]any{
+		"mode": "create", "challenge": challenge, "rpId": rpID, "algs": []int{algES256},
+		"user": map[string]string{"id": userID, "name": "owner", "displayName": "Owner"},
+	}
+}
+
 // Registration is what the browser sends when a passkey is created. Every field but Algorithm is base64url.
 // PublicKey is the SPKI key from getPublicKey(), so no CBOR is read.
 type Registration struct {

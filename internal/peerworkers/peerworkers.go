@@ -81,9 +81,5 @@ func update(stateDir string, change func(map[string]Record) bool) error {
 	if err != nil || !change(records) {
 		return err
 	}
-	data, err := json.MarshalIndent(records, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicfile.Write(filepath.Join(stateDir, fileName), append(data, '\n'), 0o600)
+	return atomicfile.WriteJSONIndent(filepath.Join(stateDir, fileName), records, 0o600)
 }

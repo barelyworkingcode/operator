@@ -21,12 +21,12 @@ import (
 
 const method = "credential.get"
 
-// declared lists every slot name of every adapter.
-func declared() []string {
+// slotNames lists every slot name of every adapter, or only refreshable ones.
+func slotNames(refreshOnly bool) []string {
 	var names []string
 	for _, a := range adapter.Names() {
 		for _, s := range adapter.SlotsOf(a) {
-			if !slices.Contains(names, s.Name) {
+			if (!refreshOnly || s.Refreshable) && !slices.Contains(names, s.Name) {
 				names = append(names, s.Name)
 			}
 		}
@@ -58,7 +58,7 @@ func (s *Service) get(_ context.Context, req serve.Request) (any, error) {
 	if err := json.Unmarshal(req.Params, &p); err != nil || len(p.Names) == 0 {
 		return nil, &protocol.Error{Code: protocol.CodeBadParams, Message: method + ` params are {"names":[…]}`}
 	}
-	allowed := declared()
+	allowed := slotNames(false)
 	out := make([]chiefpin.Secret, 0, len(p.Names))
 	for _, n := range p.Names {
 		if !slices.Contains(allowed, n) {
@@ -102,7 +102,7 @@ func (s *Service) put(_ context.Context, req serve.Request) (any, error) {
 	if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
 		return nil, &protocol.Error{Code: protocol.CodeBadParams, Message: putMethod + ` params are {"name","value"}`}
 	}
-	if !slices.Contains(refreshable(), p.Name) {
+	if !slices.Contains(slotNames(true), p.Name) {
 		return nil, &protocol.Error{Code: protocol.CodeBadParams, Message: fmt.Sprintf("%s is not a refreshable credential slot", p.Name)}
 	}
 	if err := apply(s.Store, p.Name, p.Value); err != nil {

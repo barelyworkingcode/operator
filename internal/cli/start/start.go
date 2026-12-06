@@ -50,7 +50,7 @@ func Verb(deps base.Deps) base.Verb {
 	return base.Verb{
 		Name:    "start",
 		Summary: "start a session on a host",
-		Usage:   `op start chief [--json] | op start <host> <tool> (--dir <dir> | --project <name>) [--name <name>] [--stall <duration>] [--idle <duration>] [--role <role>] [--agent <name>] [--config <name>] [--model <name>] [--effort <level>] [--topic <id>] [--attach [--timeout <duration>]] [<message>] [--json]`,
+		Usage:   `op start chief [--json] | op start <host> <tool> (--dir <dir> | --project <name>) [--name <name>] [--stall <duration>] [--idle <duration>] [--role <role>] [--agent <name>] [--config <name>] [--model <name>] [--effort <level>] [--topic <id>] [--terminal] [--attach [--timeout <duration>]] [<message>] [--json]`,
 		Args: []base.Arg{
 			{Name: "host", Summary: "a host name from op node ls", Required: true},
 			{Name: "tool", Summary: "claude, codex, pi, agy or a tool recorded with op tool add; required with a host"},
@@ -65,9 +65,10 @@ func Verb(deps base.Deps) base.Verb {
 			{Name: "--idle", Value: "duration", Summary: "tell the chief the session sits idle after this long, such as 20m or 1200 (seconds); default the idle_notice setting, 30m"},
 			{Name: "--model", Value: "name", Summary: "run the session on this model, such as claude-haiku-5-5; default the tool's own"},
 			{Name: "--effort", Value: "level", Summary: "run the session at this effort, such as high (claude, codex and agy); default the tool's own"},
-			{Name: "--topic", Value: "id", Summary: "move the new session to that topic; only the operator or a chief may"},
+			{Name: "--topic", Value: "id", Summary: "move the new session to that topic; only the operator or a chief may; id, P#N or last 6 hex"},
 			{Name: "--agent", Value: "name", Summary: "give the session the instructions of this named agent with the brief; see op agent ls"},
 			{Name: "--role", Value: "role", Summary: "chief for a session that may control other sessions, or worker; default worker"},
+			{Name: "--terminal", Summary: "start the tool directly in its terminal UI and open the page in Terminal view; takes no first message"},
 			{Name: "--attach", Summary: "show the session's terminal UI here once it starts; ctrl-] detaches and leaves it running; no --json form"},
 			{Name: "--timeout", Value: "duration", Summary: "with --attach, wait this long for a busy session, such as 90s, 5m or 300 (seconds); default 60s"},
 		},
@@ -90,6 +91,7 @@ type StartPlan struct {
 	workerMode      workers.Mode
 	workersProject  string
 	projectName     string
+	peerProject     *project.Project
 	projectSetsMode bool
 	topicNode       string // node that coordinates the topic of a container worker; "" is this node
 	topic           string // --topic as given; routes a container start to the topic's container
@@ -101,9 +103,11 @@ type StartPlan struct {
 
 func startHandler(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
+		link.UseOwnerRelay(deps)
 		if len(c.Args) < 2 {
 			return base.Result{}, base.Usage("run: op help start", "missing argument <tool>")
 		}
+		c.Args[0] = link.NodeHost(deps, c.Args[0])
 		_, attached := c.Flags["--attach"]
 		var timeout time.Duration
 		if attached {
@@ -188,9 +192,9 @@ func startPeerWorker(deps base.Deps, c base.Call, plan StartPlan) (SessionStarte
 	if err != nil {
 		return SessionStarted{}, err
 	}
-	projects, err := project.Load(deps.StateDir)
+	projects, err := sessions.LoadProjects(deps.StateDir)
 	if err != nil {
-		return SessionStarted{}, base.Failed("check projects.json", "%v", err)
+		return SessionStarted{}, err
 	}
 	var (
 		p       project.Project
@@ -198,6 +202,9 @@ func startPeerWorker(deps base.Deps, c base.Call, plan StartPlan) (SessionStarte
 	)
 	if plan.projectName != "" {
 		p, matched = projects.Find(plan.projectName)
+		if !matched && plan.peerProject != nil {
+			p, matched = *plan.peerProject, true
+		}
 	} else if plan.params.Dir != "" {
 		home, _ := os.UserHomeDir()
 		p, matched = projects.ForDir(home, plan.params.Dir)
@@ -296,12 +303,13 @@ func chiefTerminal(deps base.Deps, c base.Call, plan StartPlan) bool {
 // this node runs workers in containers: the worker's tool comes from its image, not from this machine.
 func prepareWorker(deps base.Deps, c base.Call) (StartPlan, error) {
 	given := c.Flags["--dir"] != ""
-	c, peerGit, err := defaultDir(deps, c)
+	c, peerGit, peerProject, err := defaultDir(deps, c)
 	if err != nil {
 		return StartPlan{}, err
 	}
 	dirFromPeer := !given && c.Args[0] != hosts.Local && (c.Flags["--dir"] != "" || peerGit != nil)
 	plan, err := prepareStart(deps, c, false, dirFromPeer, peerGit)
+	plan.peerProject = peerProject
 	var be *base.Error
 	if err == nil || !errors.As(err, &be) || be.Code != base.CodeNotFound ||
 		c.Args[0] != hosts.Local || c.Flags["--role"] == session.SessionRoleChief {
@@ -361,6 +369,10 @@ func prepareStart(deps base.Deps, c base.Call, imageTool, dirFromPeer bool, peer
 	if len(c.Args) > 2 {
 		message = c.Args[2]
 	}
+	_, terminal := c.Flags["--terminal"]
+	if terminal && message != "" {
+		return StartPlan{}, base.Usage("start it without a first message, then type in the terminal", "--terminal takes no first message")
+	}
 	if err := session.ValidName(toolName); err != nil {
 		return StartPlan{}, base.Usage("claude, codex, pi, agy or a name recorded with op tool add --adapter; "+err.Error(), "unknown tool %q", toolName)
 	}
@@ -411,27 +423,30 @@ func prepareStart(deps base.Deps, c base.Call, imageTool, dirFromPeer bool, peer
 		return StartPlan{}, base.Usage("leave out --project or --role chief", "the chief takes no --project")
 	}
 	if namedProject {
-		projects, err = project.Load(deps.StateDir)
+		projects, err = sessions.LoadProjects(deps.StateDir)
 		if err != nil {
-			return StartPlan{}, base.Failed("check projects.json", "%v", err)
+			return StartPlan{}, err
 		}
 		p, found := projects.Find(projectName)
 		if !found && dirFromPeer {
 			// the folder came from that host's registry; this node's record only decides the worker setting
 		} else if !found {
 			return StartPlan{}, projectNotFound(projectName)
-		} else if r := projects.CheckHost(place, projectName, ""); r != nil {
-			return StartPlan{}, base.Usage(r.Hint(), "%s", r.Error())
+		} else if err := sessions.CheckHost(projects, place, projectName, ""); err != nil {
+			return StartPlan{}, err
 		}
 		projectSetsMode = p.Workers != ""
 	}
-	model, err := modelFlag(c, host, toolName)
+	model, err := sessions.ValidModelFlag(c, fmt.Sprintf("op start %s %s --dir <dir> --model <name>", host, toolName))
 	if err != nil {
 		return StartPlan{}, err
 	}
 	effort, effortSet := c.Flags["--effort"]
-	if hasTopic && !topic.ValidID(topicID) {
-		return StartPlan{}, base.Usage("a topic id looks like 1a2b3c4d-5e6f70; see: op topic ls", "%q is not a topic id", topicID)
+	if hasTopic {
+		if topicID, err = link.TopicID(deps, c.Trace, topicID); err != nil {
+			return StartPlan{}, err
+		}
+		c.Flags["--topic"] = topicID
 	}
 	dir, ok := c.Flags["--dir"]
 	if (!ok || dir == "") && peerGit == nil {
@@ -477,7 +492,7 @@ func prepareStart(deps base.Deps, c base.Call, imageTool, dirFromPeer bool, peer
 	return StartPlan{
 		host: host, effort: effort, record: rec, projectName: projectName, projectSetsMode: projectSetsMode,
 		params: session.StartParams{
-			Name: name, Dir: abs, Git: peerGit, Message: message, Secrets: secrets, StallMS: stallMS, IdleMS: idleMS, Role: role, Model: model, Agent: snap, Topic: topicID,
+			Name: name, Dir: abs, Git: peerGit, Message: message, Secrets: secrets, StallMS: stallMS, IdleMS: idleMS, Role: role, Model: model, Agent: snap, Topic: topicID, Terminal: terminal,
 			Tool: session.ToolSpec{Name: rec.Name, Path: rec.Path, Adapter: rec.Adapter, Args: rec.Args, Config: configName},
 		},
 		topic: topicID,
@@ -495,17 +510,14 @@ func checkUnnamedProjectHost(deps base.Deps, c base.Call, place, placeProject, d
 			name = rec.Project
 		}
 	}
-	projects, err := project.Load(deps.StateDir)
+	projects, err := sessions.LoadProjects(deps.StateDir)
 	if err != nil {
-		return base.Failed("check projects.json", "%v", err)
+		return err
 	}
 	if _, held := projects.Find(name); !held {
 		name = ""
 	}
-	if r := projects.CheckHost(place, name, dir); r != nil {
-		return base.Usage(r.Hint(), "%s", r.Error())
-	}
-	return nil
+	return sessions.CheckHost(projects, place, name, dir)
 }
 
 func projectTerminalError(tool string) error {
@@ -565,23 +577,7 @@ func agentFlag(deps base.Deps, c base.Call, host, tool, adapterName, role string
 	if adapterName != "" && !session.AgentSupported(adapterName, adapterName == "terminal") {
 		return nil, base.Usage("use claude, codex, pi or agy with --agent", "tool %s cannot take an agent: it has no way to receive instructions", tool)
 	}
-	var res agent.ShowResult
-	if err := link.CallNode(deps, hosts.Local, c.Trace, "agent.show", agent.ShowParams{Name: name}, &res); err != nil {
-		return nil, err
-	}
-	return &res.Snapshot, nil
-}
-
-func modelFlag(c base.Call, host, tool string) (string, error) {
-	v, ok := c.Flags["--model"]
-	if !ok {
-		return "", nil
-	}
-	if v == "" || session.ValidModel(v) != nil {
-		return "", base.Usage(fmt.Sprintf("pass one model name of letters, digits and . _ : / @ [ ] -, not starting with a dash: op start %s %s --dir <dir> --model <name>", host, tool),
-			"%q is not a model name", v)
-	}
-	return v, nil
+	return sessions.ResolveAgent(deps, c.Trace, name, "")
 }
 
 func effortAdapter(adapterName, tool string) string {
@@ -702,25 +698,10 @@ func sendStart(deps base.Deps, trace string, plan StartPlan, onStarted func()) (
 		params.Tool.Files = nil
 		params.Effort = plan.effort // the node merges its own record over Tool, so the level travels on its own
 	} else {
-		rec := plan.record
-		pname := plan.projectName
-		if pname == "" {
-			pname = plan.params.WorkerProject
-		}
-		if pname != "" {
-			if pf, perr := project.Load(deps.StateDir); perr == nil {
-				if proj, ok := pf.Find(pname); ok {
-					rec = proj.ToolWith(rec)
-				}
-			}
-		}
-		config, err := rec.Config(params.Tool.Config)
+		pname := cmp.Or(plan.projectName, plan.params.WorkerProject)
+		config, configSecrets, err := sessions.ResolveToolConfigSecrets(deps, plan.host, params.Tool.Name, plan.record, pname, params.Tool.Config)
 		if err != nil {
-			return SessionStarted{}, &base.Error{Code: base.CodeNotFound, Message: fmt.Sprintf("tool %s has no configuration %s on %s", params.Tool.Name, params.Tool.Config, plan.host), Hint: "op tool ls " + plan.host}
-		}
-		configSecrets, err := session.ResolveConfigSecrets(deps.Secrets, params.Tool.Name, config, plan.host)
-		if err != nil {
-			return SessionStarted{}, link.NodeCallError(plan.host, err)
+			return SessionStarted{}, err
 		}
 		params.ConfigSecrets = &configSecrets
 		params.Tool.Config, params.Tool.Env, params.Tool.Models, params.Tool.Files = config.Name, config.Env, config.Models, config.Files
@@ -795,10 +776,8 @@ func sendStart(deps base.Deps, trace string, plan StartPlan, onStarted func()) (
 		res.MessageID = sent.MessageID
 	}
 	if peerContainer {
-		c := res.Container
-		record := peerworkers.Record{Host: res.Host, Node: plan.host, Name: c.Name, Image: c.Image, Runtime: c.Runtime, Mounts: c.Mounts}
-		if err := peerworkers.Put(deps.StateDir, record); err != nil {
-			return SessionStarted{}, base.Failed("check that the state folder is writable", "%s started, but its container could not be recorded: %v", target, err)
+		if err := sessions.RecordPeerWorker(deps.StateDir, plan.host, res.Host, res.Name, res.Container); err != nil {
+			return SessionStarted{}, err
 		}
 	}
 	return SessionStarted{StartResult: res, Target: target, Topic: topicID}, nil
@@ -818,10 +797,10 @@ func sendBrief(ctx context.Context, deps base.Deps, plan StartPlan, host, trace 
 			return link.NodeCallError(host, err)
 		}
 	case host != plan.host:
-		conn, err = link.ConnectPeerWait(ctx, deps, host, trace)
-		if err != nil {
-			return err
-		}
+		*out, err = sessions.SendPeerBrief(ctx, deps, host, trace, p.Name, p.Text, func(err error) error {
+			return link.NodeCallError(host, fmt.Errorf("send: %w", err))
+		})
+		return err
 	default:
 		return link.CallNode(deps, host, trace, "send", p, out)
 	}

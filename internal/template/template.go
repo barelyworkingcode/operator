@@ -252,18 +252,13 @@ func Save(stateDir string, t Template) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(t, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
 	if err := os.MkdirAll(Dir(stateDir), dirMode); err != nil {
 		return fmt.Errorf("create %s: %w", Dir(stateDir), err)
 	}
 	if err := atomicfile.Write(ContainerfilePath(stateDir, t.Name), []byte(cf), fileMode); err != nil {
 		return err
 	}
-	if err := atomicfile.Write(Path(stateDir, t.Name), data, fileMode); err != nil {
+	if err := atomicfile.WriteJSONIndent(Path(stateDir, t.Name), t, fileMode); err != nil {
 		return err
 	}
 	chiefpin.Changed()
@@ -339,16 +334,9 @@ func nodesPath(stateDir, name string) string {
 
 // SaveNodes records the per-node result of an update on the chief's node.
 func SaveNodes(stateDir, name string, nodes []NodeState) error {
-	data, err := json.MarshalIndent(struct {
+	return atomicfile.WriteJSONIndent(nodesPath(stateDir, name), struct {
 		Nodes []NodeState `json:"nodes"`
-	}{nodes}, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(Dir(stateDir), dirMode); err != nil {
-		return fmt.Errorf("create %s: %w", Dir(stateDir), err)
-	}
-	return atomicfile.Write(nodesPath(stateDir, name), append(data, '\n'), fileMode)
+	}{nodes}, fileMode)
 }
 
 // LoadNodes reads the last update's per-node result; none yet is an empty list.

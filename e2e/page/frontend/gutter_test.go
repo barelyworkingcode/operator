@@ -4,7 +4,6 @@
 package frontend
 
 import (
-	"encoding/json"
 	"math"
 	"testing"
 
@@ -22,7 +21,7 @@ func paneWidths(t *testing.T, tab *page.Tab, a, b string) widths {
 	var w []float64
 	tab.Eval(t, `(() => {
 	  const r = (s) => document.querySelector('.pane[data-sid="' + s + '"]').getBoundingClientRect();
-	  const x = r(`+js(a)+`), y = r(`+js(b)+`), ax = x.left === y.left ? 1 : 0;
+	  const x = r(`+page.JS(a)+`), y = r(`+page.JS(b)+`), ax = x.left === y.left ? 1 : 0;
 	  const k = ax ? "height" : "width", o = ax ? "top" : "left";
 	  return x[o] < y[o] ? [x[k], y[k], MIN.pane[ax]] : [y[k], x[k], MIN.pane[ax]];
 	})()`, &w)
@@ -35,7 +34,7 @@ func gutterBetween(t *testing.T, tab *page.Tab, a, b string) string {
 	var sel string
 	tab.Eval(t, `(() => {
 	  const p = (s) => document.querySelector('.pane[data-sid="' + s + '"]');
-	  let x = p(`+js(a)+`), y = p(`+js(b)+`);
+	  let x = p(`+page.JS(a)+`), y = p(`+page.JS(b)+`);
 	  if (x.getBoundingClientRect().left > y.getBoundingClientRect().left) [x, y] = [y, x];
 	  const g = x.nextElementSibling;
 	  if (!g || !g.classList.contains("gutter") || g.nextElementSibling !== y) return "";
@@ -54,7 +53,7 @@ func axisOf(t *testing.T, tab *page.Tab, a, b string) int {
 	var ax int
 	tab.Eval(t, `(() => {
 	  const r = (s) => document.querySelector('.pane[data-sid="' + s + '"]').getBoundingClientRect();
-	  return r(`+js(a)+`).left === r(`+js(b)+`).left ? 1 : 0;
+	  return r(`+page.JS(a)+`).left === r(`+page.JS(b)+`).left ? 1 : 0;
 	})()`, &ax)
 	return ax
 }
@@ -69,8 +68,6 @@ func drag(tab *page.Tab, t *testing.T, ax, d int) {
 	}
 }
 
-func js(s string) string { b, _ := json.Marshal(s); return string(b) }
-
 func near(a, b float64) bool { return math.Abs(a-b) <= 1.5 }
 
 func TestGutterDrag(t *testing.T) {
@@ -81,28 +78,11 @@ func TestGutterDrag(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		s1, s2 := op1.Session(t), op1.Session(t)
 
-		var d struct {
-			Hosts []struct{ Name, Kind string }
-		}
-		op1.Op(t, "node", "ls", "--json").JSON(t, &d)
-		local := ""
-		for _, h := range d.Hosts {
-			if h.Kind == "local" {
-				local = h.Name
-			}
-		}
-		if local == "" {
-			t.Fatalf("op node ls lists no local host: %+v", d.Hosts)
-		}
+		local := page.LocalHost(t, op1)
 		a, b := local+"/"+s1, local+"/"+s2
 
 		tab := v.Open(t)
-		open, _ := json.Marshal([]string{a, b})
-		key, _ := json.Marshal(string(open))
-		tab.Eval(t, "(localStorage.setItem('op-page-open', "+string(key)+"), true)", new(bool))
-		tab.Reload(t)
-		tab.WaitSel(t, `.pane[data-sid="`+a+`"]`)
-		tab.WaitSel(t, `.pane[data-sid="`+b+`"]`)
+		tab.OpenPanes(t, a, b)
 		g := gutterBetween(t, tab, a, b)
 		ax := axisOf(t, tab, a, b)
 
@@ -133,12 +113,8 @@ func TestGutterDrag(t *testing.T) {
 
 		tab.DragStart(t, g)
 		drag(tab, t, ax, -60)
-		if r := op1.Op(t, "send", s1, "hello"); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		if r := op1.Op(t, "wait", s1, "--timeout", "20s"); r.Exit != 0 {
-			t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", s1, "hello")
+		op1.MustOp(t, "wait", s1, "--timeout", "20s")
 		drag(tab, t, ax, -120)
 		tab.DragEnd(t)
 		w3 := paneWidths(t, tab, a, b)

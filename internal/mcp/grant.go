@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"barelyworkingcode/operator/internal/atomicfile"
+	"barelyworkingcode/operator/internal/chiefpin"
 )
 
 const GrantFileName = "mcp-grants.json"
@@ -318,4 +319,20 @@ func DropMCP(stateDir, mcp, who string) (hit []string, recErr, err error) {
 		recErr = errors.Join(recErr, Record(stateDir, RecordEntry{Kind: KindDrop, Project: p, MCP: mcp, Who: who}))
 	}
 	return hit, recErr, nil
+}
+
+// GrantedMCPs names the MCPs a project may use: from the chief's copy on a pinned node, else from this node's rules.
+func GrantedMCPs(stateDir, project string) ([]string, error) {
+	if _, ok, err := chiefpin.Pinned(stateDir); err == nil && ok {
+		return slices.Clone(chiefpin.Held().MCPGrants[project]), nil
+	}
+	rules, err := Grants(stateDir, project)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(rules))
+	for _, r := range rules {
+		names = append(names, r.MCP)
+	}
+	return names, nil
 }

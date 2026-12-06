@@ -34,12 +34,6 @@ func TestJourneyInstallUpgrade(t *testing.T) {
 	f := fx.Load(t)
 	var n *fx.Node
 	var session, installed string
-	ok := func(t *testing.T, what string, r fx.Result) {
-		t.Helper()
-		if r.Exit != 0 {
-			t.Fatalf("%s: exit %d: %s%s", what, r.Exit, r.Stdout, r.Stderr)
-		}
-	}
 
 	// Node and session are made on the journey's own t: a subtest's cleanup would end them with the step.
 	top := t
@@ -47,7 +41,7 @@ func TestJourneyInstallUpgrade(t *testing.T) {
 	t.Setenv("OP_SERVICE_CTL", serviceSeam(t))
 	n = f.StartNode(t, "op4")
 	t.Run("1 the fourth node answers", func(t *testing.T) {
-		ok(t, "ps", n.Op(t, "ps", "--json"))
+		n.MustOp(t, "ps", "--json")
 	})
 	relogin := func(t *testing.T) {
 		t.Helper()
@@ -94,11 +88,17 @@ func TestJourneyInstallUpgrade(t *testing.T) {
 			t.Fatalf("op-node.service missing Type=notify, NotifyAccess=all, Restart=on-failure, RestartForceExitStatus=75 or MemoryHigh=85%%: %s", unit)
 		}
 		relogin(t)
+		fx.Eventually(t, 60*time.Second, func() bool {
+			var d struct {
+				Chief struct{ State string }
+			}
+			return json.Unmarshal([]byte(n.Op(t, "node", "top", "--json").Stdout), &d) == nil && d.Chief.State != "waiting"
+		})
 	})
 	t.Run("3 a session takes a message", func(t *testing.T) {
 		session = n.Session(top)
-		ok(t, "send", n.Op(t, "send", session, "hello"))
-		ok(t, "wait", n.Op(t, "wait", session, "--timeout", "60s"))
+		n.MustOp(t, "send", session, "hello")
+		n.MustOp(t, "wait", session, "--timeout", "60s")
 		b, err := os.ReadFile(filepath.Join(n.Home, ".op", "node", "node.json"))
 		var nj struct{ PID int }
 		if err != nil || json.Unmarshal(b, &nj) != nil || nj.PID == 0 {

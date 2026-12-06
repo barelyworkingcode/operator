@@ -64,14 +64,9 @@ func openTranscript(t *testing.T, v *page.View) (*page.Tab, string) {
 	op1 := fx.Load(t).Node(0)
 	sess := op1.Session(t, fx.Message(fx.Name(t, "settings")))
 	op1.WaitState(t, sess, "idle")
-	id := localHost(t, op1) + "/" + sess
+	id := page.LocalHost(t, op1) + "/" + sess
 	tab := v.Open(t)
-	if v.IsTablet() {
-		openPanes(t, tab, id)
-	} else {
-		openCards(t, tab, id)
-		tab.Tap(t, `.card[data-sid="`+id+`"]`)
-	}
+	tab.OpenPane(t, id)
 	tab.WaitSel(t, `#ws .pane[data-id="p:`+id+`"] .log .msg`)
 	return tab, id
 }
@@ -79,7 +74,7 @@ func openTranscript(t *testing.T, v *page.View) (*page.Tab, string) {
 func read(t *testing.T, tab *page.Tab, id string) look {
 	t.Helper()
 	var l look
-	tab.Eval(t, "("+lookJS+")("+js(id)+")", &l)
+	tab.Eval(t, "("+lookJS+")("+page.JS(id)+")", &l)
 	return l
 }
 
@@ -114,6 +109,13 @@ func TestSettingsApply(t *testing.T) {
 		choose(t, tab, "size", "small")
 		if sm := read(t, tab, id); sm.FontPx >= base.FontPx {
 			t.Fatalf("small: transcript font %vpx, want under %vpx", sm.FontPx, base.FontPx)
+		}
+		// evidence: on an unfolded phone in landscape Safari, Small left the chat about twice the sidebar's size; headless WebKit neither
+		// autosizes text nor keeps text-size-adjust in the CSSOM, so the served stylesheet must hold the opt-out.
+		var css string
+		tab.Eval(t, `fetch("/static/page.css").then(r => r.text())`, &css)
+		if !strings.Contains(css, "text-size-adjust:100%") {
+			t.Fatalf("small: page.css has no text-size-adjust:100%%, so iOS Safari can enlarge the chat past the Text size setting")
 		}
 
 		choose(t, tab, "font", "serif")
@@ -165,7 +167,7 @@ func TestSettingsApply(t *testing.T) {
 				    const fg = lum(ctx.getImageData(0,0,1,1).data);
 				    return (Math.max(bg,fg)+.05)/(Math.min(bg,fg)+.05);
 				  });
-				})(`+js(id)+`)`, &ratios)
+				})(`+page.JS(id)+`)`, &ratios)
 				if len(ratios) == 0 {
 					t.Fatal("Terminal contrast: no messages measured")
 				}

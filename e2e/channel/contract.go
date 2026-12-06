@@ -28,14 +28,10 @@ var Loop = Timing{Online: 3 * time.Second, Offline: 3 * time.Second, Killed: 5 *
 // peerState is the state op node ls on from gives the node row named name, or "" when there is none.
 func peerState(t *testing.T, from *fx.Node, name string) string {
 	t.Helper()
-	r := from.Op(t, "node", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Hosts []struct{ Name, Kind, State string }
 	}
-	r.JSON(t, &doc)
+	from.MustOpJSON(t, &doc, "node", "ls", "--json")
 	for _, h := range doc.Hosts {
 		if h.Kind == "node" && h.Name == name {
 			return h.State
@@ -78,14 +74,10 @@ func Identity(t *testing.T, tm Timing) {
 	op1.Bg(t, "peek", op2.Name+"/"+w, "--follow")
 	want := "op-" + op1.Name
 	fx.Eventually(t, tm.Settle, func() bool {
-		r := op2.Op(t, "node", "top", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("node top: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
 		var doc struct {
 			Connections []struct{ Carrier, Device string }
 		}
-		r.JSON(t, &doc)
+		op2.MustOpJSON(t, &doc, "node", "top", "--json")
 		for _, c := range doc.Connections {
 			if c.Carrier == "tailnet" && c.Device == want {
 				return true
@@ -100,22 +92,14 @@ func Forward(t *testing.T, tm Timing) {
 	f := fx.Load(t)
 	op1, op2 := f.Node(0), f.Node(1)
 	w := op2.Session(t)
-	if r := op1.Op(t, "ps", op2.Name); r.Exit != 0 {
-		t.Fatalf("ps: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "ps", op2.Name)
 	big := filepath.Join(t.TempDir(), "big")
 	if err := os.WriteFile(big, []byte(strings.Repeat("x", 1<<20-16384)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r := op1.Op(t, "send", op2.Name+"/"+w, "--file", big); r.Exit != 0 {
-		t.Fatalf("1 MiB send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "send", op2.Name+"/"+w, "--file", big)
 	fx.Eventually(t, tm.Settle, func() bool {
-		r := op1.Op(t, "peek", op2.Name+"/"+w, "-n", "1")
-		if r.Exit != 0 {
-			t.Fatalf("peek: exit %d: %s", r.Exit, r.Stderr)
-		}
-		return r.Stdout != ""
+		return op1.MustOp(t, "peek", op2.Name+"/"+w, "-n", "1").Stdout != ""
 	})
 }
 
@@ -126,23 +110,17 @@ func Leave(t *testing.T, tm Timing) {
 	op1 := f.Node(0)
 	n := f.StartNode(t, "op4")
 	waitState(t, op1, n.Name, "online", tm.Online)
-	if r := n.Op(t, "node", "down"); r.Exit != 0 {
-		t.Fatalf("node down: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "down")
 	waitState(t, op1, n.Name, "offline", tm.Offline)
 	if f.Tailscale() {
 		return
 	}
 	m := f.StartNode(t, "op5")
 	waitState(t, op1, m.Name, "online", tm.Online)
-	if r := m.Op(t, "node", "leave"); r.Exit != 0 {
-		t.Fatalf("node leave: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	m.MustOp(t, "node", "leave")
 	// The reply comes before the node closes its tailnet and drops its registry entry; the chief keeps its configured row, state unknown, after it, later under load.
 	waitState(t, op1, m.Name, "unknown", tm.Settle)
-	if r := m.Op(t, "node", "down"); r.Exit != 0 {
-		t.Fatalf("node down after node leave: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	m.MustOp(t, "node", "down")
 }
 
 // Rejoin: a node killed with SIGKILL and started again comes back under the same name.
@@ -151,12 +129,8 @@ func Rejoin(t *testing.T, tm Timing) {
 	op1 := f.Node(0)
 	n := f.StartNode(t, "op4")
 	waitState(t, op1, n.Name, "online", tm.Online)
-	r := n.Op(t, "node", "up", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node up: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d struct{ PID int }
-	r.JSON(t, &d)
+	r := n.MustOpJSON(t, &d, "node", "up", "--json")
 	if d.PID == 0 {
 		t.Fatalf("no pid in %s", r.Stdout)
 	}
@@ -164,8 +138,6 @@ func Rejoin(t *testing.T, tm Timing) {
 		t.Fatal(err)
 	}
 	waitState(t, op1, n.Name, "offline", tm.Killed)
-	if r := n.Op(t, "node", "up"); r.Exit != 0 {
-		t.Fatalf("node up after kill: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "up")
 	waitState(t, op1, n.Name, "online", tm.Back)
 }

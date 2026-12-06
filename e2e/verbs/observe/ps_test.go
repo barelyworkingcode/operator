@@ -20,10 +20,6 @@ func TestPsOK(t *testing.T) {
 	f := fx.Load(t)
 	op1, op2, op3 := f.Node(0), f.Node(1), f.Node(2)
 	w := op2.Session(t)
-	r := op1.Op(t, "ps", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("ps: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Sessions []struct {
 			Name   string          `json:"name"`
@@ -31,7 +27,7 @@ func TestPsOK(t *testing.T) {
 			Launch json.RawMessage `json:"launch"`
 		} `json:"sessions"`
 	}
-	r.JSON(t, &doc)
+	r := op1.MustOpJSON(t, &doc, "ps", "--json")
 	// Criteria 2, 6: a host session has no container key; so does a row of a node with no container block.
 	noContainer := func(out string) {
 		var raw struct {
@@ -57,11 +53,7 @@ func TestPsOK(t *testing.T) {
 	if !chief {
 		t.Fatalf("ps lists no chief: %s", r.Stdout)
 	}
-	r = op1.Op(t, "ps", op2.Name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("ps %s: exit %d: %s%s", op2.Name, r.Exit, r.Stdout, r.Stderr)
-	}
-	r.JSON(t, &doc)
+	r = op1.MustOpJSON(t, &doc, "ps", op2.Name, "--json")
 	noContainer(r.Stdout)
 	found := false
 	for _, s := range doc.Sessions {
@@ -104,10 +96,6 @@ func TestPsOK(t *testing.T) {
 		t.Fatal(err)
 	}
 	w3 := op3.Session(t)
-	r = op1.Op(t, "ps", op3.Name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("ps %s: exit %d: %s%s", op3.Name, r.Exit, r.Stdout, r.Stderr)
-	}
 	var cdoc struct {
 		Sessions []struct {
 			Name      string `json:"name"`
@@ -116,7 +104,7 @@ func TestPsOK(t *testing.T) {
 			} `json:"container"`
 		} `json:"sessions"`
 	}
-	r.JSON(t, &cdoc)
+	r = op1.MustOpJSON(t, &cdoc, "ps", op3.Name, "--json")
 	seen := false
 	for _, s := range cdoc.Sessions {
 		if s.Name != w3 {
@@ -130,10 +118,7 @@ func TestPsOK(t *testing.T) {
 	if !seen {
 		t.Fatalf("ps %s does not list %s: %s", op3.Name, w3, r.Stdout)
 	}
-	r = op1.Op(t, "ps", op3.Name)
-	if r.Exit != 0 {
-		t.Fatalf("ps %s: exit %d: %s%s", op3.Name, r.Exit, r.Stdout, r.Stderr)
-	}
+	r = op1.MustOp(t, "ps", op3.Name)
 	textRow := false
 	for _, line := range strings.Split(r.Stdout, "\n") {
 		if f := strings.Fields(line); len(f) > 1 && strings.HasSuffix(f[0], "/"+w3) {
@@ -148,43 +133,20 @@ func TestPsOK(t *testing.T) {
 	}
 	// --launch --json adds launch to every row; a seeded API_KEY= argument is redacted in argv.
 	tool := fx.Name(t, "tk")
-	if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "pi", "--path", f.Standin, "--arg", "API_KEY=abc", "--arg", "Bearer tok123"); r.Exit != 0 {
-		t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", tool) })
-	if r := op1.Op(t, "tool", "config", "add", tool, "ubuntu"); r.Exit != 0 {
-		t.Fatalf("config add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.AddTool(t, "local", tool, "--adapter", "pi", "--path", f.Standin, "--arg", "API_KEY=abc", "--arg", "Bearer tok123")
+	op1.MustOp(t, "tool", "config", "add", tool, "ubuntu")
 	w1 := fx.Name(t, "w")
-	if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", w1, "--config", "ubuntu"); r.Exit != 0 {
-		t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", w1, "--config", "ubuntu")
 	t.Cleanup(func() { op1.Op(t, "kill", w1) })
-	r = op1.Op(t, "ps", "local", "--launch", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("ps --launch --json: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	launchRows := op1.PsRows(t, "local", "--launch")
 	// Criterion 1.8: the row names the configuration in --json and the tool column shows <tool> · <config>.
-	if txt := op1.Op(t, "ps", "local"); txt.Exit != 0 || !strings.Contains(txt.Stdout, tool+" · ubuntu") {
-		t.Fatalf("ps text has no %q: exit %d: %s", tool+" · ubuntu", txt.Exit, txt.Stdout)
+	if txt := op1.MustOp(t, "ps", "local"); !strings.Contains(txt.Stdout, tool+" · ubuntu") {
+		t.Fatalf("ps text has no %q: %s", tool+" · ubuntu", txt.Stdout)
 	}
-	var ldoc struct {
-		Sessions []struct {
-			Name   string `json:"name"`
-			Tool   string `json:"tool"`
-			Config string `json:"config"`
-			Launch struct {
-				Argv        []string `json:"argv"`
-				PromptHead  string   `json:"prompt_head"`
-				PromptBytes int      `json:"prompt_bytes"`
-			} `json:"launch"`
-		} `json:"sessions"`
-	}
-	r.JSON(t, &ldoc)
 	redacted := false
-	for _, s := range ldoc.Sessions {
-		if len(s.Launch.Argv) == 0 {
-			t.Fatalf("ps --launch --json row %s has no launch: %s", s.Name, r.Stdout)
+	for _, s := range launchRows {
+		if s.Launch == nil || len(s.Launch.Argv) == 0 {
+			t.Fatalf("ps --launch --json row %s has no launch: %+v", s.Name, s)
 		}
 		if s.Name != w1 {
 			continue
@@ -194,15 +156,15 @@ func TestPsOK(t *testing.T) {
 		}
 		for _, a := range s.Launch.Argv {
 			if a == "API_KEY=abc" {
-				t.Fatalf("ps --launch --json argv holds the seeded key: %s", r.Stdout)
+				t.Fatalf("ps --launch --json argv holds the seeded key: %v", s.Launch.Argv)
 			}
 			if strings.Contains(a, "tok123") {
-				t.Fatalf("ps --launch --json argv holds the Bearer token: %s", r.Stdout)
+				t.Fatalf("ps --launch --json argv holds the Bearer token: %v", s.Launch.Argv)
 			}
 			redacted = redacted || a == "API_KEY=[redacted]"
 		}
 	}
 	if !redacted {
-		t.Fatalf("ps --launch --json argv of %s has no redacted API_KEY: %s", w1, r.Stdout)
+		t.Fatalf("ps --launch --json argv of %s has no redacted API_KEY: %+v", w1, launchRows)
 	}
 }

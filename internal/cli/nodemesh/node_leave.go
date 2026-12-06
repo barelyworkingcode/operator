@@ -35,13 +35,8 @@ func nodeLeave(deps base.Deps) func(base.Call) (base.Result, error) {
 			return base.Result{}, base.Failed("fix "+deps.StateDir+"/mesh.json, then run: op node leave", "%v", err)
 		}
 		ctx := context.Background()
-		conn, err := link.ConnectLocal(ctx, deps, c.Trace)
-		if err != nil {
-			return base.Result{}, err
-		}
-		defer conn.Close()
 		var res mesh.LeaveResult
-		if err := link.AskedCall(conn, "mesh.leave", struct{}{}, &res); err != nil {
+		if err := link.AskedLocal(deps, c, "mesh.leave", struct{}{}, &res); err != nil {
 			return base.Result{}, err
 		}
 		out := nodeLeft{Left: res.Left, Device: res.Device}

@@ -19,24 +19,65 @@ var agyEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 // agy speaks Antigravity CLI's `--input-format stream-json --output-format stream-json`
 // protocol (PROTOCOL.md, agy-stream-json). One instance serves one process.
 type agy struct {
-	mu          sync.Mutex
-	buf         strings.Builder
-	usage       Usage
-	fill        int
-	lastText    string
-	emittedText bool
-	openTools   map[int]bool
+	mu       sync.Mutex
+	parse    agyTurnState
+	usage    Usage
+	fill     int
+	lastText string
 
-	// entryBuf, entryEmitted and entryTools belong to Entries only; Parse never reads or writes them.
-	entryBuf     strings.Builder
-	entryEmitted bool
-	entryTools   map[int]bool
+	// entry belongs to Entries and PendingText only; Parse never reads or writes it.
+	entry agyTurnState
+}
+
+// agyTurnState holds the per-turn text buffer and open tool set for one independent reader (Parse or Entries).
+type agyTurnState struct {
+	buf         strings.Builder
+	lastEmitted string
+	openTools   map[int]bool
+}
+
+func (s *agyTurnState) flushText() (string, bool) {
+	if s.buf.Len() == 0 {
+		return "", false
+	}
+	text := s.buf.String()
+	s.buf.Reset()
+	if strings.TrimSpace(text) == "" {
+		return "", false
+	}
+	s.lastEmitted = text
+	return text, true
+}
+
+func (s *agyTurnState) flushEntry() (Entry, bool) {
+	text, ok := s.flushText()
+	if !ok {
+		return Entry{}, false
+	}
+	return Entry{Kind: "assistant", Text: text, Assets: markdownAssets(text)}, true
+}
+
+func (s *agyTurnState) pendingText() string {
+	if s.buf.Len() == 0 {
+		return ""
+	}
+	text := s.buf.String()
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	return text
+}
+
+func (s *agyTurnState) reset() {
+	s.buf.Reset()
+	s.lastEmitted = ""
+	clear(s.openTools)
 }
 
 func newAgy() *agy {
 	return &agy{
-		openTools:  map[int]bool{},
-		entryTools: map[int]bool{},
+		parse: agyTurnState{openTools: map[int]bool{}},
+		entry: agyTurnState{openTools: map[int]bool{}},
 	}
 }
 
@@ -45,6 +86,7 @@ func (*agy) Name() string { return agyName }
 func (a *agy) Caps() Capabilities {
 	return Capabilities{
 		RawSlash:            true,
+		SequentialTurns:     true,
 		SlashRefusal:        agySlashRefusal,
 		ReportsConversation: true,
 		EffortLevels:        agyEffortLevels,
@@ -90,9 +132,7 @@ func (a *agy) ProbeModel(ctx context.Context, l Launch) string {
 
 	cmd := exec.CommandContext(runCtx, l.Path, argv...)
 	cmd.Dir = l.Dir
-	env := append([]string{}, l.Env...)
-	env = append(env, l.ConfigEnv...)
-	cmd.Env = append(env, l.SecretEnv...)
+	cmd.Env = joinEnv(l.Env, l.ConfigEnv, l.SecretEnv)
 	stdout, authRequired, waitErr, startErr := runAgy(cmd, cancel)
 	if startErr != nil || authRequired || waitErr != nil {
 		return ""
@@ -147,9 +187,7 @@ func (*agy) Command(l Launch) (argv, env []string) {
 	if l.Model != "" {
 		argv = append(argv, "--model", l.Model)
 	}
-	env = append([]string{}, l.Env...)
-	env = append(env, l.ConfigEnv...)
-	return argv, append(env, l.SecretEnv...)
+	return argv, joinEnv(l.Env, l.ConfigEnv, l.SecretEnv)
 }
 
 func (*agy) Message(text string) []byte {
@@ -215,15 +253,23 @@ func (a *agy) Parse(line []byte) Record {
 	}
 	switch in.Event {
 	case "init":
+		a.mu.Lock()
+		a.usage, a.fill, a.lastText = Usage{}, 0, ""
+		a.parse.reset()
+		a.mu.Unlock()
 		rec := Record{Kind: KindOther, Conversation: in.ConversationID, Model: in.Init.Model}
 		if in.ConversationID != "" {
 			rec.Init = &InitInfo{SessionID: in.ConversationID}
 		}
 		return rec
 	case "step_update":
-		return a.stepUpdate(in.StepUpdate)
+		rec := a.stepUpdate(in.StepUpdate)
+		rec.Conversation = in.StepUpdate.ConversationID
+		return rec
 	case "result":
-		return a.turnResult(in.Result)
+		rec := a.turnResult(in.Result)
+		rec.Conversation = in.Result.ConversationID
+		return rec
 	}
 	return Record{Kind: KindOther}
 }
@@ -234,7 +280,7 @@ func (a *agy) stepUpdate(su agyStepUpdate) Record {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if su.TextDelta != "" {
-			a.buf.WriteString(su.TextDelta)
+			a.parse.buf.WriteString(su.TextDelta)
 		}
 		if su.State != "DONE" {
 			return Record{Kind: KindOther, Assistant: true}
@@ -245,16 +291,13 @@ func (a *agy) stepUpdate(su agyStepUpdate) Record {
 		if fill := su.Usage.InputTokens + su.Usage.CacheReadTokens; fill > 0 {
 			a.fill = fill
 		}
-		text := a.buf.String()
-		a.buf.Reset()
-		if strings.TrimSpace(text) != "" {
+		if text, ok := a.parse.flushText(); ok {
 			a.lastText = text
-			a.emittedText = true
 			return Record{
 				Kind:      KindText,
 				Lines:     splitLines(text, ""),
 				Assistant: true,
-				Assets:    assetsOf(limitAssets([]Entry{{Assets: markdownAssets(text)}})),
+				Assets:    agyTextAssets(text),
 			}
 		}
 		return Record{Kind: KindOther, Assistant: true}
@@ -265,38 +308,52 @@ func (a *agy) stepUpdate(su agyStepUpdate) Record {
 		line := agyToolLine(name, su.ToolInfo.Parameters)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.openTools == nil {
-			a.openTools = map[int]bool{}
+		if a.parse.openTools == nil {
+			a.parse.openTools = map[int]bool{}
 		}
-		switch su.State {
-		case "ACTIVE":
-			if !a.openTools[su.StepIndex] {
-				a.openTools[su.StepIndex] = true
-				return Record{
-					Kind:       KindText,
-					Lines:      []string{line},
-					ToolLines:  []int{0},
-					Assistant:  true,
-					ToolStarts: []ToolCall{{ID: id, Line: line}},
-				}
+		openToolRec := func(ends []string) Record {
+			var lines []string
+			var assets []Asset
+			if text, ok := a.parse.flushText(); ok {
+				a.lastText = text
+				lines = splitLines(text, "")
+				assets = agyTextAssets(text)
 			}
-			return Record{Kind: KindOther, Heartbeat: true}
-		case "DONE":
-			if a.openTools[su.StepIndex] {
-				delete(a.openTools, su.StepIndex)
-				return Record{Kind: KindOther, ToolEnds: []string{id}}
-			}
+			toolIdx := len(lines)
+			lines = append(lines, line)
 			return Record{
 				Kind:       KindText,
-				Lines:      []string{line},
-				ToolLines:  []int{0},
+				Lines:      lines,
+				ToolLines:  []int{toolIdx},
 				Assistant:  true,
+				Assets:     assets,
 				ToolStarts: []ToolCall{{ID: id, Line: line}},
-				ToolEnds:   []string{id},
+				ToolEnds:   ends,
 			}
 		}
-	case "user_input", "system_message":
+		if su.State == "ACTIVE" {
+			if !a.parse.openTools[su.StepIndex] {
+				a.parse.openTools[su.StepIndex] = true
+				return openToolRec(nil)
+			}
+			return Record{Kind: KindOther, Heartbeat: true}
+		}
+		if terminal, _ := agyToolTerminal(su.State); terminal {
+			if a.parse.openTools[su.StepIndex] {
+				delete(a.parse.openTools, su.StepIndex)
+				return Record{Kind: KindOther, ToolEnds: []string{id}}
+			}
+			return openToolRec([]string{id})
+		}
+	case "system_message":
 		return Record{Kind: KindOther}
+	case "user_input":
+		return Record{Kind: KindOther, TurnActive: true}
+	default:
+		// agy writes user_input before it checks --model; any later step means the model was accepted.
+		if su.StepType != "" {
+			return Record{Kind: KindOther, TurnActive: true, Assistant: true}
+		}
 	}
 	return Record{Kind: KindOther}
 }
@@ -320,17 +377,15 @@ func (a *agy) turnResult(r agyResult) Record {
 	}
 	var lines []string
 	var assets []Asset
-	if a.buf.Len() > 0 {
-		flushed := a.buf.String()
-		a.buf.Reset()
-		if strings.TrimSpace(flushed) != "" {
-			lines = splitLines(flushed, "")
-			assets = assetsOf(limitAssets([]Entry{{Assets: markdownAssets(flushed)}}))
-		}
+	if flushed, ok := a.parse.flushText(); ok {
+		lines = splitLines(flushed, "")
+		assets = agyTextAssets(flushed)
 	}
-	if len(lines) == 0 && !isErr && !a.emittedText && strings.TrimSpace(r.Response) != "" {
-		lines = splitLines(r.Response, "")
-		assets = assetsOf(limitAssets([]Entry{{Assets: markdownAssets(r.Response)}}))
+	if !isErr {
+		if resp := strings.TrimSpace(r.Response); resp != "" && resp != strings.TrimSpace(a.parse.lastEmitted) {
+			lines = append(lines, splitLines(r.Response, "")...)
+			assets = append(assets, agyTextAssets(r.Response)...)
+		}
 	}
 	u := a.usage
 	if u == (Usage{}) {
@@ -341,9 +396,8 @@ func (a *agy) turnResult(r agyResult) Record {
 		}
 	}
 	ctx := Context{Used: a.fill}
-	a.usage, a.fill, a.lastText, a.emittedText = Usage{}, 0, "", false
-	a.buf.Reset()
-	clear(a.openTools)
+	a.usage, a.fill, a.lastText = Usage{}, 0, ""
+	a.parse.reset()
 	return Record{
 		Kind:         KindTurnEnd,
 		Lines:        lines,
@@ -373,6 +427,16 @@ func agyUnknownModel(text string) string {
 
 func agyToolID(stepIndex int) string { return "step-" + strconv.Itoa(stepIndex) }
 
+func agyToolTerminal(state string) (terminal, failed bool) {
+	switch state {
+	case "DONE":
+		return true, false
+	case "ERROR", "FAILED", "CANCELLED":
+		return true, true
+	}
+	return false, false
+}
+
 func agyToolName(su agyStepUpdate) string {
 	if su.ToolInfo.Name != "" {
 		return su.ToolInfo.Name
@@ -384,13 +448,14 @@ func agyToolLine(name string, params json.RawMessage) string {
 	return cutRunes(toolLine(block{Name: name, Input: params}), toolCallRunes)
 }
 
+func agyTextAssets(text string) []Asset {
+	return assetsOf(limitAssets([]Entry{{Assets: markdownAssets(text)}}))
+}
+
 // EchoUser writes the user's message as an op_user line; agy's own stream carries no user text.
 func (a *agy) EchoUser(wrapped string) []byte {
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(map[string]string{"type": "op_user", "text": wrapped})
-	return b.Bytes()
+	b, _ := marshal(map[string]string{"type": "op_user", "text": wrapped})
+	return b
 }
 
 // Entries reads op_user lines, streamed agent_response text, one tool entry per tool step_index
@@ -401,35 +466,42 @@ func (a *agy) Entries(line []byte) []Entry {
 		return nil
 	}
 	if in.Type == "op_user" {
-		return []Entry{{Kind: "user", Text: in.Text}}
+		user := Entry{Kind: "user", Text: in.Text}
+		if e, ok := a.entry.flushEntry(); ok {
+			return limitAssets([]Entry{e, user})
+		}
+		return []Entry{user}
 	}
 	switch in.Event {
+	case "init":
+		a.entry.reset()
 	case "step_update":
 		su := in.StepUpdate
 		switch su.StepType {
 		case "agent_response":
 			if su.TextDelta != "" {
-				a.entryBuf.WriteString(su.TextDelta)
+				a.entry.buf.WriteString(su.TextDelta)
 			}
 			if su.State != "DONE" {
 				return nil
 			}
-			if e, ok := a.flushEntryBuf(); ok {
+			if e, ok := a.entry.flushEntry(); ok {
 				return limitAssets([]Entry{e})
 			}
 		case "tool":
-			if su.State != "ACTIVE" && su.State != "DONE" {
+			terminal, _ := agyToolTerminal(su.State)
+			if su.State != "ACTIVE" && !terminal {
 				return nil
 			}
 			var out []Entry
-			if e, ok := a.flushEntryBuf(); ok {
+			if e, ok := a.entry.flushEntry(); ok {
 				out = append(out, e)
 			}
-			if a.entryTools == nil {
-				a.entryTools = map[int]bool{}
+			if a.entry.openTools == nil {
+				a.entry.openTools = map[int]bool{}
 			}
-			if !a.entryTools[su.StepIndex] {
-				a.entryTools[su.StepIndex] = true
+			if !a.entry.openTools[su.StepIndex] {
+				a.entry.openTools[su.StepIndex] = true
 				name := agyToolName(su)
 				out = append(out, Entry{
 					Kind: "tool",
@@ -444,7 +516,7 @@ func (a *agy) Entries(line []byte) []Entry {
 		}
 	case "result":
 		var out []Entry
-		if e, ok := a.flushEntryBuf(); ok {
+		if e, ok := a.entry.flushEntry(); ok {
 			out = append(out, e)
 		}
 		r := in.Result
@@ -455,15 +527,14 @@ func (a *agy) Entries(line []byte) []Entry {
 				errText = "the turn ended with an error"
 			}
 			out = append(out, Entry{Kind: "result", Text: errText})
-		} else if !a.entryEmitted && strings.TrimSpace(r.Response) != "" {
+		} else if resp := strings.TrimSpace(r.Response); resp != "" && resp != strings.TrimSpace(a.entry.lastEmitted) {
 			out = append(out, Entry{
 				Kind:   "assistant",
 				Text:   r.Response,
 				Assets: markdownAssets(r.Response),
 			})
 		}
-		a.entryBuf.Reset()
-		a.entryEmitted = false
+		a.entry.reset()
 		if len(out) > 0 {
 			return limitAssets(out)
 		}
@@ -471,34 +542,8 @@ func (a *agy) Entries(line []byte) []Entry {
 	return nil
 }
 
-func (a *agy) flushEntryBuf() (Entry, bool) {
-	if a.entryBuf.Len() == 0 {
-		return Entry{}, false
-	}
-	text := a.entryBuf.String()
-	a.entryBuf.Reset()
-	if strings.TrimSpace(text) == "" {
-		return Entry{}, false
-	}
-	a.entryEmitted = true
-	return Entry{
-		Kind:   "assistant",
-		Text:   text,
-		Assets: markdownAssets(text),
-	}, true
-}
-
 // PendingText returns non-whitespace assistant text still buffered in Entries, or "".
-func (a *agy) PendingText() string {
-	if a.entryBuf.Len() == 0 {
-		return ""
-	}
-	text := a.entryBuf.String()
-	if strings.TrimSpace(text) == "" {
-		return ""
-	}
-	return text
-}
+func (a *agy) PendingText() string { return a.entry.pendingText() }
 
 // Call reads the full input and output of the tool call at step-<N>.
 func (*agy) Call(lines [][]byte, id string) (CallDetail, bool) {
@@ -514,25 +559,81 @@ func (*agy) Call(lines [][]byte, id string) (CallDetail, bool) {
 	found := false
 	for _, line := range lines {
 		var in agyIn
-		if json.Unmarshal(line, &in) != nil || in.Event != "step_update" {
+		if json.Unmarshal(line, &in) != nil {
+			continue
+		}
+		if found && (in.Event == "result" || in.Event == "init") {
+			break
+		}
+		if in.Event != "step_update" {
 			continue
 		}
 		su := in.StepUpdate
 		if su.StepType != "tool" || su.StepIndex != stepIndex {
 			continue
 		}
+		terminal, failed := agyToolTerminal(su.State)
 		if !found {
 			found = true
-			d.Pending = su.State != "DONE"
+			d.Pending = !terminal
+			d.Failed = failed
 			d.Input = claudeCallInput(su.ToolInfo.Parameters)
 		}
-		if su.State == "DONE" {
+		if terminal {
 			d.Pending = false
+			d.Failed = failed
 			d.Output = su.ToolInfo.Output
 			if d.Input == "" {
 				d.Input = claudeCallInput(su.ToolInfo.Parameters)
 			}
+			break
 		}
 	}
 	return d, found
+}
+
+// TerminalLog is agy's own log of the conversation, which it writes in its terminal as in stream-json.
+func (a *agy) TerminalLog(env []string, conversation string) string {
+	if conversation == "" {
+		return ""
+	}
+	return filepath.Join(a.Home(env), "brain", conversation, ".system_generated", "logs", "transcript.jsonl")
+}
+
+type agyLogStep struct {
+	StepIndex *int   `json:"step_index"`
+	Type      string `json:"type"`
+	Status    string `json:"status"`
+	Content   string `json:"content"`
+}
+
+// TerminalLines copies finished user inputs and replies. Tool results (GENERIC) carry source MODEL too,
+// so the type decides; a reply step holding only tool calls has no content.
+func (a *agy) TerminalLines(log []byte, after int) ([][]byte, int) {
+	var out [][]byte
+	last := after
+	for _, line := range bytes.Split(log, []byte("\n")) {
+		var s agyLogStep
+		if json.Unmarshal(line, &s) != nil || s.StepIndex == nil {
+			continue
+		}
+		n := *s.StepIndex
+		last = max(last, n)
+		if n <= after || s.Status != "DONE" || strings.TrimSpace(s.Content) == "" {
+			continue
+		}
+		var b []byte
+		switch s.Type {
+		case "USER_INPUT":
+			b = a.EchoUser(s.Content)
+		case "PLANNER_RESPONSE":
+			b, _ = marshal(map[string]any{"event": "step_update", "step_update": map[string]any{
+				"step_index": n, "state": "DONE", "step_type": "agent_response", "text_delta": s.Content,
+			}})
+		default:
+			continue
+		}
+		out = append(out, bytes.TrimRight(b, "\n"))
+	}
+	return out, last
 }

@@ -29,7 +29,7 @@ func Disk(ctx context.Context, rt container.Runtime, nodeID string) (bytes int64
 		return 0, false, err
 	}
 	for _, c := range cs {
-		if hasAny(c.Labels, opLabels...) && c.Labels[container.NodeIDLabel] == nodeID {
+		if isOpContainer(c.Labels) && c.Labels[container.NodeIDLabel] == nodeID {
 			bytes += held.Containers[c.Name]
 		}
 	}
@@ -38,7 +38,7 @@ func Disk(ctx context.Context, rt container.Runtime, nodeID string) (bytes int64
 		return 0, false, err
 	}
 	for _, v := range vs {
-		if v.Labels[container.VolumeLabelKey] == container.VolumeLabelValue && v.Labels[container.NodeIDLabel] == nodeID {
+		if isOpVolume(v.Labels) && v.Labels[container.NodeIDLabel] == nodeID {
 			bytes += held.Volumes[v.Name]
 		}
 	}
@@ -47,7 +47,7 @@ func Disk(ctx context.Context, rt container.Runtime, nodeID string) (bytes int64
 		return 0, false, err
 	}
 	for _, im := range ims {
-		if hasAny(im.Labels, container.RecipeLabel, container.BuiltLabel, container.TemplateLabel, container.BuiltByLabel) && im.Labels[container.BuiltByLabel] == nodeID {
+		if isOpImage(im.Labels) && im.Labels[container.BuiltByLabel] == nodeID {
 			bytes += held.Images[im.ID]
 		}
 	}

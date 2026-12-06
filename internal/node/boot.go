@@ -81,9 +81,6 @@ type serviceToolError struct {
 func (e *serviceToolError) Error() string { return e.stderr }
 func (e *serviceToolError) Unwrap() error { return e.err }
 
-// Running returns the node's record when a node answers on its socket.
-func Running(ctx context.Context, stateDir string) (Info, bool) { return running(ctx, stateDir) }
-
 func bootFailed(hint, format string, a ...any) *protocol.Error {
 	return &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf(format, a...), Hint: hint}
 }

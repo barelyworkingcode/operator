@@ -17,4 +17,15 @@ func TestPageRule(t *testing.T) {
 			t.Errorf("%s: pageRule(%v) = %v, want %v", c.name, c.changed, got, c.want)
 		}
 	}
+	for _, c := range []struct {
+		changed []string
+		want    bool
+	}{
+		{[]string{"apps/ios-macos/NOTE"}, true},
+		{[]string{"apps/ios-macos/NOTE", "internal/page/relay.go"}, false},
+	} {
+		if got := appsOnly(c.changed); got != c.want {
+			t.Errorf("appsOnly(%v) = %v, want %v", c.changed, got, c.want)
+		}
+	}
 }

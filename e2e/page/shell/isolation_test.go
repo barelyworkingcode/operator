@@ -20,14 +20,7 @@ func TestIsolationOwnRows(t *testing.T) {
 		op1.Hold(t, b)
 		op1.WaitState(t, a, "idle")
 
-		var d struct{ Hosts []struct{ Name, Kind string } }
-		op1.Op(t, "node", "ls", "--json").JSON(t, &d)
-		local := ""
-		for _, h := range d.Hosts {
-			if h.Kind == "local" {
-				local = h.Name
-			}
-		}
+		local := page.LocalHost(t, op1)
 		tab := v.Open(t)
 		// Both views show a session as an element with data-sid (a row on the tablet, a card on the phone).
 		row := func(n string) string { return `[data-sid="` + local + "/" + n + `"]` }

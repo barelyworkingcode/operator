@@ -27,6 +27,8 @@ type entry struct {
 
 	switching Terminal // the terminal toHeadless is moving back to headless; m.mu is released for part of it
 	killing   bool     // kill has the session: every other request for the name answers not_found
+
+	termCursor int // the last step of the tool's own log when the terminal started; see copyTerminalLog
 }
 
 // Manager holds the sessions of one node, by name.
@@ -346,4 +348,52 @@ func (m *Manager) gated(h serve.Handler) serve.Handler {
 		}
 		return h(ctx, req)
 	}
+}
+
+type SlotGate interface {
+	Admit(context.Context) (release func(), err error)
+}
+
+func (m *Manager) SetSlotGate(g SlotGate) { m.slotGate = g }
+
+func (m *Manager) LiveHostWorkers() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, e := range m.entries {
+		if e.rec.Meta().Role != SessionRoleChief && !e.rec.Status().State.Ended() {
+			n++
+		}
+	}
+	return n
+}
+
+// BusySession is a session that a restart would cut off.
+type BusySession = struct{ Name, State string }
+
+// BusySnapshot is the sessions a restart would cut off, and the count of open questions. The
+// types are aliases of unnamed structs so that internal/node can ask for them through its own
+// interface without importing this package.
+type BusySnapshot = struct {
+	Sessions  []struct{ Name, State string }
+	Questions int
+}
+
+// Busy reads the records this node holds: a session in turn ("working") or waiting on the
+// owner ("needs-you"), and every pending question. Idle, exited and dead sessions are not busy.
+func (m *Manager) Busy() BusySnapshot {
+	m.mu.Lock()
+	recs := append([]*Record(nil), m.records...)
+	m.mu.Unlock()
+	snap := BusySnapshot{Sessions: []BusySession{}}
+	for _, rec := range recs {
+		switch st := rec.Status().State; st {
+		case Busy:
+			snap.Sessions = append(snap.Sessions, BusySession{Name: rec.Meta().Name, State: "working"})
+		case NeedsYou:
+			snap.Sessions = append(snap.Sessions, BusySession{Name: rec.Meta().Name, State: string(st)})
+		}
+		snap.Questions += len(rec.Pending())
+	}
+	return snap
 }

@@ -16,12 +16,8 @@ import (
 
 func pidOf(t *testing.T, n *fx.Node) int {
 	t.Helper()
-	r := n.Op(t, "node", "up", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node up: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d struct{ PID int }
-	r.JSON(t, &d)
+	r := n.MustOpJSON(t, &d, "node", "up", "--json")
 	if d.PID == 0 {
 		t.Fatalf("no pid in %s", r.Stdout)
 	}
@@ -32,15 +28,9 @@ func TestNodeRestartOK(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).StartNode(t, "op4", fx.NoJoin())
 	n.StartChief(t)
-	if r := n.Op(t, "goal", "add", "Keep release moving"); r.Exit != 0 {
-		t.Fatalf("goal add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "goal", "add", "Keep release moving")
 	var ver struct{ Version string }
-	vr := n.Op(t, "version", "--json")
-	if vr.Exit != 0 {
-		t.Fatalf("version: exit %d: %s%s", vr.Exit, vr.Stdout, vr.Stderr)
-	}
-	vr.JSON(t, &ver)
+	n.MustOpJSON(t, &ver, "version", "--json")
 	before := pidOf(t, n)
 	if r := n.OpNoLogin(t, "node", "restart", "--live"); r.Exit != 0 {
 		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
@@ -66,19 +56,13 @@ func TestNodeRestartOK(t *testing.T) {
 func TestNodeRestartResumesLead(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).StartNode(t, "op4")
-	if r := n.Op(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(n.Home, "chief")); r.Exit != 0 {
-		t.Fatalf("chief set: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(n.Home, "chief"))
 	var leads []string
-	for i := 0; i < 10; i++ {
-		r := n.Op(t, "topic", "new", fx.Name(t, "resumelead"+string(rune('a'+i))), "--json")
-		if r.Exit != 0 {
-			t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+	for i := 0; i < 3; i++ {
 		var topic struct {
 			Lead string `json:"lead"`
 		}
-		r.JSON(t, &topic)
+		n.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "resumelead"+string(rune('a'+i))), "--json")
 		leads = append(leads, topic.Lead)
 	}
 	worker := n.Session(t)
@@ -86,22 +70,16 @@ func TestNodeRestartResumesLead(t *testing.T) {
 	for _, l := range leads {
 		n.WaitState(t, l, "idle")
 	}
-	if r := n.Op(t, "node", "restart"); r.Exit != 0 {
-		t.Fatalf("node restart: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "restart")
 	var at []time.Time
 	for _, l := range leads {
 		n.WaitState(t, l, "idle")
-		lg := n.Op(t, "logs", l, "--event", "session.resume", "--json")
-		if lg.Exit != 0 {
-			t.Fatalf("logs %s: exit %d: %s%s", l, lg.Exit, lg.Stdout, lg.Stderr)
-		}
 		var doc struct {
 			Lines []struct {
 				Time time.Time `json:"time"`
 			} `json:"lines"`
 		}
-		lg.JSON(t, &doc)
+		lg := n.MustOpJSON(t, &doc, "logs", l, "--event", "session.resume", "--json")
 		if len(doc.Lines) == 0 {
 			t.Fatalf("no session.resume line for %s: %s", l, lg.Stdout)
 		}

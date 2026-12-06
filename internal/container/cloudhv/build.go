@@ -13,12 +13,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
 	"barelyworkingcode/operator/internal/atomicfile"
 	"barelyworkingcode/operator/internal/container"
+	"barelyworkingcode/operator/internal/container/engine"
 	"barelyworkingcode/operator/internal/vminit"
 )
 
@@ -78,14 +78,7 @@ func (r *Runtime) Build(ctx context.Context, spec container.BuildSpec) error {
 	if spec.NoCache {
 		args = append(args, "--no-cache")
 	}
-	keys := make([]string, 0, len(spec.Labels))
-	for k := range spec.Labels {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		args = append(args, "--label", k+"="+spec.Labels[k])
-	}
+	args = engine.AppendLabels(args, spec.Labels)
 	if err := r.run(ctx, out, buildahBin, append(args, spec.ContextDir)...); err != nil {
 		return err
 	}

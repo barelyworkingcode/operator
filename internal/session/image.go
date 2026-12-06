@@ -96,10 +96,11 @@ func imageInfos(refs []ImageRef) []ImageInfo {
 type imageKind struct{ mime, ext, label string }
 
 var (
-	kindPNG  = imageKind{typePNG, "png", "PNG"}
-	kindJPEG = imageKind{typeJPEG, "jpg", "JPEG"}
-	kindGIF  = imageKind{typeGIF, "gif", "GIF"}
-	kindWebP = imageKind{typeWebP, "webp", "WebP"}
+	kindPNG       = imageKind{typePNG, "png", "PNG"}
+	kindJPEG      = imageKind{typeJPEG, "jpg", "JPEG"}
+	kindGIF       = imageKind{typeGIF, "gif", "GIF"}
+	kindWebP      = imageKind{typeWebP, "webp", "WebP"}
+	allImageKinds = []imageKind{kindPNG, kindJPEG, kindGIF, kindWebP}
 )
 
 // sniffKind decides the type from the first bytes alone. ok is false for every other type.
@@ -224,31 +225,48 @@ func pixelsOver(w, h uint64) bool {
 	return w > MaxImageSide || h > MaxImageSide || w*h > MaxImagePixels
 }
 
-// imageLabel is the display name: after the last slash, only [A-Za-z0-9._ -], at most 64 runes.
-// It is never a path and never the type.
-func imageLabel(name string, n int) string {
+// completeImage reports whether b is a known type, whole, within the size and pixel caps.
+func completeImage(b []byte) (imageKind, bool) {
+	k, ok := sniffKind(b)
+	if !ok || len(b) > MaxAssetBytes {
+		return imageKind{}, false
+	}
+	w, h, ok := imageDims(k, b)
+	return k, ok && !pixelsOver(w, h)
+}
+
+// sanitizeLabel takes the base name after the last slash, keeps up to maxRunes runes passing allow
+// (replacing others with '_'), and returns fallback when the result has only dots or spaces.
+func sanitizeLabel(name string, maxRunes int, allow func(rune) bool, fallback string) string {
 	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
 		name = name[i+1:]
 	}
 	var b strings.Builder
 	runes := 0
 	for _, r := range name {
-		if runes == 64 {
+		if runes == maxRunes {
 			break
 		}
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == ' ', r == '-':
+		if allow(r) {
 			b.WriteRune(r)
-		default:
+		} else {
 			b.WriteByte('_')
 		}
 		runes++
 	}
 	label := b.String()
 	if strings.Trim(label, ". ") == "" {
-		return fmt.Sprintf("image-%d", n)
+		return fallback
 	}
 	return label
+}
+
+// imageLabel is the display name: after the last slash, only [A-Za-z0-9._ -], at most 64 runes.
+// It is never a path and never the type.
+func imageLabel(name string, n int) string {
+	return sanitizeLabel(name, 64, func(r rune) bool {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("._ -", r)
+	}, fmt.Sprintf("image-%d", n))
 }
 
 // checkedImage is an image that passed every check, with the label and type the node decided.
@@ -385,12 +403,8 @@ func (m *Manager) image(_ context.Context, req serve.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	k, ok := sniffKind(data)
-	var w, h uint64
-	if ok {
-		w, h, ok = imageDims(k, data)
-	}
-	if !ok || pixelsOver(w, h) {
+	k, ok := completeImage(data)
+	if !ok {
 		return nil, &protocol.Error{
 			Code: protocol.CodeFailed, Message: fmt.Sprintf("stored image %s is not a valid PNG, JPEG, GIF or WebP file", p.ID),
 			Hint: "send the image again",
@@ -401,7 +415,7 @@ func (m *Manager) image(_ context.Context, req serve.Request) (any, error) {
 
 // readStoredImage opens the file that holds id: a regular file, not a link, of at most MaxImageBytes.
 func readStoredImage(dir, id string) ([]byte, error) {
-	for _, k := range []imageKind{kindPNG, kindJPEG, kindGIF, kindWebP} {
+	for _, k := range allImageKinds {
 		file := filepath.Join(dir, imagesDir, id+"."+k.ext)
 		fi, err := os.Lstat(file)
 		if errors.Is(err, os.ErrNotExist) {

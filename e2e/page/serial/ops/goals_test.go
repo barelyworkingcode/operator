@@ -20,16 +20,9 @@ func TestGoalsView(t *testing.T) {
 		goalsMu.Lock()
 		defer goalsMu.Unlock()
 		op1 := fx.Load(t).Node(0)
-		mustOp := func(args ...string) fx.Result {
-			r := op1.Op(t, args...)
-			if r.Exit != 0 {
-				t.Fatalf("op %v: exit %d: %s%s", args, r.Exit, r.Stdout, r.Stderr)
-			}
-			return r
-		}
 		addGoal := func(text string) string {
 			var res struct{ Goal struct{ ID string } }
-			mustOp("goal", "add", text, "--json").JSON(t, &res)
+			op1.MustOpJSON(t, &res, "goal", "add", text, "--json")
 			t.Cleanup(func() { op1.Op(t, "goal", "rm", res.Goal.ID) })
 			return res.Goal.ID
 		}
@@ -60,8 +53,8 @@ func TestGoalsView(t *testing.T) {
 		tab.WaitGone(t, `.nodes .grow`)
 		tab.WaitGone(t, `.nodes[data-gready]`)
 		tab.WaitText(t, `.treesw [data-mode="goals"] .gcount`, "2")
-		mustOp("goal", "done", g1)
-		mustOp("goal", "done", g2)
+		op1.MustOp(t, "goal", "done", g1)
+		op1.MustOp(t, "goal", "done", g2)
 		tab.Tap(t, `.treesw [data-mode="goals"]`)
 		tab.WaitText(t, `.nodes .empty-note`, "No active goals")
 		tab.WaitGone(t, `.treesw [data-mode="goals"] .gcount`)

@@ -23,7 +23,6 @@ import (
 const (
 	fileName           = "secrets.json"
 	fileMode           = 0o600
-	dirMode            = 0o700
 	maxPathSecretBytes = 64 << 10
 )
 
@@ -249,17 +248,10 @@ func (s *fileStore) load() (document, error) {
 }
 
 func (s *fileStore) save(doc document) error {
-	if err := os.MkdirAll(s.dir, dirMode); err != nil {
-		return fmt.Errorf("create %s: %w", s.dir, err)
-	}
 	if doc.Secrets == nil {
 		doc.Secrets = []record{}
 	}
-	data, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return errors.New("encode the secret store")
-	}
-	return atomicfile.Write(s.path, append(data, '\n'), fileMode)
+	return atomicfile.WriteJSONIndent(s.path, doc, fileMode)
 }
 
 // WritePath replaces the file a path secret names with value. It follows symlinks, refuses a value that

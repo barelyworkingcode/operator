@@ -80,8 +80,7 @@ func (*codex) Command(l Launch) (argv, env []string) {
 	if !l.Terminal {
 		argv = append(argv, l.Args...)
 	}
-	env = append(codexEnv(l.Env), l.ConfigEnv...)
-	return argv, append(env, l.SecretEnv...)
+	return argv, joinEnv(codexEnv(l.Env), l.ConfigEnv, l.SecretEnv)
 }
 
 // codexEnv drops the CODEX_* variables except CODEX_HOME, so a session started from inside a

@@ -20,11 +20,7 @@ func TestContainerShellOK(t *testing.T) {
 		r := f.Node(0).Op(t, "node", "ls", "--json")
 		return r.Exit == 0 && strings.Contains(r.Stdout, peer)
 	})
-	if r := f.Node(0).Op(t, "container", "add", "node", peer); r.Exit != 0 {
-		t.Fatalf("container add node: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	f.Node(0).MustOp(t, "container", "add", "node", peer)
 	t.Cleanup(func() { f.Node(0).Op(t, "container", "rm", peer) })
-	if r := f.Node(0).Op(t, "container", "shell", peer, "--", "true"); r.Exit != 0 {
-		t.Fatalf("exit %d, want 0: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	f.Node(0).MustOp(t, "container", "shell", peer, "--", "true")
 }

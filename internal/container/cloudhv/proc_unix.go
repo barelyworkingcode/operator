@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"barelyworkingcode/operator/internal/proc"
 )
 
 // newSession detaches the VMM from this process's session and terminal, so it outlives op.
@@ -18,21 +20,8 @@ func kill(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }
 // procStart is the start time of pid (field 22 of /proc/<pid>/stat), and whether it is a live process:
 // a zombie or a dead one is not. The start time tells a VMM from a later process that got its pid.
 func procStart(pid int) (string, bool) {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return "", false
-	}
-	// The command name is in parentheses and may hold spaces: the fields after it are the ones read.
-	s := string(b)
-	i := strings.LastIndexByte(s, ')')
-	if i < 0 {
-		return "", false
-	}
-	f := strings.Fields(s[i+1:])
-	if len(f) < 20 || f[0] == "Z" || f[0] == "X" {
-		return "", false
-	}
-	return f[19], true
+	start, err := proc.StartTicks(pid)
+	return start, err == nil
 }
 
 // writePid records the VMM's pid with its start time and returns the start stamp.

@@ -30,7 +30,7 @@ func Verb(deps base.Deps) base.Verb {
 	return base.Verb{
 		Name:    "page",
 		Summary: "get the link to this node's page, and open it",
-		Usage:   "op page link|focus|mockup",
+		Usage:   "op page link|focus|apps|mockup",
 		Subs: []base.Verb{
 			{
 				Name:    "link",
@@ -50,6 +50,16 @@ func Verb(deps base.Deps) base.Verb {
 				Args:    []base.Arg{{Name: "session", Summary: "name, local/name or <host>/name", Required: true}},
 				Handler: pageFocus(deps),
 			},
+			{
+				Name:    "apps",
+				Summary: "chief only: list the paired native apps, or remove one",
+				Usage:   "op page apps [--json] | op page apps rm <id> [--json]",
+				Args: []base.Arg{
+					{Name: "rm", Summary: "the word rm, to remove an app"},
+					{Name: "id", Summary: "the app id from op page apps, with rm"},
+				},
+				Handler: pageApps(deps),
+			},
 			mockup.Verb(deps),
 		},
 	}
@@ -63,12 +73,7 @@ func pageLinkCall(deps base.Deps, c base.Call, base string, fresh bool) (page.Li
 		return res, err
 	}
 	// A new key signs every browser out: the node holds the call for the owner's Allow.
-	conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
-	if err != nil {
-		return res, err
-	}
-	defer conn.Close()
-	return res, link.AskedCall(conn, "page.link", params, &res)
+	return res, link.AskedLocal(deps, c, "page.link", params, &res)
 }
 
 func pageLink(deps base.Deps) func(base.Call) (base.Result, error) {
@@ -279,5 +284,53 @@ func pageFocus(deps base.Deps) func(base.Call) (base.Result, error) {
 			text = "no page is open: run op page link --open\n"
 		}
 		return base.Result{Text: text, Data: res}, nil
+	}
+}
+
+type appDevice struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Device    string `json:"device"`
+	NodeID    string `json:"node_id"`
+	CreatedAt string `json:"created_at"`
+}
+
+type appsResult struct {
+	Apps []appDevice `json:"apps"`
+}
+
+func pageApps(deps base.Deps) func(base.Call) (base.Result, error) {
+	return func(c base.Call) (base.Result, error) {
+		if len(c.Args) > 0 {
+			return pageAppsRm(deps)(c)
+		}
+		var res appsResult
+		if err := link.CallNode(deps, hosts.Local, c.Trace, "page.apps", struct{}{}, &res); err != nil {
+			return base.Result{}, err
+		}
+		if len(res.Apps) == 0 {
+			return base.Result{Text: "no paired apps\n", Data: res}, nil
+		}
+		var b strings.Builder
+		for _, a := range res.Apps {
+			created, _, _ := strings.Cut(a.CreatedAt, "T")
+			fmt.Fprintf(&b, "%s  %s  %s  created %s\n", a.ID, a.Label, a.Device, created)
+		}
+		return base.Result{Text: b.String(), Data: res}, nil
+	}
+}
+
+func pageAppsRm(deps base.Deps) func(base.Call) (base.Result, error) {
+	return func(c base.Call) (base.Result, error) {
+		if len(c.Args) != 2 || c.Args[0] != "rm" {
+			return base.Result{}, base.Usage("run: op page apps rm <id>", "usage: op page apps [rm <id>]")
+		}
+		var res struct {
+			Removed string `json:"removed"`
+		}
+		if err := link.CallNode(deps, hosts.Local, c.Trace, "page.apps.rm", map[string]string{"id": c.Args[1]}, &res); err != nil {
+			return base.Result{}, err
+		}
+		return base.Result{Text: "removed " + res.Removed + "\n", Data: res}, nil
 	}
 }

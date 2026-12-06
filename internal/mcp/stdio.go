@@ -43,14 +43,15 @@ type Status struct {
 	URL          string            `json:"url,omitempty"`
 	Secret       string            `json:"secret,omitempty"`
 	SecretHeader string            `json:"secret_header,omitempty"`
+	Node         string            `json:"node,omitempty"`
 	State        State             `json:"state"`
 	Tools        []json.RawMessage `json:"tools,omitempty"`
-	Schema       *ContextSchema    `json:"-"`
+	Schema       *ContextSchema    `json:"context_schema,omitempty"`
 	Error        string            `json:"error,omitempty"` // why the server is down
 }
 
 func (e Entry) status(state State) Status {
-	return Status{Name: e.Name, Command: e.Command, URL: e.URL, Secret: e.Secret, SecretHeader: e.SecretHeader, State: state}
+	return Status{Name: e.Name, Command: e.Command, URL: e.URL, Secret: e.Secret, SecretHeader: e.SecretHeader, Node: e.Node, State: state}
 }
 
 type rpcClient interface {
@@ -405,19 +406,41 @@ func (c *conn) fail(err error) {
 	close(c.dead)
 }
 
-func (c *conn) send(v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
+type jsonRPCMessage struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      any    `json:"id,omitempty"`
+	Method  string `json:"method,omitempty"`
+	Params  any    `json:"params,omitempty"`
+	Error   any    `json:"error,omitempty"`
+}
+
+func rpcRequest(id int64, method string, params any) ([]byte, error) {
+	return json.Marshal(jsonRPCMessage{JSONRPC: "2.0", ID: id, Method: method, Params: params})
+}
+
+func rpcNotify(method string) ([]byte, error) {
+	return json.Marshal(jsonRPCMessage{JSONRPC: "2.0", Method: method})
+}
+
+func newLineScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64<<10), maxLine)
+	return sc
+}
+
+func (c *conn) writeLine(b []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_, err = c.w.Write(append(b, '\n'))
+	_, err := c.w.Write(append(b, '\n'))
 	return err
 }
 
 func (c *conn) notify(method string) error {
-	return c.send(map[string]any{"jsonrpc": "2.0", "method": method})
+	b, err := rpcNotify(method)
+	if err != nil {
+		return err
+	}
+	return c.writeLine(b)
 }
 
 // request sends one request and waits for its answer, for the end of ctx, or for the connection to die.
@@ -438,7 +461,11 @@ func (c *conn) request(ctx context.Context, method string, params any) (json.Raw
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}
-	if err := c.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+	b, err := rpcRequest(id, method, params)
+	if err == nil {
+		err = c.writeLine(b)
+	}
+	if err != nil {
 		drop()
 		return nil, fmt.Errorf("%w: %v", ErrDown, err)
 	}
@@ -462,8 +489,7 @@ type inbound struct {
 }
 
 func (c *conn) read(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), maxLine)
+	sc := newLineScanner(r)
 	for sc.Scan() {
 		var m inbound
 		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
@@ -472,7 +498,9 @@ func (c *conn) read(r io.Reader) {
 		switch {
 		case m.Method != "" && len(m.ID) > 0:
 			// A request from the server: this client offers no roots, sampling or other capability.
-			_ = c.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})
+			if b, err := json.Marshal(jsonRPCMessage{JSONRPC: "2.0", ID: m.ID, Error: map[string]any{"code": -32601, "message": "method not found"}}); err == nil {
+				_ = c.writeLine(b)
+			}
 		case m.Method != "":
 			c.onNotify(m.Method)
 		default:

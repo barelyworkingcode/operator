@@ -32,7 +32,7 @@ func TestNoRedrawIdle(t *testing.T) {
 
 		// Tag the pane and count the mutations under it; the counter, not a sleep, is the assertion.
 		var ok bool
-		tab.Eval(t, `(() => { const e = document.querySelector(`+js(pane)+`); e.dataset.marker = "kept"; window.__muts = 0; window.__t0 = Date.now();
+		tab.Eval(t, `(() => { const e = document.querySelector(`+page.JS(pane)+`); e.dataset.marker = "kept"; window.__muts = 0; window.__t0 = Date.now();
 		  new MutationObserver((l) => { window.__muts += l.length; }).observe(e, {subtree: true, childList: true, characterData: true, attributes: true}); return true; })()`, &ok)
 
 		same := func(when string) {
@@ -41,7 +41,7 @@ func TestNoRedrawIdle(t *testing.T) {
 				Same bool
 				Muts int
 			}
-			tab.Eval(t, `({Same: document.querySelector(`+js(pane)+`)?.dataset.marker === "kept", Muts: window.__muts})`, &got)
+			tab.Eval(t, `({Same: document.querySelector(`+page.JS(pane)+`)?.dataset.marker === "kept", Muts: window.__muts})`, &got)
 			if !got.Same {
 				t.Fatalf("%s: the pane's element was replaced (%d mutations seen)", when, got.Muts)
 			}
@@ -54,12 +54,8 @@ func TestNoRedrawIdle(t *testing.T) {
 		var idleMuts int
 		tab.Eval(t, "window.__muts", &idleMuts)
 
-		if r := op1.Op(t, "send", b, "hello"); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		if r := op1.Op(t, "wait", b, "--timeout", "20s"); r.Exit != 0 {
-			t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", b, "hello")
+		op1.MustOp(t, "wait", b, "--timeout", "20s")
 		op1.WaitState(t, b, "idle")
 		same("after a send to " + b)
 		t.Logf("%d mutations under the pane on an idle mesh", idleMuts)

@@ -6,8 +6,11 @@ import (
 	"fmt"
 
 	"barelyworkingcode/operator/internal/cli/base"
+	"barelyworkingcode/operator/internal/cli/hostenv"
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/client"
+	"barelyworkingcode/operator/internal/hosts"
+	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/secret"
 	"barelyworkingcode/operator/internal/session"
 )
@@ -55,4 +58,49 @@ func ConfigValues(ctx context.Context, conn *client.Conn, store interface{ Get(s
 		return "", nil, &base.Error{Code: base.CodeNotFound, Message: fmt.Sprintf("tool %s has no configuration %s on %s", tool, config, host), Hint: "op tool ls " + host}
 	}
 	return "", nil, nil
+}
+
+// HostToolOrBlank returns host's recorded tool, or a blank hosts.Tool{Name: toolName} if not found.
+func HostToolOrBlank(deps base.Deps, host, toolName string) (hosts.Tool, error) {
+	file, err := hostenv.HostLoad(deps)
+	if err != nil {
+		return hosts.Tool{}, err
+	}
+	if rec, ok := file.ToolFor(host, toolName); ok {
+		return rec, nil
+	}
+	return hosts.Tool{Name: toolName}, nil
+}
+
+// ResolveToolConfig applies any project-scoped tool overrides and looks up configName on rec.
+func ResolveToolConfig(stateDir, host, toolName string, rec hosts.Tool, projectName, configName string) (hosts.ToolConfig, error) {
+	if projectName != "" {
+		if pf, perr := project.Load(stateDir); perr == nil {
+			if proj, ok := pf.Find(projectName); ok {
+				rec = proj.ToolWith(rec)
+			}
+		}
+	}
+	cfg, err := rec.Config(configName)
+	if err != nil {
+		return hosts.ToolConfig{}, &base.Error{
+			Code:    base.CodeNotFound,
+			Message: fmt.Sprintf("tool %s has no configuration %s on %s", toolName, configName, host),
+			Hint:    "op tool ls " + host,
+		}
+	}
+	return cfg, nil
+}
+
+// ResolveToolConfigSecrets resolves configName on rec (with any project overrides) and its secret values.
+func ResolveToolConfigSecrets(deps base.Deps, host, toolName string, rec hosts.Tool, projectName, configName string) (hosts.ToolConfig, []session.Secret, error) {
+	cfg, err := ResolveToolConfig(deps.StateDir, host, toolName, rec, projectName, configName)
+	if err != nil {
+		return hosts.ToolConfig{}, nil, err
+	}
+	secrets, err := session.ResolveConfigSecrets(deps.Secrets, toolName, cfg, host)
+	if err != nil {
+		return hosts.ToolConfig{}, nil, link.NodeCallError(host, err)
+	}
+	return cfg, secrets, nil
 }

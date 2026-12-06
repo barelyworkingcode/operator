@@ -15,8 +15,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"barelyworkingcode/operator/internal/proc"
 )
 
 const readyPoll = 100 * time.Millisecond
@@ -178,21 +176,9 @@ func startDetached(ctx context.Context, stateDir, self string) (readyLine, int, 
 		return readyLine{}, 0, fmt.Errorf("start %s node up --foreground: %w", self, err)
 	}
 
-	exited := make(chan struct{})
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		t := time.NewTicker(readyPoll)
-		defer t.Stop()
-		for !proc.Gone(pid) {
-			select {
-			case <-t.C:
-			case <-stopWatch:
-				return
-			}
-		}
-		close(exited)
-	}()
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	exited := watchExit(watchCtx, pid, readyPoll)
 
 	endedBeforeReady := &StartError{
 		Message: "the node ended before it was ready",

@@ -36,6 +36,16 @@ func AskedCall(conn *client.Conn, method string, params, out any) error {
 	return nil
 }
 
+// AskedLocal connects to the local node and runs AskedCall.
+func AskedLocal(deps base.Deps, c base.Call, method string, params, out any) error {
+	conn, err := ConnectLocal(context.Background(), deps, c.Trace)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return AskedCall(conn, method, params, out)
+}
+
 func CallLocal(deps base.Deps, c base.Call, method string, params, res any) error {
 	conn, err := ConnectLocal(context.Background(), deps, c.Trace)
 	if err != nil {
@@ -44,6 +54,19 @@ func CallLocal(deps base.Deps, c base.Call, method string, params, res any) erro
 	defer conn.Close()
 	if err := conn.Call(context.Background(), method, params, res); err != nil {
 		return NodeCallError(hosts.Local, fmt.Errorf("%s: %w", method, err))
+	}
+	return nil
+}
+
+// CallPeer connects to a named tailnet peer, makes one call, and closes.
+func CallPeer(deps base.Deps, host, trace, method string, params, res any) error {
+	conn, err := ConnectPeerNamed(context.Background(), deps, host, trace)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.Call(context.Background(), method, params, res); err != nil {
+		return NodeCallError(host, fmt.Errorf("%s: %w", method, err))
 	}
 	return nil
 }

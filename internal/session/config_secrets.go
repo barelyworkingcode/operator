@@ -34,20 +34,45 @@ func ResolveConfigSecrets(store interface{ Get(string) (string, error) }, tool s
 	return out, checkSecrets(out)
 }
 
+func (m *Manager) recordedConfig(tool, config, projectName string) (hosts.ToolConfig, error) {
+	rec, err := m.recordedToolFor(tool, config, projectName)
+	if err != nil {
+		return hosts.ToolConfig{}, err
+	}
+	return rec.Config(config)
+}
+
 func (m *Manager) configSecrets(tool, config string) ([]Secret, error) {
 	return m.configSecretsFor(tool, config, "")
 }
 
 func (m *Manager) configSecretsFor(tool, config, projectName string) ([]Secret, error) {
-	rec, err := m.recordedToolFor(tool, config, projectName)
-	if err != nil {
-		return nil, err
-	}
-	c, err := rec.Config(config)
+	c, err := m.recordedConfig(tool, config, projectName)
 	if err != nil {
 		return nil, err
 	}
 	return ResolveConfigSecrets(m.store, tool, c, hosts.Local)
+}
+
+func (m *Manager) resolveConfigSecrets(caller protocol.Caller, tool, config, projectName string, delivered []ConfigValue, preResolved *[]Secret) ([]Secret, error) {
+	if delivered != nil {
+		c, err := m.recordedConfig(tool, config, projectName)
+		if err != nil {
+			return nil, err
+		}
+		return BindConfigValues(tool, c, delivered)
+	}
+	if preResolved != nil {
+		return *preResolved, nil
+	}
+	if config == "" {
+		return nil, nil
+	}
+	secrets, err := m.configSecretsFor(tool, config, projectName)
+	if err != nil {
+		return nil, configStoreError(err, caller, tool, config)
+	}
+	return secrets, nil
 }
 
 func checkConfigSecrets(secrets *[]Secret) error {
@@ -124,22 +149,6 @@ func BindConfigValues(tool string, config hosts.ToolConfig, values []ConfigValue
 		out = append(out, Secret{Name: b.Secret, Deliver: DeliverEnv, Env: b.Env, Value: value})
 	}
 	return out, checkSecrets(out)
-}
-
-func (m *Manager) deliveredConfigSecrets(tool, config string, values []ConfigValue) ([]Secret, error) {
-	return m.deliveredConfigSecretsFor(tool, config, "", values)
-}
-
-func (m *Manager) deliveredConfigSecretsFor(tool, config, projectName string, values []ConfigValue) ([]Secret, error) {
-	rec, err := m.recordedToolFor(tool, config, projectName)
-	if err != nil {
-		return nil, err
-	}
-	c, err := rec.Config(config)
-	if err != nil {
-		return nil, err
-	}
-	return BindConfigValues(tool, c, values)
 }
 
 func configStoreError(err error, caller protocol.Caller, tool, config string) error {

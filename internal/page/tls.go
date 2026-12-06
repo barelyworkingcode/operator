@@ -21,7 +21,6 @@ const (
 	tlsListening = "listening"
 	tlsRefused   = "refused"
 
-	certRefresh = 24 * time.Hour
 	prewarmWait = 2 * time.Minute
 )
 
@@ -47,13 +46,13 @@ type TLSStatus struct {
 
 // tlsRun is what the HTTPS side has bound. Guarded by Service.mu.
 type tlsRun struct {
-	status      TLSStatus
-	loopback    net.Listener       // 127.0.0.1:<tls_port>, or 0.0.0.0:<tls_port> when tls_listen is "all", which covers loopback
-	bound       string             // the address loopback is on
-	allErr      string             // why tls_listen "all" fell back to loopback only
-	tailnet     net.Listener       // cleared when the tailnet goes down, so the next OnReady binds again
-	stopRefresh context.CancelFunc // nil: no refresher runs
-	warmed      chan struct{}      // closed when the first certificate fetch ends, win or lose; nil until the listeners bind
+	status   TLSStatus
+	loopback net.Listener       // 127.0.0.1:<tls_port>, or 0.0.0.0:<tls_port> when tls_listen is "all", which covers loopback
+	bound    string             // the address loopback is on
+	allErr   string             // why tls_listen "all" fell back to loopback only
+	tailnet  net.Listener       // cleared when the tailnet goes down, so the next OnReady binds again
+	stopWarm context.CancelFunc // nil: no certificate fetch started
+	warmed   chan struct{}      // closed when the first certificate fetch ends, win or lose; nil until the listeners bind
 }
 
 // warmListener holds back Accept until the first certificate fetch ends. The first issue takes about half a
@@ -145,17 +144,14 @@ func (s *Service) bindTLSOnce(name string, err error) {
 	s.tls = tlsHosts{name: name, tlsPort: tlsPort, tailnetPort: tailnetPort}
 	st := TLSStatus{State: tlsRefused, Name: name}
 	if err := s.serveTLS(p, tlsPort, tailnetPort); err != nil {
-		// No refresher will start, so nothing else would release a loopback listener that is already waiting.
+		// No prewarm will start, so nothing else would release a loopback listener that is already waiting.
 		s.releaseWarmed()
 		st.Error, st.Hint = err.Error(), "free the port, or set tls_port and tls_tailnet_port in ~/.op/page.json"
 		s.tlsRun.status = st
 		return
 	}
 	st.State = tlsListening
-	host := "https://" + name
-	if tailnetPort != 443 {
-		host += ":" + strconv.Itoa(tailnetPort)
-	}
+	host := s.cfg.TailnetURL(name)
 	st.URLs = []string{host}
 	if own := "https://" + name + ":" + strconv.Itoa(tlsPort); own != host {
 		st.URLs = append(st.URLs, own)
@@ -168,11 +164,11 @@ func (s *Service) bindTLSOnce(name string, err error) {
 	}
 	s.logMsg("info", "page.tls", note)
 	s.tlsRun.status = st
-	if s.tlsRun.stopRefresh == nil {
+	if s.tlsRun.stopWarm == nil {
 		rctx, cancel := context.WithCancel(s.ctx)
-		s.tlsRun.stopRefresh = cancel
+		s.tlsRun.stopWarm = cancel
 		s.wg.Add(1)
-		go s.refreshCert(rctx, p, s.tlsRun.warmed)
+		go s.prewarmCert(rctx, p, s.tlsRun.warmed)
 	}
 }
 
@@ -265,35 +261,23 @@ func providerConfig(p TLSProvider) *tls.Config {
 	}
 }
 
-// refreshCert fetches the certificate now and every 24 hours until the service closes, so a node that
-// gets no handshake for weeks still renews. It logs each result as page.tls.
-func (s *Service) refreshCert(ctx context.Context, p TLSProvider, warmed chan struct{}) {
+// prewarmCert fetches the certificate once and releases warmListener; Tailscale renews it on a later handshake.
+func (s *Service) prewarmCert(ctx context.Context, p TLSProvider, warmed chan struct{}) {
 	defer s.wg.Done()
-	after := s.opts.After
-	if after == nil {
-		after = time.After
+	pctx, cancel := context.WithTimeout(ctx, prewarmWait)
+	err := p.Prewarm(pctx)
+	cancel()
+	if ctx.Err() != nil {
+		return
 	}
-	for {
-		pctx, cancel := context.WithTimeout(ctx, prewarmWait)
-		err := p.Prewarm(pctx)
-		cancel()
-		if ctx.Err() != nil {
-			return
-		}
-		level := "info"
-		if err != nil {
-			level = "warn"
-		}
-		s.log(level, "page.tls", err)
-		select {
-		case <-warmed:
-		default:
-			close(warmed)
-		}
-		select {
-		case <-after(certRefresh):
-		case <-ctx.Done():
-			return
-		}
+	level := "info"
+	if err != nil {
+		level = "warn"
+	}
+	s.log(level, "page.tls", err)
+	select {
+	case <-warmed:
+	default:
+		close(warmed)
 	}
 }

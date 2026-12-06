@@ -4,7 +4,6 @@
 package pane
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -15,14 +14,8 @@ import (
 // peekCount is how many of the operator's own lines ("> " in peek) hold text; the stand-in's echo is the model and is not counted.
 func peekCount(t *testing.T, node *fx.Node, name, text string) int {
 	t.Helper()
-	r := node.Op(t, "peek", name, "-n", "200", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("peek: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	var doc struct{ Lines []string }
-	r.JSON(t, &doc)
 	n := 0
-	for _, l := range doc.Lines {
+	for _, l := range node.PeekLines(t, name, "-n", "200") {
 		if strings.HasPrefix(l, "> ") && strings.Contains(l, text) {
 			n++
 		}
@@ -37,7 +30,7 @@ func TestSendFromPage(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 
 		text := "page-send-" + strings.ReplaceAll(name, "/", "-")
 		box := pane + ` textarea[name="message"]`
@@ -56,5 +49,3 @@ func TestSendFromPage(t *testing.T) {
 		}
 	})
 }
-
-func jsq(s string) string { b, _ := json.Marshal(s); return string(b) }

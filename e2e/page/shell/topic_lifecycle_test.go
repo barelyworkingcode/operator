@@ -16,7 +16,7 @@ import (
 func TestTopicLifecycle(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		op1 := fx.Load(t).Node(0)
-		id := newTopic(t, op1, fx.Name(t, "topic"))
+		id := op1.NewTopic(t, fx.Name(t, "topic"))
 		open := `.nodes .trow[data-topic="` + id + `"]:not(.tclosed)`
 		closed := `.nodes .tclosed[data-topic="` + id + `"]`
 

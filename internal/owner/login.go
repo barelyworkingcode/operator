@@ -2,7 +2,6 @@ package owner
 
 import (
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,7 +17,8 @@ const (
 
 type loginRec struct {
 	guid     string
-	bound    bool // the node holds it for a shell session's guid; no token names it
+	device   string // a peer login: the tailnet device it was minted for; "" for any other login
+	bound    bool   // the node holds it for a shell session's guid; no token names it
 	lastUsed time.Time
 	hard     time.Time
 }
@@ -40,34 +40,30 @@ type LoginStatus struct {
 }
 
 // MintLogin signs a login credential. It lives in memory only: the boot key and the usage map end with the node.
-func (m *Store) MintLogin() (LoginGrant, error) {
+func (m *Store) MintLogin() (LoginGrant, error) { return m.mintLogin("") }
+
+// mintLogin signs a login; a non-empty device binds it to that tailnet device.
+func (m *Store) mintLogin(device string) (LoginGrant, error) {
 	if m.nodeID == "" {
 		return LoginGrant{}, errors.New("this node has no node id to sign a login with")
-	}
-	var jti [8]byte
-	if _, err := rand.Read(jti[:]); err != nil {
-		return LoginGrant{}, err
 	}
 	guid, err := authz.NewGUID()
 	if err != nil {
 		return LoginGrant{}, err
 	}
 	now := m.clock()
-	c := claims{Kind: kindLogin, Node: m.nodeID, Boot: m.boot, GUID: guid, IAT: now.Unix(),
-		EXP: now.Add(loginHard).Unix(), JTI: hex.EncodeToString(jti[:])}
-	b, err := json.Marshal(c)
+	hard := time.Unix(now.Add(loginHard).Unix(), 0)
+	tok, jti, err := m.mintToken(claims{Kind: kindLogin, GUID: guid, IAT: now.Unix(), EXP: hard.Unix()})
 	if err != nil {
 		return LoginGrant{}, err
 	}
-	payload := base64.RawURLEncoding.EncodeToString(b)
 	m.mu.Lock()
 	if m.logins == nil {
 		m.logins = map[string]*loginRec{}
 	}
-	m.logins[c.JTI] = &loginRec{guid: c.GUID, lastUsed: now, hard: time.Unix(c.EXP, 0)}
+	m.logins[jti] = &loginRec{guid: guid, device: device, lastUsed: now, hard: hard}
 	m.mu.Unlock()
-	return LoginGrant{Token: credPrefix + payload + "." + m.sign(payload), ExpiresAt: stamp(now.Add(loginIdle)),
-		HardExpiresAt: stamp(time.Unix(c.EXP, 0))}, nil
+	return LoginGrant{Token: tok, ExpiresAt: stamp(now.Add(loginIdle)), HardExpiresAt: stamp(hard)}, nil
 }
 
 // mintShellLogin records a login the node holds for a shell session's guid. Nothing is signed: the grant has no token.
@@ -124,7 +120,21 @@ func (m *Store) UseLogin(jti string) bool {
 	defer m.mu.Unlock()
 	m.sweepLoginsLocked(now)
 	r := m.logins[jti]
-	if r == nil {
+	if r == nil || r.device != "" {
+		return false
+	}
+	r.lastUsed = now
+	return true
+}
+
+// UsePeerLogin is true while a login bound to device is inside both limits, and counts as a use.
+func (m *Store) UsePeerLogin(jti, device string) bool {
+	now := m.clock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sweepLoginsLocked(now)
+	r := m.logins[jti]
+	if r == nil || r.device == "" || r.device != device {
 		return false
 	}
 	r.lastUsed = now
@@ -168,7 +178,10 @@ func (m *Store) completeLogin(f *flow, body []byte, challenge string) error {
 	if err := m.useAssertion(a, challenge, f.rpID, f.origin); err != nil {
 		return err
 	}
-	mint := m.MintLogin
+	if f.pair != nil {
+		return nil
+	}
+	mint := func() (LoginGrant, error) { return m.mintLogin(f.device) }
 	if f.bindGUID != "" {
 		mint = func() (LoginGrant, error) { return m.mintShellLogin(f.bindGUID) }
 	}

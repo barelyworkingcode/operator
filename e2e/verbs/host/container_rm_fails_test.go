@@ -21,7 +21,7 @@ import (
 
 // evidence: offline tailnet devices with no host entry stayed in op node ls.
 func TestContainerRmFails(t *testing.T) {
-	// Not parallel: op writes hosts.json with no lock, so two host adds at once lose one.
+	// Not parallel: modifies the shared node's hosts.json.
 	f := fx.Load(t)
 	// Offline tailnet devices with no host entry, on a node whose container runtime errors: an exact device name and a
 	// bare name each delete their own device, and the twin stays. The box has no tailnet API: a stand-in serves it.
@@ -62,9 +62,7 @@ func TestContainerRmFails(t *testing.T) {
 	if err := os.WriteFile(mesh, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r := ctl.OpStdin(t, "tskey-client-standin-secret\n", "secret", "add", "tailscale-oauth"); r.Exit != 0 {
-		t.Fatalf("secret add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	ctl.MustOpStdin(t, "tskey-client-standin-secret\n", "secret", "add", "tailscale-oauth")
 	base, lone := fx.Name(t, "rmdup"), fx.Name(t, "rmone")
 	// The node lists devices from its mesh (the loop registry here), so the stale devices live there; the API stand-in only deletes.
 	seed := func(h string) {
@@ -88,10 +86,7 @@ func TestContainerRmFails(t *testing.T) {
 	}
 	env := []string{"OP_RUNTIME=docker", "PATH=" + nodocker + string(os.PathListSeparator) + os.Getenv("PATH")}
 	for _, c := range []struct{ arg, device string }{{"op-" + base + "-1", base + "-1"}, {lone, lone}} {
-		r := ctl.OpEnv(t, env, "container", "rm", c.arg, "--destroy", "--yes")
-		if r.Exit != 0 {
-			t.Fatalf("container rm %s --destroy --yes: exit %d: %s%s", c.arg, r.Exit, r.Stdout, r.Stderr)
-		}
+		r := ctl.MustOpEnv(t, env, "container", "rm", c.arg, "--destroy", "--yes")
 		if want := "deleted tailnet device op-" + c.device + " (id dev-" + c.device + ")"; !strings.Contains(r.Stdout, want) {
 			t.Fatalf("container rm %s: stdout %q lacks %q", c.arg, r.Stdout, want)
 		}

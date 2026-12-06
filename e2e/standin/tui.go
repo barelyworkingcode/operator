@@ -39,6 +39,9 @@ func runInteractive(args []string) {
 		}
 	}
 	fdDigest = readTokenFD()
+	if agyTerminal {
+		agyTyped(id)
+	}
 
 	size, _ := stdinSize()
 	// Lines end in \n: the cooked terminal turns it into CRLF.
@@ -60,12 +63,7 @@ func runInteractive(args []string) {
 			write([]byte("standin-tui bye\n"))
 			os.Exit(0)
 		case strings.HasPrefix(line, "standin ") && name == "env-digest":
-			arg = strings.TrimSpace(arg)
-			out := "unset"
-			if v, ok := os.LookupEnv(arg); ok {
-				out = digest(v)
-			}
-			write([]byte("env:" + arg + ":" + out + "\n"))
+			write([]byte(envDigestReply(strings.TrimSpace(arg)) + "\n"))
 		case strings.HasPrefix(line, "standin ") && name == "prompt-has":
 			write([]byte(promptHas(strings.TrimSpace(arg)) + "\n"))
 		case strings.HasPrefix(line, "standin ") && name == "path-first":
@@ -75,11 +73,9 @@ func runInteractive(args []string) {
 		case strings.HasPrefix(line, "standin ") && name == "flood":
 			flood(arg)
 		case strings.HasPrefix(line, "standin ") && name == "token-digest":
-			out := "none"
-			if fdDigest != "" {
-				out = fdDigest
-			}
-			write([]byte("fd:" + out + "\n"))
+			write([]byte(tokenDigestReply() + "\n"))
+		case line == "":
+			// Enter on an empty prompt or a start dialog submits nothing: the real tool writes no conversation.
 		default:
 			remember(id, line)
 			if codexTerminal {

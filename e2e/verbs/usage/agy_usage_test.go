@@ -34,10 +34,6 @@ func TestAgyUsage(t *testing.T) {
 	t.Run("reported", func(t *testing.T) {
 		pathEnv := stubPath(t, "if [ \"$1\" = -p ] && [ \"$2\" = /usage ] && [ \"$3\" = --output-format ] && [ \"$4\" = json ]; then\n  printf '%s\\n' '"+agyUsagePayload+"'\n  exit 0\nfi\nexit 2\n")
 		node := f.StartNode(t, "usage-agy", fx.Env("OP_USAGE_POLL", "on"), fx.Env("PATH", pathEnv))
-		r := node.Op(t, "usage", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("usage --json: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
 		var doc struct {
 			Tools []struct {
 				Tool    string `json:"tool"`
@@ -52,7 +48,7 @@ func TestAgyUsage(t *testing.T) {
 				} `json:"windows"`
 			} `json:"tools"`
 		}
-		r.JSON(t, &doc)
+		r := node.MustOpJSON(t, &doc, "usage", "--json")
 		want := []struct {
 			name, label string
 			used        float64
@@ -94,10 +90,7 @@ func TestAgyUsage(t *testing.T) {
 		if !found {
 			t.Fatalf("agy missing from tools: %s", r.Stdout)
 		}
-		txt := node.Op(t, "usage")
-		if txt.Exit != 0 {
-			t.Fatalf("usage: exit %d: %s%s", txt.Exit, txt.Stdout, txt.Stderr)
-		}
+		txt := node.MustOp(t, "usage")
 		wantLines := "agy  gemini-weekly  0% used  resets 2026-11-30T20:36:18Z\nagy  gemini-5h  0% used  resets 2026-11-24T01:36:18Z\nagy  3p-weekly  0% used\nagy  3p-5h  0% used"
 		var gotLines []string
 		for _, ln := range strings.Split(strings.TrimSpace(txt.Stdout), "\n") {

@@ -13,13 +13,9 @@ func TestPairRmOK(t *testing.T) {
 	t.Parallel()
 	op1 := fx.Load(t).Node(0)
 	a, b := op1.Session(t), op1.Session(t)
-	if r := op1.Op(t, "pair", "add", a, b); r.Exit != 0 {
-		t.Fatalf("pair: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := op1.Op(t, "pair", "rm", a, b); r.Exit != 0 {
-		t.Fatalf("unpair: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if has(t, op1.Op(t, "pair", "ls", "--json"), a, b) {
+	op1.MustOp(t, "pair", "add", a, b)
+	op1.MustOp(t, "pair", "rm", a, b)
+	if has(t, op1, a, b) {
 		t.Fatalf("pair of %s and %s is still listed", a, b)
 	}
 }

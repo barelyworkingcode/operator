@@ -17,21 +17,14 @@ import (
 func TestVersionOK(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).Node(0)
-	r := n.Op(t, "version", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("exit %d: %s", r.Exit, r.Stderr)
-	}
 	var v struct{ Version, Commit, OS, Arch string }
-	r.JSON(t, &v)
+	n.MustOpJSON(t, &v, "version", "--json")
 	if v.Version == "" || v.OS != "linux" || v.Arch == "" {
 		t.Fatalf("unexpected version doc: %+v", v)
 	}
 	t.Run("op --version equals op version", func(t *testing.T) {
-		flag := n.Op(t, "--version")
-		if flag.Exit != 0 {
-			t.Fatalf("op --version: exit %d, want 0: %s%s", flag.Exit, flag.Stdout, flag.Stderr)
-		}
-		if verb := n.Op(t, "version"); flag.Stdout != verb.Stdout {
+		flag := n.MustOp(t, "--version")
+		if verb := n.MustOp(t, "version"); flag.Stdout != verb.Stdout {
 			t.Fatalf("op --version prints %q, op version prints %q", flag.Stdout, verb.Stdout)
 		}
 	})

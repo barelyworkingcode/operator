@@ -4,6 +4,7 @@
 package shell
 
 import (
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,26 +20,10 @@ type topicRec struct {
 	Participants            []struct{ Session string }
 }
 
-func newTopic(t *testing.T, n *fx.Node, title string) string {
-	t.Helper()
-	var rec topicRec
-	r := n.Op(t, "topic", "new", title, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r.JSON(t, &rec)
-	t.Cleanup(func() { n.Op(t, "topic", "done", rec.ID) })
-	return rec.ID
-}
-
 func showTopic(t *testing.T, n *fx.Node, id string) topicRec {
 	t.Helper()
 	var rec topicRec
-	if r := n.Op(t, "topic", "show", id, "--json"); r.Exit != 0 {
-		t.Fatalf("topic show %s: exit %d: %s%s", id, r.Exit, r.Stdout, r.Stderr)
-	} else {
-		r.JSON(t, &rec)
-	}
+	n.MustOpJSON(t, &rec, "topic", "show", id, "--json")
 	return rec
 }
 
@@ -71,7 +56,7 @@ const pageMembers = `(id) => {
 		const r = kids[j].classList.contains("srow") ? kids[j] : kids[j].querySelector(".srow");
 		if (r && r.dataset.sid) names.push(r.dataset.sid.split("/").pop());
 	}
-	return {names: names.sort(), count: Number(kids[i].querySelector(".tcount").textContent),
+	return {names: names.sort(), count: Number((/(\d+) workers?/.exec(kids[i].querySelector(".tmeta").textContent) || [0, 0])[1]),
 		expanded: kids[i].querySelector(".tlight").getAttribute("aria-expanded") === "true"};
 }`
 
@@ -82,13 +67,11 @@ func TestTopicsTree(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		op1 := fx.Load(t).Node(0)
 		title, other := fx.Name(t, "topic"), fx.Name(t, "topic")
-		id, otherID := newTopic(t, op1, title), newTopic(t, op1, other)
+		id, otherID := op1.NewTopic(t, title), op1.NewTopic(t, other)
 		w1, w2 := op1.Session(t), op1.Session(t)
 		op1.WaitState(t, w1, "idle")
 		op1.WaitState(t, w2, "idle")
-		if r := op1.Op(t, "send", w1, "--topic", id, "hello"); r.Exit != 0 {
-			t.Fatalf("send --topic: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", w1, "--topic", id, "hello")
 
 		rec := showTopic(t, op1, id)
 		if rec.Title != title || rec.Status != "open" {
@@ -102,11 +85,7 @@ func TestTopicsTree(t *testing.T) {
 		var mem struct {
 			Members []struct{ Target, State string }
 		}
-		if r := op1.AsWorker(t, w1, "topic", "members", "--json"); r.Exit != 0 {
-			t.Fatalf("topic members: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		} else {
-			r.JSON(t, &mem)
-		}
+		op1.MustAsWorker(t, w1, "topic", "members", "--json").JSON(t, &mem)
 		if len(mem.Members) == 0 || !containsTarget(mem.Members, w1) {
 			t.Fatalf("topic members lists %+v, not %s", mem.Members, w1)
 		}
@@ -127,8 +106,8 @@ func TestTopicsTree(t *testing.T) {
 			Count int
 		}
 		tab.Eval(t, `(`+pageMembers+`)("`+id+`")`, &got)
-		if got.Count != len(want) {
-			t.Fatalf("row count %d, op topic show lists %d: %v", got.Count, len(want), want)
+		if got.Count != len(want)-1 { // the lead is the PM, the rest are workers
+			t.Fatalf("row worker count %d, op topic show lists %d members: %v", got.Count, len(want), want)
 		}
 
 		// The row shows the topic's unread count for the chief: absent while nothing is unread, raised by the topic's PM reporting to the
@@ -136,15 +115,13 @@ func TestTopicsTree(t *testing.T) {
 		if n := tab.Count(t, row+" .tunread"); n != 0 {
 			t.Fatalf("fresh topic row shows %d unread marks", n)
 		}
-		if r := op1.AsWorker(t, rec.Lead, "send", "chief", "unread for the topic"); r.Exit != 0 {
-			t.Fatalf("PM send to chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustAsWorker(t, rec.Lead, "send", "chief", "unread for the topic")
 		tab.WaitSel(t, row+" .tunread")
 		if got := tab.Text(t, row+" .tunread"); got != "1" {
 			t.Fatalf("topic row unread %q, want 1", got)
 		}
-		if got := tab.Text(t, row+" .tcount"); got != strconv.Itoa(len(want)) {
-			t.Fatalf("row count %q after the unread message, want %d", got, len(want))
+		if got := tab.Text(t, row+" .tmeta"); !strings.Contains(got, strconv.Itoa(len(want)-1)+" worker") {
+			t.Fatalf("row meta %q after the unread message, want %d worker(s)", got, len(want)-1)
 		}
 		tab.Tap(t, row+" .ttitle")
 		tab.Wait(t, `(row) => !document.querySelector(row + " .tunread")`, row)
@@ -153,15 +130,25 @@ func TestTopicsTree(t *testing.T) {
 			tab.Tap(t, "button.back")
 		}
 
+		// No topic shows a "No topic · N" label without a count badge, and w2, which has no topic, is an idle row under it.
+		tab.WaitSel(t, `.nodes .tnone .tsublbl`)
+		if got := tab.Text(t, `.nodes .tnone .tsublbl`); !regexp.MustCompile(`(?i)^No topic · \d+ session`).MatchString(got) {
+			t.Fatalf("No topic label %q, want No topic · N", got)
+		}
+		if tab.Count(t, `.nodes .tnone .tcount`) != 0 {
+			t.Fatal("No topic shows a count badge")
+		}
+		if tab.Count(t, `.nodes .srow.tnone-row`) == 0 {
+			tab.Tap(t, `.nodes .tnone .tcaret`)
+		}
+		tab.WaitSel(t, `.nodes .srow.tnone-row`)
+		tab.Wait(t, `(w) => { const r = document.querySelector('.nodes .srow.tnone-row[data-sid$="/' + w + '"] .tmeta'); return !!r && r.textContent.startsWith("idle · "); }`, w2)
+
 		// A done topic sits in one Closed group, folded; its ended worker and an ended session with no topic are inside Closed under
 		// Ended; No topic holds none of this test's ended sessions.
-		if r := op1.Op(t, "stop", w2); r.Exit != 0 {
-			t.Fatalf("stop %s: exit %d: %s%s", w2, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "stop", w2)
 		for _, d := range []string{id, otherID} {
-			if r := op1.Op(t, "topic", "done", d); r.Exit != 0 {
-				t.Fatalf("topic done %s: exit %d: %s%s", d, r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustOp(t, "topic", "done", d)
 		}
 		for _, w := range []string{w1, w2} {
 			fx.Eventually(t, 30*time.Second, func() bool {
@@ -170,6 +157,12 @@ func TestTopicsTree(t *testing.T) {
 			})
 		}
 		tab.WaitSel(t, `.nodes .treeclosed`)
+		if got := tab.Text(t, `.nodes .treeclosed .tsublbl`); !regexp.MustCompile(`(?i)^Closed · \d+ topic`).MatchString(got) {
+			t.Fatalf("Closed label %q, want Closed · N", got)
+		}
+		if tab.Count(t, `.nodes .treeclosed .tcount`) != 0 {
+			t.Fatal("Closed shows a count badge")
+		}
 		if tab.Count(t, `.nodes .treeclosed .tcaret[aria-expanded="false"]`) != 1 {
 			t.Fatal("Closed is not one folded group")
 		}

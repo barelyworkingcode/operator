@@ -22,10 +22,8 @@ var statusLabels = []string{"Needs you", "Stalled", "Busy", "Idle"}
 // psCounts counts every session op ps lists on every node the way the page does: running is idle, ended is not counted.
 func psCounts(t *testing.T, op1 *fx.Node) map[string]int {
 	t.Helper()
-	var d struct{ Sessions []struct{ State string } }
-	op1.Op(t, "ps", "--json").JSON(t, &d)
 	c := map[string]int{}
-	for _, s := range d.Sessions {
+	for _, s := range op1.PsRows(t) {
 		switch s.State {
 		case "needs-you":
 			c["Needs you"]++
@@ -78,9 +76,7 @@ func TestStatusCounts(t *testing.T) {
 		ended := op1.Session(t)
 		op1.Hold(t, busy)
 		op1.WaitState(t, idle, "idle")
-		if r := op1.Op(t, "stop", ended); r.Exit != 0 {
-			t.Fatalf("stop %s: exit %d: %s%s", ended, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "stop", ended)
 		op1.WaitState(t, ended, "exited")
 
 		tab := v.Open(t)
@@ -90,9 +86,7 @@ func TestStatusCounts(t *testing.T) {
 			t.Fatalf("op ps counts %v with a busy and an idle session started", before)
 		}
 
-		if r := op1.Op(t, "stop", idle); r.Exit != 0 {
-			t.Fatalf("stop %s: exit %d: %s%s", idle, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "stop", idle)
 		op1.WaitState(t, idle, "exited")
 		after := agree(t, op1, tab)
 		if after["Idle"] != before["Idle"]-1 || after["Busy"] != before["Busy"] {

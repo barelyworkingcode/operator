@@ -18,12 +18,8 @@ type questionDoc struct {
 
 func questions(t *testing.T, n *fx.Node, name string) questionDoc {
 	t.Helper()
-	r := n.Op(t, "questions", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("questions: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc questionDoc
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "questions", name, "--json")
 	return doc
 }
 
@@ -32,26 +28,18 @@ func TestAnswerOK(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	name := op1.Session(t)
 	ask(t, op1, name)
-	if r := op1.Op(t, "answer", name, "latest", "yes"); r.Exit != 0 {
-		t.Fatalf("answer: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "answer", name, "latest", "yes")
 	doc := questions(t, op1, name)
 	if len(doc.Questions) != 1 || doc.Questions[0].State != "answered" {
 		t.Fatalf("question not answered: %+v", doc.Questions)
 	}
 
-	if r := op1.AsWorker(t, name, "ask", "second-"+name+"?", "--no-forward"); r.Exit != 0 {
-		t.Fatalf("second ask: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r := op1.Op(t, "answer", name, "latest", "--dismiss", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("dismiss: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustAsWorker(t, name, "ask", "second-"+name+"?", "--no-forward")
 	var out struct {
 		Outcome   string `json:"outcome"`
 		MessageID string `json:"message_id"`
 	}
-	r.JSON(t, &out)
+	op1.MustOpJSON(t, &out, "answer", name, "latest", "--dismiss", "--json")
 	if out.Outcome != "dismissed" || out.MessageID == "" {
 		t.Fatalf("dismiss result: %+v", out)
 	}

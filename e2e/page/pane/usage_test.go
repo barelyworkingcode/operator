@@ -29,13 +29,9 @@ func TestUsagePane(t *testing.T) {
 		fx.Env("STANDIN_CODEX_LIMITS", codexLimits),
 	}
 	node := f.StartNode(t, "usage-pane", env...)
-	if r := node.Op(t, "node", "down"); r.Exit != 0 {
-		t.Fatalf("node down: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	node.MustOp(t, "node", "down")
 	upEnv := []string{"OP_USAGE_POLL=on", "PATH=" + bin + ":" + os.Getenv("PATH"), "STANDIN_CODEX_LIMITS=" + codexLimits}
-	if r := node.OpEnv(t, upEnv, "node", "up", "--page"); r.Exit != 0 {
-		t.Fatalf("node up --page: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	node.MustOpEnv(t, upEnv, "node", "up", "--page")
 	var d struct {
 		Tools []struct {
 			Tool    string `json:"tool"`
@@ -47,7 +43,7 @@ func TestUsagePane(t *testing.T) {
 			} `json:"windows"`
 		} `json:"tools"`
 	}
-	node.Op(t, "usage", "--json").JSON(t, &d)
+	node.MustOpJSON(t, &d, "usage", "--json")
 	want := map[string]float64{"five_hour": 12, "1440_min": 40}
 	wantLabel := map[string]string{"five_hour": "5 hr", "1440_min": "1 day"}
 	got := 0

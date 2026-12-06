@@ -16,14 +16,12 @@ var testContainerDownOKGolden string
 // TestContainerDownOK: up stops at the dial of the container's node on the fake engine, so its exit is not asserted;
 // down's own dial fails too, which is only a warning.
 func TestContainerDownOK(t *testing.T) {
-	// Not parallel: op writes hosts.json with no lock, so two host adds at once lose one.
+	// Not parallel: modifies the shared node's hosts.json.
 	f := fx.Load(t)
 	n := f.Node(0)
 	name := f.Host(t)
 	n.Op(t, "container", "up", name)
-	if r := n.Op(t, "container", "down", name); r.Exit != 0 {
-		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "container", "down", name)
 	if d := showHost(t, n, name); d.State != "stopped" {
 		t.Fatalf("state %q, want stopped", d.State)
 	}

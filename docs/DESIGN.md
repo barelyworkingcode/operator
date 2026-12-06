@@ -267,7 +267,7 @@ waits in the inbox. Held messages reach the headless harness after the switch ba
 first. After a node stop or `op stop` during an attach, the next `op resume`
 delivers them.
 
-A terminal start for a session with no conversation yet (no message delivered, no terminal run) uses the tool's new-session flag, not `--resume`. A tool that reports its conversation id (Codex) keeps it in `meta.json` as `conversation`, and the terminal and the headless restart take the id from there; no "No conversation found" wait follows an untouched terminal. A new-session terminal forgets the stored id, because a thread with no turn has no saved conversation to resume. When a new-session Codex terminal ends, the node reads `CODEX_HOME/sessions` (default `~/.codex/sessions`) and stores the id of the newest rollout whose cwd is the session's folder and that began after the terminal started; the headless restart resumes it. A terminal where no turn ran leaves no rollout, and the restart starts a new thread. A terminal that ran and exited with nothing typed leaves no conversation, and the node cannot see that. When the headless start after it (a session that received no message) ends with the tool's "No conversation found" within five seconds, the node starts it again with the new-session flag.
+A terminal start for a session with no conversation yet (no message delivered, no terminal run) uses the tool's new-session flag, not `--resume`. A tool that reports its conversation id (Codex) keeps it in `meta.json` as `conversation`, and the terminal and the headless restart take the id from there; no "No conversation found" wait follows an untouched terminal. A new-session terminal forgets the stored id, because a thread with no turn has no saved conversation to resume. When a new-session Codex terminal ends, the node reads `CODEX_HOME/sessions` (default `~/.codex/sessions`) and stores the id of the newest rollout whose cwd is the session's folder and that began after the terminal started; the headless restart resumes it. A terminal where no turn ran leaves no rollout, and the restart starts a new thread. A terminal where no line was submitted leaves no conversation; an Enter that submits nothing (Claude's bypass-permissions prompt, an empty prompt) writes none either. For Claude, every start of a session that received no message looks for the conversation file (`<config dir>/projects/*/<id>.jsonl`) and uses the new-session flag when there is none, terminal and headless alike, with no wait. For another tool that does not report its id the node cannot see that: when the headless start after a terminal that no Enter reached (the terminal's own replies do not count) ends with the tool's "No conversation found" within five seconds, the node starts it again with the new-session flag.
 
 **Why not tmux and screen-scraping for both?** Deciding whether a session is
 blocked by matching a regex against a tmux pane is a guess that fails often.
@@ -1543,12 +1543,12 @@ machine. Remove the key and restart the node to close the door.
 reads who is calling from Tailscale's `WhoIs` on the connection of the tailnet
 HTTPS listener, and from nothing else: forwarded headers, tailnet-user headers
 and cookies name no caller, and a request on any other listener never reaches
-the check. Any error refuses. A device is admitted only when it is untagged,
-not shared in, carries the node's owner login and is listed by name
-(`authz.TailnetAdmit`). The device check comes first and the existing sign-in
-still follows, so a copied cookie is useless on another device. Device
-identity names a machine, not a person, so there is no mode that acts on it
-alone.
+the check. Any error refuses. Who is admitted is in SECURITY-MODEL.md (The owner's app devices,
+`authz.TailnetAdmit`). The device check comes first and the existing sign-in
+still follows for untagged devices, so a copied cookie is useless on another device. On the
+tailnet HTTPS listener, a non-shared `tag:op-human` (`human-<label>`) device with a stable node ID
+is admitted directly without a cookie, pairing or approve key for `/ws`, page HTTP endpoints,
+ordinary asks and `terminal.take`; release-grant asks remain passkey-only.
 
 Not built: another sign-in behind the same interface (a password, a QR code,
 one key per device).
@@ -1572,7 +1572,7 @@ version and the SHA-256 of each file) and loaded only when a view opens, draws t
 - **The page starts a project by name, and creates one by name, folder and tool.** `project.rm` and a direct `project.start` frame are `forbidden`. The put frame is exactly `{project: {name, dir, tool}, create: true}`, and the relay rebuilds it as a fresh object after `project.Validate`, so no binding or secret can come from the page. Create only, because a put without `create` replaces the record and would drop an existing project's bindings; a project with no bindings is a folder and a tool, the same power as a page `start {dir, tool}`. The New project card is offered on the `local` node only: the relay reaches it over the local carrier, and a tailnet carrier cannot edit a project. A page `start` may instead carry `{"project": "<name>"}`: the relay checks the name with `project.ValidName`, refuses any other key or both forms, and sends `local` a fresh `project.start {name}`, so the tool, folder and secrets come from the local record. For a peer, the relay resolves the local record to `start {dir, tool, git}` with the optional Git source. The peer uses its own worker settings. The page holds a project's name, folder and tool, never a binding, a secret name or a variable name: the relay keeps the picker fields in the `project.ls` answer, including the optional VM isolation and worker mode, and answers a refused project start (`could not start project <name>`) or a page resume that fails with `bad_params`, `not_found` or `failed` (`could not resume <session>`) with the node's code and its own text, because the node's text can name a secret. Fixed worker runtime, image and configuration refusals are shown directly. The `+` popup displays the name, folder and tool alongside any VM and worker mode badges.
 - **The page reaches services, and never registers one.** Registration is never relayed, so a page frame for `service.register` is `forbidden`. The browser names the provider in `node`, the provider's own authz gate answers, and the page's `services` method (section 23) lists them.
 - **Untrusted output.** Terminal output reaches the browser only through xterm's `write`, never `innerHTML`. The page never sets `document.title` from an OSC title. No clipboard addon is vendored,
-  so OSC 52 does nothing; OSC 8 links do nothing (`linkHandler` with an empty `activate`, no web-links addon).
+  so OSC 52 does nothing; OSC 8 links do nothing (`linkHandler` with an empty `activate`, no web-links addon). A page-owned link provider opens plain http(s) URLs in a new tab with `noopener`; it reads one buffer line, so a wrapped URL is not joined.
 - **CSP.** `script-src 'self'` stays. `style-src` becomes `'self' 'unsafe-inline'`, because xterm builds `<style>` elements at run time (theme colours, cell size, scrollbar) and the browser blocks them
   under `style-src 'self'`, so the pane draws with no colours and wrong cell sizes. This relaxes style only; the page inserts no untrusted markup for CSS to use. Rejected: the WebGL addon (a second
   vendored file, context loss when iOS backgrounds the page) and a hand-written renderer (1,000+ lines of VT parsing).
@@ -1693,7 +1693,7 @@ bound to `local (page)`.
 
 **The store** is an interface, `secret.Store`, for looking up, storing, and deleting
 named secrets, adding path secrets, and listing their metadata. The one implementation is a JSON file at mode 0600 under `~/.op`, made
-by `secret.NewFileStore`, called only in the program's wiring (`cmd/op/main.go`, the node's credential slots) and by `internal/credstore`. There is no
+by `secret.NewFileStore`, called only in the program's wiring (`cmd/op/main.go`, the node's credential slots). There is no
 keychain store. A store lives on each host that creates containers; other
 hosts hold none, and a permanent host uses its own Claude login. Moving a
 secret over the mesh, for a remote node that creates a container, is the
@@ -1806,7 +1806,7 @@ Rules:
   give plain text with escapes removed, so the chief never reads a raw escape. `op attach` writes the tool's bytes to the owner's own terminal, as it does for Claude. Typed text is never written to disk, and a terminal tool gets no bound secret.
 - **A peer's caller has the role its op stamped.** Over the tailnet the forwarding node
   stamps the inner `hello` with its caller's session and role and its own
-  name. The receiving node takes the role from an untagged or `tag:op-chief` peer (`tag:op-worker` is capped at `worker`; another tagged peer's `chief` is `worker` except at a container node); a stamp it does not
+  name. The receiving node takes the role from an untagged or `tag:op-chief` peer (`tag:op-worker` is capped at `worker`; another tagged peer's `chief` is `worker`, except a `tag:op` peer's at a container node); a stamp it does not
   know is a worker. A worker stamp can list and send and never control:
   `op stop` from it exits 13 and changes nothing. `forward` joins the worker allowlist, since a worker's
   `op send <host>/<name>` goes through it, and the receiver enforces the
@@ -2012,7 +2012,7 @@ A read such as `op ps` logs nothing.
 
 ### The ask gate
 
-A sensitive call (`internal/authz/sensitive.go`) waits for the owner's Allow when the chief or a lead makes it, on a node that holds a passkey. The node holds the request, not a replay: params stay with the waiting handler, so a recovery code reaches only its caller and the node stores no result. The owner answers on the page card (a passkey tap bound to one ask) or with `op owner approve <id>` after `op owner login`. For `op release add` alone, the owner may also sign a 12-hour / 6-release standing grant (`op owner approve --release-grant`, persisted in `~/.op/authz/release-grant.json` with its ES256 passkey assertion); any failed guard falls back to a normal ask. No session answers an ask: a session, the chief included, gets exit 13, and the page key does not count, because a chief can run `op page link` and read it. A node with no passkey makes no ask. Asks last 1 hour, in memory, at most 8. The owner's words in the page prove nothing the node can check; the tap on the card is the owner's signature.
+A sensitive call (`internal/authz/sensitive.go`) waits for the owner's Allow when the chief or a lead makes it, on a node that holds a passkey. The node holds the request, not a replay: params stay with the waiting handler, so a recovery code reaches only its caller and the node stores no result. The owner answers on the page card (a passkey tap bound to one ask) or with `op owner approve <id>` (which offers the login at a terminal). For `op release add` alone, the owner may also sign a 12-hour / 6-release standing grant (`op owner approve --release-grant`, persisted in `~/.op/authz/release-grant.json` with its ES256 passkey assertion); any failed guard falls back to a normal ask. No session answers an ask: a session, the chief included, gets exit 13, and the page key does not count, because a chief can run `op page link` and read it. A node with no passkey makes no ask. Asks last 1 hour, in memory, at most 8. The owner's words in the page prove nothing the node can check; the tap on the card is the owner's signature.
 
 Out of scope on purpose: sandboxing the agent's filesystem, auditing every
 tool call, per-tool allowlists, harness permission prompts (off). Containers give isolation where it is cheap; client workstations
@@ -2265,8 +2265,8 @@ judged against a target.
 | joined node resident memory after the answer | darwin/arm64 | 36,304 | KB |
 | joined node resident memory after 5 minutes idle | darwin/arm64 | 36,528 | KB |
 
-`tsnet` v1.104.2 needs Go 1.27.3 or newer; this module's `go.mod` says
-`go 1.27.3`. A reading on a real tailnet requires an auth key and is not yet
+`tsnet` v1.106.3 needs Go 1.27.4 or newer; this module's `go.mod` says
+`go 1.27.4`. A reading on a real tailnet requires an auth key and is not yet
 measured automatically.
 
 ## 21. Decisions in force
@@ -2410,10 +2410,10 @@ The page node answers `services` itself, like `nodes` and `usage`, and relays `s
 
 A project's agent uses the MCPs the operator granted it, which run on the operator's own node (node1), from inside a container. Credentials and the check are in docs/SECURITY-MODEL.md.
 
-- **Node1 listens.** Behind the `mesh.Tailnet` seam node1 serves TLS on tailnet port 7181, once its registry holds an MCP (a node with none binds nothing and fetches no certificate; `mcp.ls` shows the listener `off` with a hint) with its Tailscale certificate (`internal/mcp/listen.go`). The first line is the project's credential; then newline-delimited `list` and `call` frames, nothing else. Each frame goes through the same `Service.Tools` and `Service.Call` as the local door, so the grants and the record apply on every request.
-- **The container node is the client.** It holds node1's endpoint and the credential in memory (`mcp.hold`) and forwards each list and call over a small connection pool (`internal/mcp/client.go`). It verifies node1's certificate against node1's tailnet name. It keeps no tool list and no grant: a list or call that node1 cannot answer fails within `OP_MCP_TIMEOUT`, naming node1.
+- **Node1 listens.** Behind the `mesh.Tailnet` seam node1 serves plain TCP on tailnet port 7181, once its registry holds an MCP (a node with none binds nothing; `mcp.ls` shows the listener `off` with a hint). WireGuard encrypts it and the project credential admits it; no certificate is requested (`internal/mcp/listen.go`). The first line is the project's credential; then newline-delimited `list` and `call` frames, nothing else. Each frame goes through the same `Service.Tools` and `Service.Call` as the local door, so the grants and the record apply on every request.
+- **The container node is the client.** It holds node1's endpoint and the credential in memory (`mcp.hold`) and forwards each list and call over a small connection pool (`internal/mcp/client.go`). It keeps no tool list and no grant: a list or call that node1 cannot answer fails within `OP_MCP_TIMEOUT`, naming node1.
 - **The agent talks to a bridge.** `op mcp bridge <mcp>` is a stdio MCP server, one per granted MCP, so tool names are as the MCP published them. It asks the container node and never sees the credential (`internal/cli/mcp/bridge.go`).
-- **Launch wires it.** After the launch joins the container's node to the tailnet and before the start frame, the CLI reads the project's grants from node1. With none, it does nothing. Otherwise it appends the adapter's MCP arguments (`internal/adapter/mcp.go`: claude `--mcp-config`, codex `-c mcp_servers.*`; pi and terminal take none) to this start only, and delivers the credential: if the container node already holds one that node1 accepts, nothing is sent, else `credential.rotate` on node1 and `mcp.hold` on the container node (`internal/cli/projectrun/mcp.go`). The launch never fails for this: a refusal or an unreachable node1 starts the session without MCP access and says so on stderr.
+- **Launch wires it.** After the launch joins the container's node to the tailnet and before the start frame, the CLI reads the project's grants from node1. With none, it does nothing. Otherwise it appends the adapter's MCP arguments (`internal/adapter/mcp.go`: claude `--mcp-config`, codex `-c mcp_servers.*`; pi, agy and terminal take none) to this start only, and delivers the credential: if the container node already holds one that node1 accepts, nothing is sent, else `credential.rotate` on node1 and `mcp.hold` on the container node (`internal/cli/projectrun/mcp.go`). The launch never fails for this: a refusal or an unreachable node1 starts the session without MCP access and says so on stderr.
 - **Host projects use the node's session record.** The host node adds bridge arguments at launch and uses the caller's token-verified session record to select the project for each list and call.
 - **Revoke is immediate, grants are not.** `grant.rm`, `credential.rotate` and `mcp.rm` close the project's open connections; after `project rm` the next request on one fails `unauthorized`. A grant made while a container runs reaches its agent at the next launch.
 

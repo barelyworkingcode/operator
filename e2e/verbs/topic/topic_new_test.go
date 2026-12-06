@@ -33,12 +33,8 @@ type record struct {
 // newTopic makes a topic on node and closes it when the test ends.
 func newTopic(t *testing.T, n *fx.Node, title string) record {
 	t.Helper()
-	r := n.Op(t, "topic", "new", title, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var rec record
-	r.JSON(t, &rec)
+	r := n.MustOpJSON(t, &rec, "topic", "new", title, "--json")
 	if rec.ID == "" {
 		t.Fatalf("no id: %s", r.Stdout)
 	}
@@ -48,12 +44,8 @@ func newTopic(t *testing.T, n *fx.Node, title string) record {
 
 func show(t *testing.T, n *fx.Node, id string) record {
 	t.Helper()
-	r := n.Op(t, "topic", "show", id, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic show: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var rec record
-	r.JSON(t, &rec)
+	n.MustOpJSON(t, &rec, "topic", "show", id, "--json")
 	return rec
 }
 
@@ -61,17 +53,13 @@ func TestTopicNewOK(t *testing.T) {
 	// Serial: changes node-wide host bindings and tool registry on shared op1.
 	op1 := fx.Load(t).Node(0)
 	bound := fx.Name(t, "optest-lead")
-	if r := op1.OpStdin(t, "optest-fake-value\n", "secret", "add", bound); r.Exit != 0 {
-		t.Fatalf("secret add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOpStdin(t, "optest-fake-value\n", "secret", "add", bound)
 	t.Cleanup(func() {
 		if r := op1.Op(t, "secret", "rm", bound, "--yes"); r.Exit != 0 {
 			t.Errorf("secret rm: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}
 	})
-	if r := op1.Op(t, "container", "set", "local", "--secret", bound+"=env:OPTEST_LEAD"); r.Exit != 0 {
-		t.Fatalf("container set local: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "container", "set", "local", "--secret", bound+"=env:OPTEST_LEAD")
 	t.Cleanup(func() {
 		if r := op1.Op(t, "container", "set", "local", "--no-secret", bound); r.Exit != 0 {
 			t.Errorf("container set local --no-secret: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
@@ -86,12 +74,8 @@ func TestTopicNewOK(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("topic dir %s is not empty: %d entries (want no notes.md)", topicDir, len(entries))
 	}
-	rShow := op1.Op(t, "topic", "show", rec.ID, "--json")
-	if rShow.Exit != 0 {
-		t.Fatalf("topic show: exit %d: %s%s", rShow.Exit, rShow.Stdout, rShow.Stderr)
-	}
 	var got record
-	rShow.JSON(t, &got)
+	rShow := op1.MustOpJSON(t, &got, "topic", "show", rec.ID, "--json")
 	if got.Status != "open" || got.Lead == "" {
 		t.Fatalf("show: %+v", got)
 	}
@@ -100,24 +84,16 @@ func TestTopicNewOK(t *testing.T) {
 			t.Fatalf("no-flag topic show includes %s: %s", k, rShow.Stdout)
 		}
 	}
-	r := op1.Op(t, "logs", got.Lead, "--event", "session.secret", "--json")
-	if r.Exit != 0 || !strings.Contains(r.Stdout, bound) {
-		t.Fatalf("the lead's log has no session.secret line naming %s: exit %d: %s%s", bound, r.Exit, r.Stdout, r.Stderr)
+	if r := op1.MustOp(t, "logs", got.Lead, "--event", "session.secret", "--json"); !strings.Contains(r.Stdout, bound) {
+		t.Fatalf("the lead's log has no session.secret line naming %s: %s%s", bound, r.Stdout, r.Stderr)
 	}
 
 	// Per-topic lead --tool, --model, and --effort persist across topic done and reopen.
 	const wantTool, wantModel, wantEffort = "agy", "agy-lead-model", "high"
-	if r := op1.Op(t, "tool", "add", "local", wantTool, "--path", fx.Load(t).Standin); r.Exit != 0 {
-		t.Fatalf("tool add %s: exit %d: %s%s", wantTool, r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", wantTool) })
+	op1.AddTool(t, "local", wantTool, "--path", fx.Load(t).Standin)
 
-	r = op1.Op(t, "topic", "new", fx.Name(t, "topic"), "--tool", wantTool, "--model", wantModel, "--effort", wantEffort, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic new --tool: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var leadRec record
-	r.JSON(t, &leadRec)
+	op1.MustOpJSON(t, &leadRec, "topic", "new", fx.Name(t, "topic"), "--tool", wantTool, "--model", wantModel, "--effort", wantEffort, "--json")
 	if leadRec.ID == "" || leadRec.Lead == "" || leadRec.LeadTool != wantTool || leadRec.LeadModel != wantModel || leadRec.LeadEffort != wantEffort {
 		t.Fatalf("topic new --tool: %+v", leadRec)
 	}
@@ -133,11 +109,7 @@ func TestTopicNewOK(t *testing.T) {
 	}
 	waitLeadPS := func(when, name, wantState string) {
 		t.Helper()
-		type psRow struct {
-			Name, State, Tool, Model, Effort, Role string
-			LeadOf                                 string `json:"lead_of"`
-		}
-		var row psRow
+		var row fx.Row
 		waited := true
 		defer func() {
 			if waited {
@@ -145,19 +117,9 @@ func TestTopicNewOK(t *testing.T) {
 			}
 		}()
 		fx.Eventually(t, 15*time.Second, func() bool {
-			pr := op1.Op(t, "ps", "local", "--json")
-			if pr.Exit != 0 {
-				t.Fatalf("%s: ps: exit %d: %s%s", when, pr.Exit, pr.Stdout, pr.Stderr)
-			}
-			var doc struct{ Sessions []psRow }
-			pr.JSON(t, &doc)
-			for _, s := range doc.Sessions {
-				if s.Name == name || "local/"+s.Name == name || s.Name == "local/"+name {
-					row = s
-					return s.Model == wantModel && (wantState == "" || s.State == wantState)
-				}
-			}
-			return false
+			var ok bool
+			row, ok = op1.PsRow(t, strings.TrimPrefix(name, "local/"), "local")
+			return ok && row.Model == wantModel && (wantState == "" || row.State == wantState)
 		})
 		waited = false
 		if row.Tool != wantTool || row.Model != wantModel || row.Effort != wantEffort || row.Role != "lead" || row.LeadOf != leadRec.ID || (wantState != "" && row.State != wantState) {
@@ -167,12 +129,8 @@ func TestTopicNewOK(t *testing.T) {
 
 	checkLeadRecord("new")
 	waitLeadPS("new", leadRec.Lead, "")
-	if r := op1.Op(t, "topic", "done", leadRec.ID); r.Exit != 0 {
-		t.Fatalf("topic done: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := op1.Op(t, "topic", "reopen", leadRec.ID); r.Exit != 0 {
-		t.Fatalf("topic reopen: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "topic", "done", leadRec.ID)
+	op1.MustOp(t, "topic", "reopen", leadRec.ID)
 	reopened := checkLeadRecord("reopen")
 	waitLeadPS("reopen", reopened.Lead, "idle")
 }
@@ -190,17 +148,13 @@ func TestTopicNewFails(t *testing.T) {
 			t.Fatalf("exit %d, want 13: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}
 		noTopic(t, op1, title)
-		r = op1.Op(t, "node", "refusals", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("refusals: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
 		var doc struct {
 			Refusals []struct {
 				Caller string `json:"caller"`
 				Method string `json:"method"`
 			} `json:"refusals"`
 		}
-		r.JSON(t, &doc)
+		r = op1.MustOpJSON(t, &doc, "node", "refusals", "--json")
 		for _, e := range doc.Refusals {
 			if strings.Contains(e.Caller, w) && e.Method == "topic.new" {
 				return
@@ -213,14 +167,10 @@ func TestTopicNewFails(t *testing.T) {
 // titles lists the titles of every topic on the node.
 func titles(t *testing.T, n *fx.Node) []string {
 	t.Helper()
-	r := n.Op(t, "topic", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic ls: exit %d: %s", r.Exit, r.Stderr)
-	}
 	var doc struct {
 		Topics []record `json:"topics"`
 	}
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "topic", "ls", "--json")
 	var out []string
 	for _, x := range doc.Topics {
 		out = append(out, x.Title)
@@ -240,37 +190,14 @@ func noTopic(t *testing.T, n *fx.Node, title string) {
 // agentOf returns the agent and revision op ps shows for the session.
 func agentOf(t *testing.T, n *fx.Node, name string) (string, string) {
 	t.Helper()
-	r := n.Op(t, "ps", "local", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("ps: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	var doc struct {
-		Sessions []struct {
-			Name     string `json:"name"`
-			Agent    string `json:"agent"`
-			Revision string `json:"agent_revision"`
-		} `json:"sessions"`
-	}
-	r.JSON(t, &doc)
-	for _, s := range doc.Sessions {
-		if s.Name == name || "local/"+s.Name == name || s.Name == "local/"+name {
-			return s.Agent, s.Revision
-		}
-	}
-	t.Fatalf("session %s not in ps: %s", name, r.Stdout)
-	return "", ""
+	s := n.MustPsRow(t, strings.TrimPrefix(name, "local/"), "local")
+	return s.Agent, s.Revision
 }
 
 // peeked returns the lines of op peek for the session.
 func peeked(t *testing.T, n *fx.Node, name string) []string {
 	t.Helper()
-	r := n.Op(t, "peek", name, "-n", "200", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("peek: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	var doc struct{ Lines []string }
-	r.JSON(t, &doc)
-	return doc.Lines
+	return n.PeekLines(t, name, "-n", "200")
 }
 
 func count(lines []string, text string) int {
@@ -299,9 +226,7 @@ func TestTopicNewAgentBrief(t *testing.T) {
 	// Serial: projects.json is one file per node; parallel writers lose each other's entries.
 	op1 := fx.Load(t).Node(0)
 	pname, pdir := fx.Name(t, "tproj"), t.TempDir()
-	if r := op1.Op(t, "project", "create", pname, "--scope", "local", "--dir", pdir, "--tool", "claude"); r.Exit != 0 {
-		t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "project", "create", pname, "--scope", "local", "--dir", pdir, "--tool", "claude")
 	t.Cleanup(func() { op1.Op(t, "project", "rm", pname) })
 	realDir, err := filepath.EvalSymlinks(pdir)
 	if err != nil {
@@ -323,30 +248,20 @@ func TestTopicNewAgentBrief(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want struct{ Revision string }
-	r := op1.Op(t, "agent", "show", agent, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("agent show: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r.JSON(t, &want)
+	op1.MustOpJSON(t, &want, "agent", "show", agent, "--json")
 
 	token := fx.Name(t, "brieftext")
 	brief := writeBrief(t, token+"\n")
 	title := fx.Name(t, "topic")
-	r = op1.Op(t, "topic", "new", title, "--agent", agent, "--brief", brief, "--project", pname, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var rec record
-	r.JSON(t, &rec)
+	op1.MustOpJSON(t, &rec, "topic", "new", title, "--agent", agent, "--brief", brief, "--project", pname, "--json")
 	t.Cleanup(func() { op1.Op(t, "topic", "done", rec.ID) })
 	checkProject(rec, "new")
 
 	if a, rev := agentOf(t, op1, rec.Lead); a != agent || rev != want.Revision {
 		t.Fatalf("ps agent %q revision %q, want %s %q", a, rev, agent, want.Revision)
 	}
-	if r := op1.Op(t, "wait", rec.Lead, "--timeout", "15s"); r.Exit != 0 {
-		t.Fatalf("wait for the PM's first turn: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "wait", rec.Lead, "--timeout", "15s")
 	lines := peeked(t, op1, rec.Lead)
 	if count(lines, token) == 0 {
 		t.Fatalf("the brief is not in the PM's transcript: %v", lines)
@@ -356,12 +271,8 @@ func TestTopicNewAgentBrief(t *testing.T) {
 	}
 	first := count(lines, token)
 
-	if r := op1.Op(t, "topic", "done", rec.ID); r.Exit != 0 {
-		t.Fatalf("topic done: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := op1.Op(t, "topic", "reopen", rec.ID); r.Exit != 0 {
-		t.Fatalf("topic reopen: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "topic", "done", rec.ID)
+	op1.MustOp(t, "topic", "reopen", rec.ID)
 	checkProject(rec, "reopen")
 	lead := show(t, op1, rec.ID).Lead
 	if a, rev := agentOf(t, op1, lead); a != agent || rev != want.Revision {
@@ -373,27 +284,47 @@ func TestTopicNewAgentBrief(t *testing.T) {
 
 	t.Run("global_project_issue", func(t *testing.T) {
 		name := fx.Name(t, "global")
-		if r := op1.Op(t, "project", "create", name, "--scope", "global", "--git-url", "https://github.com/acme/app", "--tool", "claude", "--nodes", "op2"); r.Exit != 0 {
-			t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "create", name, "--scope", "global", "--git-url", "https://github.com/acme/app", "--tool", "claude", "--nodes", "op2")
 		t.Cleanup(func() { op1.Op(t, "project", "rm", name) })
-		r := op1.Op(t, "topic", "new", fx.Name(t, "topic"), "--project", name, "--issue", "2646", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+		newIssue := func() (rec record) {
+			op1.MustOpJSON(t, &rec, "topic", "new", fx.Name(t, "topic"), "--project", name, "--issue", "2646", "--json")
+			return rec
 		}
-		var created record
-		r.JSON(t, &created)
+		created := newIssue()
 		t.Cleanup(func() { op1.Op(t, "topic", "done", created.ID) })
-		r = op1.Op(t, "topic", "ls", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("topic ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+		wantID, ref, wantLead := name+"-2646", name+"#2646", "lead-2646-"+name
+		wantLead = wantLead[:min(len(wantLead), 24)]
+		if created.ID != wantID || created.Lead != wantLead {
+			t.Fatalf("topic new: id=%q lead=%q, want %q %q", created.ID, created.Lead, wantID, wantLead)
 		}
 		var listed struct{ Topics []record }
-		r.JSON(t, &listed)
+		r := op1.MustOpJSON(t, &listed, "topic", "ls", "--json")
 		if !slices.ContainsFunc(listed.Topics, func(row record) bool {
 			return row.ID == created.ID && row.Project == name && row.ProjectDir == "" && row.Issue == 2646
 		}) {
 			t.Fatalf("topic ls has no row for topic %s with project %q, no folder: %s", created.ID, name, r.Stdout)
+		}
+		if got := show(t, op1, ref); got.ID != wantID {
+			t.Fatalf("topic show %s: id=%q, want %q", ref, got.ID, wantID)
+		}
+		op1.WaitState(t, created.Lead, "idle")
+		tok := fx.Name(t, "tok")
+		op1.MustOp(t, "send", created.Lead, tok)
+		var peekOut string
+		fx.Eventually(t, 30*time.Second, func() bool {
+			pr := op1.Op(t, "peek", created.Lead, "-n", "200")
+			peekOut = pr.Stdout
+			return pr.Exit == 0 && strings.Contains(peekOut, tok)
+		})
+		if wantTag := `topic="` + ref + `"`; !strings.Contains(peekOut, wantTag) {
+			t.Fatalf("peek missing %s: %s", wantTag, peekOut)
+		}
+		if reused := newIssue(); reused.ID != wantID || reused.Lead != wantLead {
+			t.Fatalf("reuse: id=%q lead=%q, want %q %q", reused.ID, reused.Lead, wantID, wantLead)
+		}
+		op1.MustOp(t, "topic", "done", wantID)
+		if reopened := newIssue(); reopened.ID != wantID || show(t, op1, wantID).Status != "open" {
+			t.Fatalf("reopen on reuse: id=%q, want %q open", reopened.ID, wantID)
 		}
 	})
 }

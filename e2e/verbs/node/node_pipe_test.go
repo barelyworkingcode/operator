@@ -16,10 +16,7 @@ func TestNodePipeOK(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).Node(0)
 	hello := `{"id":"1","type":"request","method":"hello","params":{"proto":9,"min_proto":9,"op_version":"","commit":""}}` + "\n"
-	r := n.OpStdin(t, hello, "node", "pipe")
-	if r.Exit != 0 {
-		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	r := n.MustOpStdin(t, hello, "node", "pipe")
 	line := strings.SplitN(r.Stdout, "\n", 2)[0]
 	var f struct {
 		ID     string

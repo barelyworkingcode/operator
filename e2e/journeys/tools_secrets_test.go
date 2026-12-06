@@ -29,12 +29,6 @@ func TestJourneyToolsSecrets(t *testing.T) {
 	if err := os.Chmod(filepath.Dir(pidFile), 0o777); err != nil {
 		t.Fatal(err)
 	}
-	ok := func(t *testing.T, r fx.Result) {
-		t.Helper()
-		if r.Exit != 0 {
-			t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-	}
 	// Each step records its cleanup as it succeeds; step 6 runs them in reverse as steps.
 	var undo []struct {
 		name string
@@ -57,19 +51,18 @@ func TestJourneyToolsSecrets(t *testing.T) {
 
 	t.Run("1 tool add", func(t *testing.T) {
 		// A free name needs --adapter (docs/CLI.md, op tool); the story's bare form exits 2.
-		ok(t, op1.Op(t, "tool", "add", "local", tool, "--adapter", "claude", "--path", fx.Bin("claude")))
+		op1.MustOp(t, "tool", "add", "local", tool, "--adapter", "claude", "--path", fx.Bin("claude"))
 		step("tool", "tool", "rm", "local", tool)
 	})
 	t.Run("2 secret add", func(t *testing.T) {
-		r := op1.OpStdin(t, value+"\n", "secret", "add", sec)
-		ok(t, r)
+		r := op1.MustOpStdin(t, value+"\n", "secret", "add", sec)
 		if strings.Contains(r.Stdout+r.Stderr, value) {
 			t.Fatal("a secret value appeared in op output")
 		}
 		step("secret", "secret", "rm", sec, "--yes")
 	})
 	t.Run("3 mcp, project, grant", func(t *testing.T) {
-		ok(t, op1.Op(t, "mcp", "add", mcp, "--", fx.Bin("claude"), "mcp", "--pid-file", pidFile, "--context-schema"))
+		op1.MustOp(t, "mcp", "add", mcp, "--", fx.Bin("claude"), "mcp", "--pid-file", pidFile, "--context-schema")
 		step("mcp", "mcp", "rm", mcp)
 		fx.Eventually(t, 30*time.Second, func() bool {
 			r := op1.Op(t, "mcp", "ls", "--json")
@@ -86,29 +79,27 @@ func TestJourneyToolsSecrets(t *testing.T) {
 			}
 			return false
 		})
-		ok(t, op1.Op(t, "project", "create", project, "--scope", "local", "--dir", dir, "--tool", tool, "--secret", sec+"=env:JT_SECRET"))
+		op1.MustOp(t, "project", "create", project, "--scope", "local", "--dir", dir, "--tool", tool, "--secret", sec+"=env:JT_SECRET")
 		step("project", "project", "rm", project)
-		ok(t, op1.Op(t, "project", "grant", "add", project, mcp, "--context", "calendars=Acme*,Work"))
+		op1.MustOp(t, "project", "grant", "add", project, mcp, "--context", "calendars=Acme*,Work")
 	})
 	t.Run("4 launch holds the secret", func(t *testing.T) {
-		l := op1.Op(t, "project", "launch", project, "--name", sess, "--", "standin env-digest JT_SECRET")
-		ok(t, l)
+		l := op1.MustOp(t, "project", "launch", project, "--name", sess, "--", "standin env-digest JT_SECRET")
 		if !strings.Contains(l.Stderr, "MCP access delivered: "+mcp) {
 			t.Fatalf("the host launch did not report MCP access delivered: %s", l.Stderr)
 		}
-		ok(t, op1.Op(t, "wait", sess, "--timeout", "30s"))
+		op1.MustOp(t, "wait", sess, "--timeout", "30s")
 		sum := sha256.Sum256([]byte(value))
 		want := "env:JT_SECRET:" + hex.EncodeToString(sum[:])
 		p := op1.Op(t, "peek", sess, "-n", "20")
 		if p.Exit != 0 || !strings.Contains(p.Stdout, want) {
 			t.Fatalf("the session env does not hold JT_SECRET (digest compare): peek exit %d", p.Exit)
 		}
-		s := op1.Op(t, "start", "local", tool, "--project", project, "--name", sess2)
-		ok(t, s)
+		s := op1.MustOp(t, "start", "local", tool, "--project", project, "--name", sess2)
 		if !strings.Contains(s.Stderr, "MCP access delivered: "+mcp) {
 			t.Fatalf("start local --project did not report MCP access delivered: %s", s.Stderr)
 		}
-		ok(t, op1.Op(t, "kill", sess2))
+		op1.MustOp(t, "kill", sess2)
 	})
 	t.Run("5 tool call reaches the MCP", func(t *testing.T) {
 		sum := sha256.Sum256([]byte(value))
@@ -126,7 +117,7 @@ func TestJourneyToolsSecrets(t *testing.T) {
 		}
 		line := "standin sh '" + strings.ReplaceAll(fx.Bin("op"), "'", `'\''`) + "' mcp bridge " + mcp + " <" + inFile + " >" + w + "/out 2>" + w + "/err; echo $? >" +
 			exitFile + ".tmp; mv " + exitFile + ".tmp " + exitFile
-		ok(t, op1.Op(t, "send", sess, line))
+		op1.MustOp(t, "send", sess, line)
 		fx.Eventually(t, 30*time.Second, func() bool { _, err := os.Stat(exitFile); return err == nil })
 		var r fx.Result
 		eb, _ := os.ReadFile(exitFile)
@@ -179,11 +170,11 @@ func TestJourneyToolsSecrets(t *testing.T) {
 		}
 	})
 	t.Run("6 clean up in reverse", func(t *testing.T) {
-		ok(t, op1.Op(t, "kill", sess))
+		op1.MustOp(t, "kill", sess)
 		for len(undo) > 0 {
 			u := undo[len(undo)-1]
 			undo = undo[:len(undo)-1]
-			ok(t, op1.Op(t, u.args...))
+			op1.MustOp(t, u.args...)
 		}
 	})
 }

@@ -18,7 +18,6 @@ import (
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/session"
-	"barelyworkingcode/operator/internal/topic"
 )
 
 const sendSources = `pass exactly one of: op send %s "…", op send %s - (read stdin), op send %s --file <path>`
@@ -37,7 +36,7 @@ func Verb(deps base.Deps) base.Verb {
 		Flags: []base.Flag{
 			{Name: "--file", Value: "path", Summary: "read the message from this file"},
 			{Name: "--image", Value: "file", Repeat: true, Summary: "attach a PNG, JPEG, GIF or WebP image, up to 700 KiB in all and 4 images; repeatable"},
-			{Name: "--topic", Value: "id", Summary: "move the worker to that topic; only the operator or a chief may, and the old topic stays open"},
+			{Name: "--topic", Value: "id", Summary: "move the worker to that topic; only the operator or a chief may, and the old topic stays open; id, P#N or last 6 hex"},
 		},
 		Handler: func(c base.Call) (base.Result, error) {
 			t, bare, search, err := sessions.ParseReachTarget(c.Args[0])
@@ -46,8 +45,10 @@ func Verb(deps base.Deps) base.Verb {
 			}
 			t.Host = link.NodeHost(deps, t.Host)
 			topicID, hasTopic := c.Flags["--topic"]
-			if hasTopic && !topic.ValidID(topicID) {
-				return base.Result{}, base.Usage("a topic id looks like 1a2b3c4d-5e6f70; see: op topic ls", "%q is not a topic id", topicID)
+			if hasTopic {
+				if topicID, err = link.TopicID(deps, c.Trace, topicID); err != nil {
+					return base.Result{}, err
+				}
 			}
 			images, err := readImages(c.Lists["--image"], sendUsage)
 			if err != nil {

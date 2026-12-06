@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,20 +33,16 @@ const (
 	firstFrameWait = 10 * time.Second
 	goodbyeWait    = time.Second
 	writeWait      = 10 * time.Second
-	prewarmWait    = 2 * time.Minute
 )
 
-// TLSProvider is the tailnet side of the listener; the mesh service satisfies it, so this package never imports tsnet.
-type TLSProvider interface {
-	Name() (string, error)
-	// Plain is the node's name when the network needs no TLS: the listener then serves unencrypted and fetches no certificate.
-	Plain() (name string, ok bool)
-	Config() (*tls.Config, error)
+// Tailnet is the tailnet side of the listener; the mesh service satisfies it, so this package never imports tsnet.
+type Tailnet interface {
+	// Device is this node's name on the tailnet, as op node ls shows it.
+	Device() (string, error)
 	Listen(port uint16) (net.Listener, error)
-	Prewarm(ctx context.Context) error
 	OnReady(func()) // called each time the tailnet comes up
 	SelfAddr() (netip.Addr, error)
-	// ErrKind names a Name error: joining, no-tailnet, no-magicdns, no-https, or "" for any other.
+	// ErrKind names a Device error: joining, no-tailnet, or "" for any other.
 	ErrKind(err error) string
 }
 
@@ -97,7 +92,7 @@ type frameReq struct {
 // so the line does not read pending for a node that never joined.
 type listener struct {
 	s      *Service
-	p      TLSProvider
+	p      Tailnet
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -117,7 +112,7 @@ type listener struct {
 
 // SetTailnet gives the listener a tailnet. A node whose registry holds an MCP binds each time the tailnet comes up, and
 // a node that adds its first MCP binds then; both serve list and call to a project's credential. Set it before the node serves.
-func (s *Service) SetTailnet(p TLSProvider) {
+func (s *Service) SetTailnet(p Tailnet) {
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &listener{s: s, p: p, ctx: ctx, cancel: cancel, state: listenOff, conns: map[*peerConn]struct{}{}}
 	s.lis = l
@@ -125,8 +120,7 @@ func (s *Service) SetTailnet(p TLSProvider) {
 	p.OnReady(l.ready)
 }
 
-// ready runs each time the tailnet comes up. A node with no MCP in its registry binds nothing and fetches no
-// certificate.
+// ready runs each time the tailnet comes up. A node with no MCP in its registry binds nothing.
 func (l *listener) ready() {
 	if f, err := Load(l.s.stateDir); err == nil && len(f.MCPs) > 0 {
 		l.mu.Lock()
@@ -188,7 +182,7 @@ func (l *listener) fail(err error, hint string) {
 	l.s.logLine("warn", "mcp listener", err)
 }
 
-// bind opens the tailnet port, fetches the certificate, then accepts. A listener from an earlier tailnet is closed.
+// bind opens the tailnet port, then accepts. A listener from an earlier tailnet is closed.
 func (l *listener) bind() {
 	defer l.wg.Done()
 	defer func() {
@@ -196,10 +190,10 @@ func (l *listener) bind() {
 		l.active = false
 		l.mu.Unlock()
 	}()
-	name, plain, err := l.nodeName()
+	name, err := l.p.Device()
 	if err != nil {
 		if l.p.ErrKind(err) != "joining" {
-			l.fail(err, l.certHint(err))
+			l.fail(err, l.hintFor(err))
 		}
 		return
 	}
@@ -220,36 +214,17 @@ func (l *listener) bind() {
 	if old != nil {
 		_ = old.Close()
 	}
-	var tln net.Listener = ln
-	if !plain {
-		pctx, cancel := context.WithTimeout(l.ctx, prewarmWait)
-		werr := l.p.Prewarm(pctx)
-		cancel()
-		if werr != nil && l.ctx.Err() == nil {
-			l.s.logLine("warn", "mcp listener certificate", werr)
-		}
-		tln = tls.NewListener(ln, serverConfig(l.p))
-	}
 	l.mu.Lock()
 	if l.ln == ln && !l.closed {
 		l.state = listenListening
 	}
 	l.mu.Unlock()
-	l.accept(tln, ln)
+	l.accept(ln, ln)
 }
 
-// nodeName is the name the listener serves under: the network's own on a plain network, else the certificate name.
-func (l *listener) nodeName() (name string, plain bool, err error) {
-	if n, ok := l.p.Plain(); ok {
-		return n, true, nil
-	}
-	name, err = l.p.Name()
-	return name, false, err
-}
-
-func (l *listener) accept(tln net.Listener, raw net.Listener) {
+func (l *listener) accept(ln net.Listener, raw net.Listener) {
 	for {
-		c, err := tln.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			l.mu.Lock()
 			if l.ln == raw {
@@ -269,14 +244,9 @@ func (l *listener) accept(tln net.Listener, raw net.Listener) {
 	}
 }
 
-func (l *listener) certHint(err error) string {
-	switch l.p.ErrKind(err) {
-	case "no-tailnet":
+func (l *listener) hintFor(err error) string {
+	if l.p.ErrKind(err) == "no-tailnet" {
 		return "run: op setup"
-	case "no-magicdns":
-		return "turn on MagicDNS on the DNS page of the tailnet console"
-	case "no-https":
-		return "turn on HTTPS Certificates on the DNS page of the tailnet console; the node and tailnet names go into a public log"
 	}
 	return "see the node log, op: mcp"
 }
@@ -292,9 +262,9 @@ func (l *listener) status() ListenerStatus {
 	if st.State == listenListening {
 		return st
 	}
-	// Not listening: the tailnet may be down, joining, or without a certificate name. Ask it, so the line
-	// does not read "pending" for a node that never joined.
-	name, _, err := l.nodeName()
+	// Not listening: the tailnet may be down or joining. Ask it, so the line does not read "pending" for a node
+	// that never joined.
+	name, err := l.p.Device()
 	kind := ""
 	if err != nil {
 		kind = l.p.ErrKind(err)
@@ -309,7 +279,7 @@ func (l *listener) status() ListenerStatus {
 	case kind == "no-tailnet":
 		st.State, st.Name, st.Port, st.Error, st.Hint = listenOff, "", 0, "", "run: op setup"
 	default:
-		st.State, st.Error, st.Hint = listenRefused, err.Error(), l.certHint(err)
+		st.State, st.Error, st.Hint = listenRefused, err.Error(), l.hintFor(err)
 	}
 	if name != "" {
 		st.Name = name

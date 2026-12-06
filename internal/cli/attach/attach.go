@@ -41,6 +41,7 @@ func Verb(deps base.Deps) base.Verb {
 
 func attachHandler(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
+		link.UseOwnerRelay(deps)
 		if c.JSON {
 			return base.Result{}, base.Usage("read the state with: op ps --json", "op attach shows a terminal; it has no JSON form")
 		}

@@ -24,7 +24,7 @@ type questionDoc struct {
 func questionsOf(t *testing.T, n *fx.Node, name string) questionDoc {
 	t.Helper()
 	var d questionDoc
-	n.Op(t, "questions", name, "--json").JSON(t, &d)
+	n.MustOpJSON(t, &d, "questions", name, "--json")
 	return d
 }
 
@@ -37,9 +37,7 @@ func TestNeedsYou(t *testing.T) {
 		answered, dismissed := op1.Session(t), op1.Session(t)
 		qa, qd1, qd2 := "which-way-"+answered+"?", "first-"+dismissed+"?", "second-"+dismissed+"?"
 		for _, a := range [][2]string{{answered, qa}, {dismissed, qd1}, {dismissed, qd2}} {
-			if r := op1.AsWorker(t, a[0], "ask", a[1], "--no-forward"); r.Exit != 0 {
-				t.Fatalf("ask: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustAsWorker(t, a[0], "ask", a[1], "--no-forward")
 			op1.WaitState(t, a[0], "needs-you")
 		}
 		if d := questionsOf(t, op1, answered); len(d.Questions) != 1 || d.Questions[0].State != "pending" || d.Questions[0].Question != qa {
@@ -55,7 +53,7 @@ func TestNeedsYou(t *testing.T) {
 				Questions []struct{ ID string }
 			}
 		}
-		op1.Op(t, "ps", "local", "--json").JSON(t, &ps)
+		op1.MustOpJSON(t, &ps, "ps", "local", "--json")
 		for _, s := range ps.Sessions {
 			if s.Name == dismissed && len(s.Questions) != 2 {
 				t.Fatalf("ps questions of %s: %+v", dismissed, s.Questions)
@@ -67,14 +65,12 @@ func TestNeedsYou(t *testing.T) {
 			tab.Wait(t, `([f, name, n]) => (`+nyRows+`)(name).length === n`, []any{"", name, want})
 		}
 		var lines []string
-		tab.Eval(t, `(`+nyRows+`)(`+jsonArgs(answered)[1:len(jsonArgs(answered))-1]+`)`, &lines)
+		tab.Eval(t, `(`+nyRows+`)(`+page.JS(answered)+`)`, &lines)
 		if len(lines) != 1 || !strings.HasPrefix(lines[0], "Answer ") || !strings.HasSuffix(lines[0], ": "+qa) {
 			t.Fatalf("strip lines for %s: %q", answered, lines)
 		}
 
-		if r := op1.Op(t, "answer", answered, "latest", "yes"); r.Exit != 0 {
-			t.Fatalf("answer: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "answer", answered, "latest", "yes")
 		tab.Wait(t, `(name) => (`+nyRows+`)(name).length === 0`, answered)
 		if n := tab.Count(t, `.needsyou .nyrow:has-text("`+dismissed+`")`); n != 2 {
 			t.Fatalf("answering %s moved %d lines of %s", answered, n, dismissed)

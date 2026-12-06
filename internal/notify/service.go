@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -82,7 +81,6 @@ type Service struct {
 	notifier  Notifier
 	quiet     time.Duration
 	cursors   map[string]int
-	following map[string]bool
 	active    map[string]*client.Conn
 	lastAlive map[string]time.Time
 	names     map[string]string
@@ -103,7 +101,6 @@ func NewService(opts Options) *Service {
 		ctx:       ctx,
 		cancel:    cancel,
 		cursors:   map[string]int{},
-		following: map[string]bool{},
 		active:    map[string]*client.Conn{},
 		lastAlive: map[string]time.Time{},
 		names:     map[string]string{},
@@ -143,10 +140,14 @@ func (s *Service) Close(context.Context) error {
 	return nil
 }
 
-func (s *Service) roles() []string {
+func (s *Service) activeNotifier() Notifier {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.notifier == nil {
+	return s.notifier
+}
+
+func (s *Service) roles() []string {
+	if s.activeNotifier() == nil {
 		return nil
 	}
 	return []string{RoleNotify}
@@ -183,20 +184,25 @@ func (s *Service) startHandler(ctx context.Context, _ serve.Request) (any, error
 	return StartResult{Kind: cfg.Kind, QuietMS: cfg.QuietPeriod().Milliseconds(), Nodes: nodes, AlsoNotifying: also}, nil
 }
 
-func (s *Service) testHandler(ctx context.Context, _ serve.Request) (any, error) {
-	s.mu.Lock()
-	n := s.notifier
-	s.mu.Unlock()
+func (s *Service) deliverRPC(ctx context.Context, note Notification, errPrefix string) (any, error) {
+	n := s.activeNotifier()
 	if n == nil {
 		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: "this node is not the notifier", Hint: startHint}
 	}
-	name := s.localName()
-	note := Notification{Time: time.Now().UTC(), Node: name, State: StateTest, Text: "test from " + name}
+	note.Time = time.Now().UTC()
+	note.Node = s.localName()
+	if note.State == StateTest {
+		note.Text = "test from " + note.Node
+	}
 	outcome, err := s.deliver(ctx, n, note, false)
 	if err != nil {
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("send the test notification: %v", err), Hint: "run: op notify log"}
+		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("%s: %v", errPrefix, err), Hint: "run: op notify log"}
 	}
 	return TestResult{Kind: n.Kind(), Outcome: outcome}, nil
+}
+
+func (s *Service) testHandler(ctx context.Context, _ serve.Request) (any, error) {
+	return s.deliverRPC(ctx, Notification{State: StateTest}, "send the test notification")
 }
 
 func (s *Service) sendHandler(ctx context.Context, req serve.Request) (any, error) {
@@ -217,36 +223,23 @@ func (s *Service) sendHandler(ctx context.Context, req serve.Request) (any, erro
 	case len(text) > MaxMessage:
 		return nil, &protocol.Error{Code: protocol.CodeBadParams, Message: fmt.Sprintf("the message is %d bytes; the limit is %d", len(text), MaxMessage), Hint: "shorten the text"}
 	}
-	s.mu.Lock()
-	n := s.notifier
-	s.mu.Unlock()
-	if n == nil {
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: "this node is not the notifier", Hint: startHint}
-	}
-	name := s.localName()
-	note := Notification{Time: time.Now().UTC(), Node: name, State: StateMessage, Class: class, Text: text}
-	outcome, err := s.deliver(ctx, n, note, false)
-	if err != nil {
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("send the notification: %v", err), Hint: "run: op notify log"}
-	}
-	return TestResult{Kind: n.Kind(), Outcome: outcome}, nil
+	return s.deliverRPC(ctx, Notification{State: StateMessage, Class: class, Text: text}, "send the notification")
 }
 
 // AskOwner sends one notification for a new ask, when this node is the notifier. The text holds the
 // method's fixed words and the id, never the params. A failure logs at warn and the ask stays pending.
 func (s *Service) AskOwner(a owner.Ask) {
-	s.mu.Lock()
-	n := s.notifier
-	s.mu.Unlock()
+	n := s.activeNotifier()
 	if n == nil {
 		return
 	}
+	name := s.localName()
 	text := fmt.Sprintf("%s/%s asks to run %s. Answer on the page or: op owner approve %s",
-		s.localName(), a.Session, a.Command, a.ID)
+		name, a.Session, a.Command, a.ID)
 	if i := strings.Index(a.Command, " --base"); i >= 0 {
 		text = strings.Replace(text, a.Command, a.Command[:i], 1)
 	}
-	note := Notification{Time: time.Now().UTC(), Node: s.localName(), Session: a.Session, State: StateMessage, Class: ClassQuestion, Text: text}
+	note := Notification{Time: time.Now().UTC(), Node: name, Session: a.Session, State: StateMessage, Class: ClassQuestion, Text: text}
 	go func() {
 		if _, err := s.deliver(s.ctx, n, note, false); err != nil {
 			s.log("warn", "notify.ask", err)
@@ -258,9 +251,7 @@ func (s *Service) AskOwner(a owner.Ask) {
 // auto-approves op release add. Returns an error if the notifier is unconfigured, the message
 // class is held, or delivery fails so the caller falls back to the normal owner Allow.
 func (s *Service) ReleaseAutoApproved(u owner.ReleaseGrantUse) error {
-	s.mu.Lock()
-	n := s.notifier
-	s.mu.Unlock()
+	n := s.activeNotifier()
 	if n == nil {
 		return errors.New("notifier not configured")
 	}
@@ -316,7 +307,11 @@ func (s *Service) ensureLoop() {
 func (s *Service) followedIDs() map[string]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return maps.Clone(s.following)
+	ids := make(map[string]bool, len(s.active))
+	for k := range s.active {
+		ids[k] = true
+	}
+	return ids
 }
 
 // scan follows each node a source names that is not followed yet. A node is keyed by its ID, so a
@@ -366,7 +361,7 @@ func (s *Service) scan(ctx context.Context, probeAll bool) (followed, also []str
 func (s *Service) isFollowing(key, name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.following[key] {
+	if s.active[key] != nil {
 		s.names[key] = name
 		return true
 	}
@@ -405,7 +400,6 @@ func (s *Service) drop(key string) {
 	s.mu.Lock()
 	conn := s.active[key]
 	delete(s.active, key)
-	delete(s.following, key)
 	delete(s.lastAlive, key)
 	delete(s.conns, conn)
 	s.mu.Unlock()
@@ -453,7 +447,6 @@ func (s *Service) follow(ctx context.Context, src Source, key, name string) erro
 		return s.ctx.Err()
 	}
 	s.cursors[key] = cursor
-	s.following[key] = true
 	s.active[key] = conn
 	s.lastAlive[key] = time.Now()
 	s.names[key] = name
@@ -492,7 +485,6 @@ func (s *Service) read(conn *client.Conn, key string, cursor int) {
 	superseded := s.active[key] != conn
 	if !superseded {
 		delete(s.active, key)
-		delete(s.following, key)
 		delete(s.lastAlive, key)
 	}
 	s.mu.Unlock()
@@ -544,9 +536,7 @@ func (s *Service) handle(node string, ev stateEvent) {
 	default:
 		return
 	}
-	s.mu.Lock()
-	n := s.notifier
-	s.mu.Unlock()
+	n := s.activeNotifier()
 	if n == nil {
 		return
 	}

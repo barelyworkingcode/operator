@@ -6,8 +6,6 @@ package shell
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,48 +21,30 @@ import (
 func TestTopicHeader(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	global := fx.Name(t, "hdr-global")
-	if r := op1.Op(t, "project", "create", global, "--scope", "global", "--git-url", "https://github.com/acme/global.git", "--tool", "claude", "--nodes", "op2"); r.Exit != 0 {
-		t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "project", "create", global, "--scope", "global", "--git-url", "https://github.com/acme/global.git", "--tool", "claude", "--nodes", "op2")
 	t.Cleanup(func() { op1.Op(t, "project", "rm", global) })
 	var globalTopic struct{ ID, Lead string }
-	r := op1.Op(t, "topic", "new", fx.Name(t, "hdr-global-title"), "--project", global, "--issue", "2646", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r.JSON(t, &globalTopic)
+	op1.MustOpJSON(t, &globalTopic, "topic", "new", fx.Name(t, "hdr-global-title"), "--project", global, "--issue", "2646", "--json")
 	t.Cleanup(func() { op1.Op(t, "topic", "done", globalTopic.ID) })
 
 	page.Views(t, func(t *testing.T, v *page.View) {
 		proj, title, plain := fx.Name(t, "hdr"), fx.Name(t, "hdr-title"), fx.Name(t, "hdr-plain")
-		if r := op1.Op(t, "project", "create", proj, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude", "--git-url", "https://github.com/acme/widgets.git"); r.Exit != 0 {
-			t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "create", proj, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude", "--git-url", "https://github.com/acme/widgets.git")
 		t.Cleanup(func() { op1.Op(t, "project", "rm", proj) })
 		var rec struct{ ID, Lead string }
-		r := op1.Op(t, "topic", "new", title, "--project", proj, "--workflow", "fix", "--issue", "2530", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		r.JSON(t, &rec)
+		op1.MustOpJSON(t, &rec, "topic", "new", title, "--project", proj, "--workflow", "fix", "--issue", "2530", "--json")
 		t.Cleanup(func() { op1.Op(t, "topic", "done", rec.ID) })
 		op1.WaitState(t, rec.Lead, "idle")
-		plainID := newTopic(t, op1, plain)
+		plainID := op1.NewTopic(t, plain)
 		plainLead := showTopic(t, op1, plainID).Lead
 
 		text, _ := json.Marshal(strings.Repeat("paragraph\n\n", 80) + "header-tail")
-		path := filepath.Join(t.TempDir(), "journal")
 		line := fmt.Sprintf(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":%s}]}}`, text)
-		if err := os.WriteFile(path, []byte(line+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if r := op1.Op(t, "send", rec.Lead, "standin journal "+path); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.SendJournal(t, rec.Lead, line)
 		fx.Eventually(t, 30e9, func() bool { return strings.Contains(op1.Op(t, "peek", rec.Lead, "-n", "1000").Stdout, "header-tail") })
 		op1.WaitState(t, rec.Lead, "idle")
 
-		host := hostName(t, op1)
+		host := page.LocalHost(t, op1)
 		pane := func(lead string) string { return `.pane:has(form.compose[data-sid="` + host + "/" + lead + `"])` }
 		tab := v.Open(t)
 		tab.Tap(t, `.treesw [data-mode="topic"]`)
@@ -85,10 +65,8 @@ func TestTopicHeader(t *testing.T) {
 		}
 
 		renamed := title + " renamed"
-		if r := op1.Op(t, "topic", "rename", rec.ID, proj+"#2530 "+renamed); r.Exit != 0 {
-			t.Fatalf("topic rename: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		tab.Wait(t, `() => document.querySelector(`+"`"+p+" .topichead .th-name`"+`)?.textContent === `+strconv.Quote(renamed), true)
+		op1.MustOp(t, "topic", "rename", rec.ID, proj+"#2530 "+renamed)
+		tab.Wait(t, `() => document.querySelector(`+"`"+p+" .topichead .th-name`"+`)?.textContent === `+page.JS(renamed), true)
 		var href string
 		tab.Eval(t, `document.querySelector(`+"`"+p+" .topichead a.issueref`"+`).getAttribute("href")`, &href)
 		if href != "https://github.com/acme/widgets/issues/2530" {

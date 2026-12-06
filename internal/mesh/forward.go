@@ -37,8 +37,9 @@ func (s *Service) forward(ctx context.Context, req serve.Request, b *serve.Bytes
 	if err := json.Unmarshal(req.Params, &p); err != nil || p.Host == "" {
 		return nil, &protocol.Error{Code: protocol.CodeBadParams, Message: `forward params are {"host": "<name>"}`, Hint: "see docs/PROTOCOL.md"}
 	}
-	if req.Caller.Carrier == protocol.CarrierTailnet {
-		return nil, &protocol.Error{Code: protocol.CodeForbidden, Message: "forward serves the callers of this machine, not the tailnet"}
+	relay := req.Caller.Carrier == protocol.CarrierTailnet
+	if relay && !req.Caller.OwnerRelay {
+		return nil, &protocol.Error{Code: protocol.CodeForbidden, Message: "forward serves the callers of this machine and the owner's relay, not the tailnet"}
 	}
 	s.mu.Lock()
 	tn, self, leadTopic, topicOf, pinned := s.tailnet, s.cfg.Name, s.leadTopic, s.topicOf, s.pinned
@@ -72,8 +73,14 @@ func (s *Service) forward(ctx context.Context, req serve.Request, b *serve.Bytes
 	if auth.Role == protocol.RoleChief && !lead && pinned != nil && pinned() {
 		auth.Role = protocol.RoleWorker // only the chief node stamps the root chief or its shells chief
 	}
-	chiefNode := !s.onContainer() && (auth.Role == protocol.RoleChief || auth.Role == protocol.RoleOperator) && !lead && slices.Contains(s.srv.NodeRoles(), protocol.NodeRoleChief)
+	if relay {
+		// The owner's relayed call reaches the target as a peer chief from the owner's own node, never a lead or the chief node.
+		self, lead, leadOf = strings.TrimPrefix(req.Caller.Device, DevicePrefix), false, ""
+	}
+	chiefNode := !relay && !s.onContainer() && (auth.Role == protocol.RoleChief || auth.Role == protocol.RoleOperator) && !lead && slices.Contains(s.srv.NodeRoles(), protocol.NodeRoleChief)
 	st := &stamper{session: req.Caller.Session, role: auth.Role, node: self, lead: lead, chiefNode: chiefNode}
+	// A terminal owner keeps its inner credential: the chief checks it as a peer login. A session never does.
+	st.keepCredential = !relay && !s.onContainer() && req.Caller.Session == "" && auth.Role == protocol.RoleOperator
 	if auth.Role == protocol.RoleWorker && topicOf != nil {
 		st.topic = topicOf(auth.GUID)
 	}
@@ -97,7 +104,7 @@ func resolvePeer(ctx context.Context, tn peernet.Network, host string) (peernet.
 	}
 	var cands []peernet.Peer
 	for _, p := range peers {
-		if strings.HasPrefix(p.Device, DevicePrefix) && p.Addr.IsValid() && (p.Online == nil || *p.Online) {
+		if strings.HasPrefix(p.Device, DevicePrefix) && peerOnline(p) {
 			cands = append(cands, p)
 		}
 	}
@@ -268,6 +275,7 @@ type stamper struct {
 	session, role, node string
 	lead                bool
 	chiefNode           bool
+	keepCredential      bool
 	shell               string
 	topic               string
 
@@ -320,7 +328,7 @@ func (s *stamper) stamp(line []byte) []byte {
 	}
 	for key := range params {
 		for _, stamped := range []string{"directive_left", "role", "node", "session", "credential", "token", "lead", "topic", "shell", "chief_node"} {
-			if strings.EqualFold(key, stamped) {
+			if strings.EqualFold(key, stamped) && !(s.keepCredential && stamped == "credential") {
 				delete(params, key)
 				break
 			}
@@ -362,25 +370,40 @@ func (s *stamper) stamp(line []byte) []byte {
 // It carries no directive window and no shell stamp. The node relays a start's brief this way, so the
 // receiving node rates the brief by the caller's authority, never as the node's own client.
 func (s *Service) DialAs(ctx context.Context, host, trace string, a session.StartAuthority) (*client.Conn, error) {
+	hello := protocol.Hello{Session: a.Session, Role: a.Role, Lead: a.Lead, Topic: a.Topic}
+	if s.onContainer() {
+		hello.Role, hello.Lead, hello.Topic = protocol.RoleWorker, false, ""
+	}
+	return s.dialHost(ctx, host, trace, hello)
+}
+
+func (s *Service) dialHost(ctx context.Context, host, trace string, hello protocol.Hello) (*client.Conn, error) {
 	_, cfg, tn, err := s.upTailnet(ctx)
 	if err != nil {
 		return nil, err
 	}
+	unreachable := func(why error) error {
+		return &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("node %s does not answer: %v", host, why), Hint: "run: op node ls"}
+	}
 	peer, err := resolvePeer(ctx, tn, host)
 	if err != nil {
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("node %s does not answer: %v", host, err), Hint: "run: op node ls"}
+		return nil, unreachable(err)
+	}
+	hello.Node = cfg.Name
+	conn, err := s.connectHello(ctx, tn, peer.Addr, trace, hello)
+	if err != nil {
+		return nil, unreachable(err)
+	}
+	return conn, nil
+}
+
+func (s *Service) connectHello(ctx context.Context, tn peernet.Network, addr netip.Addr, trace string, hello protocol.Hello) (*client.Conn, error) {
+	if hello.Node == "" {
+		hello.Node = s.name()
 	}
 	dctx, cancel := context.WithTimeout(ctx, peerTimeout)
 	defer cancel()
-	hello := protocol.Hello{Session: a.Session, Role: a.Role, Node: cfg.Name, Lead: a.Lead, Topic: a.Topic}
-	if s.onContainer() {
-		hello.Role, hello.Lead, hello.Topic = protocol.RoleWorker, false, ""
-	}
-	conn, err := client.ConnectHello(dctx, tailnetDialer{tn: tn, addr: peer.Addr}, trace, hello)
-	if err != nil {
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("node %s does not answer: %v", host, err), Hint: "run: op node ls"}
-	}
-	return conn, nil
+	return client.ConnectHello(dctx, tailnetDialer{tn: tn, addr: addr}, trace, hello)
 }
 
 // onContainer is true on a worker container node, which stamps worker on everything it relays: a process

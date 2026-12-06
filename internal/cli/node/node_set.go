@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,7 +11,6 @@ import (
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/host"
 	"barelyworkingcode/operator/internal/cli/link"
-	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/node"
 	"barelyworkingcode/operator/internal/workers"
@@ -47,26 +45,33 @@ func nodeSetVerb(deps base.Deps) base.Verb {
 	}
 }
 
-func setMaxWorkers(deps base.Deps, c base.Call) (base.Result, error) {
+func nodeSetPrologue(c base.Call, sub, argMsg string, extraBan ...string) (string, error) {
 	if len(c.Args) != 2 {
-		return base.Result{}, base.Usage("run: op help node set", "max-workers takes one value from 1 to %d or off", node.MaxWorkersCeiling)
+		return "", base.Usage("run: op help node set", "%s", argMsg)
 	}
-	for _, f := range []string{"--secret", "--no-secret", "--tailnet-name"} {
+	banned := append([]string{"--secret", "--no-secret", "--tailnet-name"}, extraBan...)
+	for _, f := range banned {
 		if _, ok := c.Flags[f]; ok {
-			return base.Result{}, base.Usage("run: op help node set", "%s does not apply to op node set max-workers", f)
+			return "", base.Usage("run: op help node set", "%s does not apply to op node set %s", f, sub)
 		}
+	}
+	if target := c.Flags["--host"]; target != hosts.Local {
+		return target, nil
+	}
+	return "", nil
+}
+
+func setMaxWorkers(deps base.Deps, c base.Call) (base.Result, error) {
+	target, err := nodeSetPrologue(c, "max-workers", fmt.Sprintf("max-workers takes one value from 1 to %d or off", node.MaxWorkersCeiling))
+	if err != nil {
+		return base.Result{}, err
 	}
 	var n int
 	if c.Args[1] != "off" {
-		var err error
 		n, err = strconv.Atoi(c.Args[1])
 		if err != nil || n < 1 || n > node.MaxWorkersCeiling {
 			return base.Result{}, base.Usage("run: op help node set", "max-workers must be an integer from 1 to %d or off", node.MaxWorkersCeiling)
 		}
-	}
-	target := c.Flags["--host"]
-	if target == hosts.Local {
-		target = ""
 	}
 	var res node.MaxWorkersSetResult
 	if err := callTarget(deps, c, target, "node.set", node.MaxWorkersSetting{MaxWorkers: n}, &res); err != nil {
@@ -76,17 +81,9 @@ func setMaxWorkers(deps base.Deps, c base.Call) (base.Result, error) {
 }
 
 func setWorkDir(deps base.Deps, c base.Call) (base.Result, error) {
-	if len(c.Args) != 2 {
-		return base.Result{}, base.Usage("run: op help node set", "work-dir takes one path: absolute, ~ or ~/folder")
-	}
-	for _, f := range []string{"--secret", "--no-secret", "--tailnet-name"} {
-		if _, ok := c.Flags[f]; ok {
-			return base.Result{}, base.Usage("run: op help node set", "%s does not apply to op node set work-dir", f)
-		}
-	}
-	target := c.Flags["--host"]
-	if target == hosts.Local {
-		target = ""
+	target, err := nodeSetPrologue(c, "work-dir", "work-dir takes one path: absolute, ~ or ~/folder")
+	if err != nil {
+		return base.Result{}, err
 	}
 	var res node.WorkDirSetResult
 	if err := callTarget(deps, c, target, "node.set", node.WorkDirSetting{WorkDir: c.Args[1]}, &res); err != nil {
@@ -99,10 +96,8 @@ func setMemLog(deps base.Deps, c base.Call) (base.Result, error) {
 	if len(c.Args) != 2 || (c.Args[1] != "on" && c.Args[1] != "off") {
 		return base.Result{}, base.Usage("run: op help node set", "mem-log takes one value: on or off")
 	}
-	for _, f := range []string{"--host", "--secret", "--no-secret", "--tailnet-name"} {
-		if _, ok := c.Flags[f]; ok {
-			return base.Result{}, base.Usage("run: op help node set", "%s does not apply to op node set mem-log", f)
-		}
+	if _, err := nodeSetPrologue(c, "mem-log", "mem-log takes one value: on or off", "--host"); err != nil {
+		return base.Result{}, err
 	}
 	var res node.MemLogSetResult
 	if err := callTarget(deps, c, "", "node.set", node.MemLogSetting{MemLog: c.Args[1] == "on"}, &res); err != nil {
@@ -141,26 +136,7 @@ func callTarget(deps base.Deps, c base.Call, target, method string, params, res 
 	if target == "" {
 		return link.CallLocal(deps, c, method, params, res)
 	}
-	conn, err := connectPeerHost(deps, c, target)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := conn.Call(context.Background(), method, params, res); err != nil {
-		return link.NodeCallError(target, fmt.Errorf("%s: %w", method, err))
-	}
-	return nil
-}
-
-func connectPeerHost(deps base.Deps, c base.Call, name string) (*client.Conn, error) {
-	conn, err := link.ConnectPeer(context.Background(), deps, name, c.Trace)
-	if err != nil {
-		return nil, err
-	}
-	if conn == nil {
-		return nil, base.Failed("run: op node ls", "cannot reach %s on the tailnet: no peer named %s", name, name)
-	}
-	return conn, nil
+	return link.CallPeer(deps, target, c.Trace, method, params, res)
 }
 
 func nodeShowVerb(deps base.Deps) base.Verb {

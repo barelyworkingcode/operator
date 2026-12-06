@@ -32,11 +32,9 @@ func TestClaudeRateLimitEvent(t *testing.T) {
 	for _, c := range cases {
 		c := c
 		t.Run(c.name, func(t *testing.T) {
-			node := f.StartNode(t, "usage-rl", fx.Env("OP_USAGE_POLL", "on"), fx.Env("STANDIN_RATE_LIMIT", c.line))
+			node := f.StartNode(t, "usage-rl", fx.NoJoin(), fx.Env("OP_USAGE_POLL", "on"), fx.Env("STANDIN_RATE_LIMIT", c.line))
 			name := node.Session(t, fx.Message("hello"))
-			if r := node.Op(t, "wait", name, "--timeout", "15s"); r.Exit != 0 {
-				t.Fatalf("wait %s: exit %d: %s%s", name, r.Exit, r.Stdout, r.Stderr)
-			}
+			node.MustOp(t, "wait", name, "--timeout", "15s")
 			var doc struct {
 				Tools []struct {
 					Tool    string `json:"tool"`
@@ -48,11 +46,7 @@ func TestClaudeRateLimitEvent(t *testing.T) {
 					} `json:"windows"`
 				} `json:"tools"`
 			}
-			r := node.Op(t, "usage", "--json")
-			if r.Exit != 0 {
-				t.Fatalf("usage: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
-			r.JSON(t, &doc)
+			r := node.MustOpJSON(t, &doc, "usage", "--json")
 			var raw struct {
 				Tools []map[string]any `json:"tools"`
 			}

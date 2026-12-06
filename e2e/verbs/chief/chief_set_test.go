@@ -28,15 +28,11 @@ func TestChiefSetOK(t *testing.T) {
 	op2 := fx.Load(t).StartNode(t, "op4", fx.NoJoin())
 	dir := filepath.Join(op2.Home, fx.Name(t, "chief"))
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	r := op2.Op(t, "chief", "set", "--tool", "claude", "--dir", dir, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("chief set: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Dir  string `json:"dir"`
 		Tool string `json:"tool"`
 	}
-	r.JSON(t, &doc)
+	op2.MustOpJSON(t, &doc, "chief", "set", "--tool", "claude", "--dir", dir, "--json")
 	if doc.Dir != dir || doc.Tool != "claude" {
 		t.Fatalf("json dir=%q tool=%q, want %q claude", doc.Dir, doc.Tool, dir)
 	}
@@ -50,7 +46,7 @@ func TestChiefSetOK(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("mine\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r = op2.Op(t, "chief", "set", "--dir", dir); r.Exit != 0 || !strings.Contains(r.Stdout, "folder already has files; left them alone") {
+	if r := op2.Op(t, "chief", "set", "--dir", dir); r.Exit != 0 || !strings.Contains(r.Stdout, "folder already has files; left them alone") {
 		t.Fatalf("chief set existing: exit %d stdout=%q stderr=%q", r.Exit, r.Stdout, r.Stderr)
 	}
 	if b, err := os.ReadFile(keep); err != nil || string(b) != "mine\n" {
@@ -66,9 +62,7 @@ func initWithConfig(t *testing.T, op2 *fx.Node) {
 	t.Helper()
 	// A chief tool is one of claude, codex or pi, so the configuration goes on the node's own claude record.
 	tool := "claude"
-	if r := op2.Op(t, "tool", "config", "add", tool, "ubuntu"); r.Exit != 0 {
-		t.Fatalf("config add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op2.MustOp(t, "tool", "config", "add", tool, "ubuntu")
 	t.Cleanup(func() { op2.Op(t, "tool", "config", "rm", tool, "ubuntu") })
 	dir := filepath.Join(op2.Home, fx.Name(t, "chiefc"))
 	t.Cleanup(func() { os.RemoveAll(dir) })
@@ -76,14 +70,10 @@ func initWithConfig(t *testing.T, op2 *fx.Node) {
 		r := chiefJSON(t, op2)
 		return strings.TrimSpace(r.Tool + " " + r.Config)
 	}
-	r := op2.Op(t, "chief", "set", "--tool", tool, "--config", "ubuntu", "--dir", dir, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("chief set --config: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Config string `json:"config"`
 	}
-	r.JSON(t, &doc)
+	op2.MustOpJSON(t, &doc, "chief", "set", "--tool", tool, "--config", "ubuntu", "--dir", dir, "--json")
 	if doc.Config != "ubuntu" || read() != tool+" ubuntu" {
 		t.Fatalf("init --config: json config %q, chief.json %q", doc.Config, read())
 	}
@@ -91,9 +81,7 @@ func initWithConfig(t *testing.T, op2 *fx.Node) {
 		t.Fatalf("init with no --config: exit %d, chief.json %q, want the recorded configuration kept", r.Exit, read())
 	}
 	t.Cleanup(func() { op2.Op(t, "kill", "chief") })
-	if r := op2.Op(t, "start", "chief"); r.Exit != 0 {
-		t.Fatalf("start chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op2.MustOp(t, "start", "chief")
 	op2.WaitState(t, "chief", "idle")
 	if got := chiefConfig(t, op2); got != "ubuntu" {
 		t.Fatalf("chief row config %q, want ubuntu", got)
@@ -103,9 +91,7 @@ func initWithConfig(t *testing.T, op2 *fx.Node) {
 	if r := op2.Op(t, "chief", "set", "--tool", tool, "--config", "", "--dir", dir); r.Exit != 0 || read() != tool {
 		t.Fatalf("init --config \"\": exit %d, chief.json %q, want %q", r.Exit, read(), tool)
 	}
-	if r := op2.Op(t, "start", "chief"); r.Exit != 0 {
-		t.Fatalf("start chief with no configuration in the folder: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op2.MustOp(t, "start", "chief")
 	op2.WaitState(t, "chief", "idle")
 	if got := chiefConfig(t, op2); got != "ubuntu" {
 		t.Fatalf("chief row config %q after the restart, want the default ubuntu", got)
@@ -114,51 +100,26 @@ func initWithConfig(t *testing.T, op2 *fx.Node) {
 
 func stopChief(t *testing.T, n *fx.Node) {
 	t.Helper()
-	if r := n.Op(t, "stop", "chief"); r.Exit != 0 {
-		t.Fatalf("stop chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "stop", "chief")
 	n.WaitState(t, "chief", "exited")
 }
 
 // chiefConfig is the config of the chief row in ps.
 func chiefConfig(t *testing.T, n *fx.Node) string {
 	t.Helper()
-	ls := n.Op(t, "ps", "local", "--json")
-	var ps struct {
-		Sessions []struct {
-			Name   string `json:"name"`
-			Config string `json:"config"`
-		} `json:"sessions"`
-	}
-	ls.JSON(t, &ps)
-	for _, s := range ps.Sessions {
-		if s.Name == "chief" {
-			return s.Config
-		}
-	}
-	t.Fatal("the chief is not in ps")
-	return ""
+	return n.MustPsRow(t, "chief", "local").Config
 }
 
 // chiefAgy covers chief set --tool agy, start chief with chief instructions, and topic new starting an agy lead.
 func chiefAgy(t *testing.T, op2 *fx.Node) {
 	t.Helper()
-	must := func(label string, args ...string) fx.Result {
-		t.Helper()
-		r := op2.Op(t, args...)
-		if r.Exit != 0 {
-			t.Fatalf("%s: exit %d: %s%s", label, r.Exit, r.Stdout, r.Stderr)
-		}
-		return r
-	}
-	must("kill prior chief", "kill", "chief")
-	must("tool add agy", "tool", "add", "local", "agy", "--path", fx.Load(t).Standin)
-	t.Cleanup(func() { op2.Op(t, "tool", "rm", "local", "agy") })
+	op2.MustOp(t, "kill", "chief")
+	op2.AddTool(t, "local", "agy", "--path", fx.Load(t).Standin)
 
 	dir := filepath.Join(op2.Home, fx.Name(t, "chiefagy"))
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	var doc struct{ Dir, Tool string }
-	must("chief set agy", "chief", "set", "--tool", "agy", "--dir", dir, "--json").JSON(t, &doc)
+	op2.MustOpJSON(t, &doc, "chief", "set", "--tool", "agy", "--dir", dir, "--json")
 	if doc.Dir != dir || doc.Tool != "agy" {
 		t.Fatalf("chief set dir=%q tool=%q, want %q agy", doc.Dir, doc.Tool, dir)
 	}
@@ -167,33 +128,24 @@ func chiefAgy(t *testing.T, op2 *fx.Node) {
 	}
 
 	t.Cleanup(func() { op2.Op(t, "kill", "chief") })
-	must("start chief agy", "start", "chief")
+	op2.MustOp(t, "start", "chief")
 	op2.WaitState(t, "chief", "idle")
-	must("send chief", "send", "chief", "standin prompt-has Finding tools and projects")
-	must("wait chief", "wait", "chief", "--timeout", "15s")
-	if p := must("peek chief", "peek", "chief", "-n", "40"); !strings.Contains(p.Stdout, "prompt:yes") {
+	op2.MustOp(t, "send", "chief", "standin prompt-has Finding tools and projects")
+	op2.MustOp(t, "wait", "chief", "--timeout", "15s")
+	if p := op2.MustOp(t, "peek", "chief", "-n", "40"); !strings.Contains(p.Stdout, "prompt:yes") {
 		t.Fatalf("agy chief missing chief instructions: %s", p.Stdout)
 	}
-	if h := must("help chief set", "help", "chief", "set"); !strings.Contains(h.Stdout+h.Stderr, "agy") {
+	if h := op2.MustOp(t, "help", "chief", "set"); !strings.Contains(h.Stdout+h.Stderr, "agy") {
 		t.Fatalf("help chief set does not mention agy: %s%s", h.Stdout, h.Stderr)
 	}
 
 	var topic struct{ ID, Lead string }
-	tr := must("topic new", "topic", "new", "agy lead", "--json")
-	tr.JSON(t, &topic)
+	tr := op2.MustOpJSON(t, &topic, "topic", "new", "agy lead", "--json")
 	if topic.ID == "" || topic.Lead == "" {
 		t.Fatalf("topic new returned no id or lead: %s", tr.Stdout)
 	}
 	t.Cleanup(func() { op2.Op(t, "topic", "done", topic.ID) })
-	var psDoc struct {
-		Sessions []struct {
-			Name, Tool string
-			LeadOf     string `json:"lead_of"`
-		}
-	}
-	ps := must("ps", "ps", "local", "--json")
-	ps.JSON(t, &psDoc)
-	for _, s := range psDoc.Sessions {
+	for _, s := range op2.PsRows(t, "local") {
 		if s.Name == topic.Lead || "local/"+s.Name == topic.Lead {
 			if s.Tool != "agy" || s.LeadOf != topic.ID {
 				t.Fatalf("lead %s: tool %q lead_of %q, want agy %q", topic.Lead, s.Tool, s.LeadOf, topic.ID)
@@ -201,5 +153,5 @@ func chiefAgy(t *testing.T, op2 *fx.Node) {
 			return
 		}
 	}
-	t.Fatalf("lead session %s not in ps: %s", topic.Lead, ps.Stdout)
+	t.Fatalf("lead session %s not in ps", topic.Lead)
 }

@@ -81,11 +81,7 @@ func (claude) TrustDir(dir string) error {
 	if doc["projects"], err = json.Marshal(projects); err != nil {
 		return err
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicfile.Write(path, append(out, '\n'), mode)
+	return atomicfile.WriteJSONIndent(path, doc, mode)
 }
 
 // trustKeys is dir, plus its resolved path when that differs; the harness keys trust by real path.

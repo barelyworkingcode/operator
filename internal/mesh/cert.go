@@ -49,6 +49,16 @@ func (s *Service) Config() (*tls.Config, error) {
 	return c.TLSConfig()
 }
 
+// Device is this node's name on the running tailnet.
+func (s *Service) Device() (string, error) {
+	if _, err := s.current(); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.self.Device, nil
+}
+
 func (s *Service) Listen(port uint16) (net.Listener, error) {
 	tn, err := s.current()
 	if err != nil {
@@ -76,20 +86,6 @@ func (s *Service) Prewarm(ctx context.Context) error {
 		return peernet.ErrNoHTTPS
 	}
 	return c.PrewarmCert(ctx)
-}
-
-// Plain is the node's name on the running network when that network needs no TLS (peernet.Plain), else false.
-func (s *Service) Plain() (string, bool) {
-	tn, err := s.current()
-	if err != nil {
-		return "", false
-	}
-	if p, ok := tn.(peernet.Plain); ok {
-		if name := p.PlainName(); name != "" {
-			return name, true
-		}
-	}
-	return "", false
 }
 
 // OnReady registers fn to run each time the tailnet comes up, on the join's goroutine.

@@ -12,8 +12,8 @@ import (
 // PeerStamp is a hash of the op- peers' device, address and online flag, read from the tailnet's local status.
 // It dials no peer. It is "" when the node is not on a tailnet.
 func (s *Service) PeerStamp(ctx context.Context) (string, error) {
-	tn, ok := s.readyTailnet(ctx)
-	if !ok {
+	_, _, tn, err := s.upTailnet(ctx)
+	if err != nil {
 		return "", nil
 	}
 	list, err := tn.Peers(ctx)

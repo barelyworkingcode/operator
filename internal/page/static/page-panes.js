@@ -2,8 +2,8 @@
 // ---------- splitters ----------
 const SIZES_KEY = "op-page-sizes";
 function sizeKey(t){ return t.id+"|"+leafList(t).map(p=>p.id).sort().join("|"); }
-function loadSizes(){ try{ const v=JSON.parse(localStorage.getItem(SIZES_KEY)); return v && typeof v==="object" && !Array.isArray(v) ? v : {}; }catch(e){ return {}; } }
-function storeSizes(m){ try{ localStorage.setItem(SIZES_KEY,JSON.stringify(m)); }catch(e){} }
+function loadSizes(){ const v=lsGet(SIZES_KEY); return v && typeof v==="object" && !Array.isArray(v) ? v : {}; }
+function storeSizes(m){ lsSet(SIZES_KEY,m); }
 function ratioFlex(r){ return (r*1000)+" 1 0"; }
 function applyRatios(t){
   const m=loadSizes();
@@ -113,21 +113,11 @@ function gutterDown(ev){
   ev.preventDefault();
   const g=ev.currentTarget, d=grab(g), ax=d.ax, start=ax===0 ? ev.clientX : ev.clientY;
   g.focus();
-  g.setPointerCapture(ev.pointerId);
-  gutterHeld=g;
   g.classList.add("drag"); document.body.classList.add("gutterdrag");
-  let moved=false, done=false;
-  const move=e=>{ const delta=(ax===0 ? e.clientX : e.clientY)-start; if(delta) moved=true; shift(d, delta); };
-  const up=()=>{
-    if(done) return;
-    done=true;
-    ["pointermove","pointerup","pointercancel","lostpointercapture"].forEach(n=>g.removeEventListener(n, n==="pointermove" ? move : up));
-    g.classList.remove("drag"); document.body.classList.remove("gutterdrag");
-    if(gutterHeld===g) gutterHeld=null;
-    if(moved && g.isConnected) endMove(d); else OpTerminal.refit();
-    flushDeferred();
-  };
-  g.addEventListener("pointermove",move); g.addEventListener("pointerup",up); g.addEventListener("pointercancel",up); g.addEventListener("lostpointercapture",up);
+  let moved=false;
+  captureDrag(g,ev.pointerId,
+    e=>{ const delta=(ax===0 ? e.clientX : e.clientY)-start; if(delta) moved=true; shift(d, delta); },
+    ()=>{ g.classList.remove("drag"); document.body.classList.remove("gutterdrag"); if(moved && g.isConnected) endMove(d); else OpTerminal.refit(); });
 }
 function gutterKey(ev){
   const dir = ev.key==="ArrowLeft"||ev.key==="ArrowUp" ? -1 : ev.key==="ArrowRight"||ev.key==="ArrowDown" ? 1 : 0;
@@ -153,7 +143,7 @@ function compact(root){
     const r=pe.getBoundingClientRect();
     if(r.width<MIN.pane[0] || r.height<MIN.pane[1]){
       const hadFocus=document.activeElement===pe.querySelector(":scope > .phead");
-      const t=tileFor(pe); t.style.flex=""; pe.replaceWith(t); modeObs.observe(t);
+      const t=tileFor(pe); t.style.flex=pe.style.flex; pe.replaceWith(t); modeObs.observe(t);
       if(hadFocus) t.focus();
     }
   });
@@ -199,9 +189,9 @@ function fillTile(t,src){
     needs = st==="needs-you";
   } else {
     const k=src.dataset.kind, g=statusNums();
-    h = k==="status"
-      ? `<span class="dots"><span class="light lg needs-you"></span><span class="light lg stalled"></span></span><span class="tname">Status</span><span class="tsub">${g?`${g.c["needs-you"]} need you · ${g.c.stalled} stalled`:"waiting for the node"}</span>`
-      : `<span class="tname">${k==="nodes"?"Nodes":k==="nochief"?"Chief":k==="mockup"?esc(label({kind:"mockup",mid:src.dataset.id.slice(9)})):"…"}</span><span class="tsub">${NODES.filter(n=>n.online).length} online</span>`;
+    h = k==="nodes"
+      ? `<span class="dots"><span class="light lg needs-you"></span><span class="light lg stalled"></span></span><span class="tname">Overview</span><span class="tsub">${g?`${g.c["needs-you"]} need you · ${g.c.stalled} stalled`:"waiting for the node"}</span>`
+      : `<span class="tname">${k==="nochief"?"Chief":k==="mockup"?esc(label({kind:"mockup",mid:src.dataset.id.slice(9)})):"…"}</span><span class="tsub">${NODES.filter(n=>n.online).length} online</span>`;
     sig=h;
   }
   // the age span is ticked in place by the clock, so a session tile compares its data, not its text
@@ -251,7 +241,7 @@ function patchStatus(b){
   if(!box){
     box=el("div","stats");
     vals.forEach(([l,n,cls])=>box.appendChild(el("div","stat",`<div class="n">${n}</div><div class="l">${cls?`<span class="light ${cls}"></span>`:""}${l}</div>`)));
-    b.prepend(box);
+    b.appendChild(box);
   }
   vals.forEach(([l,n],i)=>setText(box.children[i].firstChild,String(n)));
   patchNeedsYou(b,box);
@@ -263,6 +253,13 @@ function clearEndedBtn(n){
 }
 function setClearEnded(cb,n){ setText(cb,"Clear ended ("+n+")"); if(cb.disabled!==clearing) cb.disabled=clearing; return cb; }
 function syncClearEnded(w,n){ const cb=[...w.children].find(c=>c._k==="clear"); if(cb) setClearEnded(cb,n); }
+function treeCaret(cls,label,open,key){
+  const b=el("button",cls); b.type="button"; b.dataset.act="tree-toggle";
+  b.setAttribute("aria-expanded",String(open));
+  b.setAttribute("aria-label",(open?"Fold ":"Expand ")+label);
+  b.addEventListener("click",()=>treeToggle(key));
+  return b;
+}
 // nest is {nested, mark, kids, folded}: nested under its host, the top-level mark of an orphan, and the fold caret of a host with nested nodes
 function nodeRow(n,down,nest){
   nest=nest||{};
@@ -273,12 +270,7 @@ function nodeRow(n,down,nest){
   plus.disabled=!n.online||down;
   plus.addEventListener("click",()=>openPicker(n.name));
   row.append(plus);
-  if(nest.kids){
-    const caret=el("button","tcaret"); caret.type="button"; caret.dataset.act="tree-toggle"; caret.setAttribute("aria-expanded",String(!nest.folded));
-    caret.setAttribute("aria-label",(nest.folded?"Expand ":"Fold ")+n.name);
-    caret.addEventListener("click",()=>treeToggle("flip:node-"+n.name));
-    row.prepend(caret);
-  }
+  if(nest.kids) row.prepend(treeCaret("tcaret",n.name,!nest.folded,"flip:node-"+n.name));
   return row;
 }
 function sessRow(s,chief){
@@ -291,8 +283,13 @@ function sessRow(s,chief){
   return swipeRow(s,r,s.id===chief);
 }
 function patchNodes(b){
+  let st=b.querySelector(':scope > .ovsec[data-part="status"]');
+  if(!st){ st=el("div","ovsec"); st.dataset.part="status"; st.appendChild(el("div","slabel","Status")); b.prepend(st); }
+  patchStatus(st);
+  let nl=b.querySelector(":scope > .slabel.ovdiv");
+  if(!nl){ nl=el("div","slabel ovdiv","Nodes"); st.after(nl); }
   let w=b.querySelector(":scope > .nodes");
-  if(!w){ w=el("div","nodes"); b.prepend(w); }
+  if(!w){ w=el("div","nodes"); w.dataset.part="nodes"; nl.after(w); }
   patchTreeHead(b,w);
   if(hasChief() && treeMode()==="topic") return patchTopicTree(b);
   if(hasChief() && treeMode()==="goals") return patchGoalsView(b);
@@ -332,9 +329,7 @@ function patchNodes(b){
   const rf=refusedPart(); if(rf) want.push({key:"refused",sig:rf.outerHTML,make:()=>rf});
   syncKeyed(w,want);
   syncClearEnded(w,ended.length);
-// ---------- nodes-needs-hook: Needs you above either Nodes grouping ----------
   patchNeedsSection(b,topicTree());
-// ---------- overview: the Status and Nodes panes ----------
   patchUsage(b,w);
 }
 // the Usage part sits under the list; a new reading replaces that part alone
@@ -352,15 +347,12 @@ function patchNoChief(b){
   if(!note){ note=el("div","empty-note"); b.appendChild(note); }
   if(note._h!==html){ note.innerHTML=html; note._h=html; }
 }
-const INPLACE=new Set(["status","nodes","nochief"]);
+const INPLACE=new Set(["nodes","nochief"]);
 // patchBody puts the current data into body b of an overview pane of this kind
 function patchBody(kind,b){
-  if(kind==="status") patchStatus(b);
-  else if(kind==="nodes") patchNodes(b);
+  if(kind==="nodes") patchNodes(b);
   else if(kind==="nochief") patchNoChief(b);
 }
-function statusBody(b){ patchStatus(b); }
-function nodesBody(b){ patchNodes(b); }
 // The Nodes pane owns the Refused timer: it asks for a new list when the copy is over REFUSED_MS old, and the answer
 // reaches the pane and the Status strip through the "refused" and "needs" topics.
 function startRefusedTimer(o){
@@ -374,7 +366,11 @@ function startRefusedTimer(o){
 // takes only `disabled`, `placeholder` and `data-off`, so focus, caret, selection and typed text stay. Every listener reads
 // the session with sessOf at event time. The log and the question card are rebuilt as before until the log batch.
 function termGuard(s){
-  if(termOn.has(s.id) && (s.gone || isEnded(s) || isDown(s.node))){ termOn.delete(s.id); OpTerminal.drop(s.id); publish("ui:"+s.id); } // a return is not a silent hand-off to the pty
+  if(!s.stub && s.state!=="starting" && !termSeen.has(s.id)){
+    termSeen.add(s.id);
+    if(!s.terminal && s.state==="attached" && s.reason==="ready" && !s.gone && !isDown(s.node)) termSet(s.id,true);
+  }
+  if(termOn.has(s.id) && (s.gone || isEnded(s) || isDown(s.node))){ termSet(s.id,false); OpTerminal.drop(s.id); publish("ui:"+s.id); } // a return is not a silent hand-off to the pty
 }
 function chatCtx(s){
   termGuard(s);
@@ -421,7 +417,7 @@ function chatBody(b,s,x){
     P.comp=buildCompose(s,x); c.appendChild(P.comp);
     syncKeyed(c,noteWant(s),P.comp);
   }
-  OpThreads.mount(c,s,x);
+  OpThreads.sync(c,s,x);
   b.appendChild(c);
 }
 // The log's keyed parts: an entry is m:<n>, a fold run r:<first n>:<trailing-busy>, a pending message p:<key>.
@@ -648,10 +644,10 @@ function patchChat(o,s,x,mode){
     return;
   }
   patchQbar(P,s,x);
-  const switched=OpThreads.patch(o,s,x);
+  OpThreads.sync(P.c,s,x);
   if(P.comp){ patchCompose(P.comp,s,x); syncKeyed(P.c,noteWant(s),P.comp); }
   // a ui write touches the log only for the answer box; a data write reconciles it
-  if(mode!=="ui" || switched) reconcileLog(o,s,x);
+  if(mode!=="ui") reconcileLog(o,s,x);
 }
 // swapBody changes the view inside the pane's body. The chat view's parts (log, message box) are kept, detached, while the
 // Terminal view shows, and come back as the same elements; the log's scroll is put back and the log reconciles with what
@@ -673,18 +669,15 @@ function swapBody(o,b,s,x){
 function updateSession(o,mode){
   const p=o.p, e=o.el, s=sessOf(p.sid), x=chatCtx(s), view=chatView(s,x), hform=x.narrow+"|"+!!p.chief;
   if(!o.built || o.hform!==hform || !o.parts){
-    const n=pane(p);
-    for(const k of Object.keys(e.dataset)) delete e.dataset[k];
-    for(const k of Object.keys(n.dataset)) e.dataset[k]=n.dataset[k];
-    e.replaceChildren(...n.childNodes);
-    o.parts=n._body._parts; o.hform=hform; o.built=true; o.chatParts=null;
+    const n=replacePaneEl(o);
+    o.parts=n._body._parts; o.hform=hform; o.chatParts=null;
     focusRename(n._head);
   } else {
     const h=e.querySelector(":scope > .phead"), b=e.querySelector(":scope > .pbody");
     syncHead(h,p,s,x);
     if(o.parts.view!==view){
       swapBody(o,b,s,x);
-      if(s.terminal || termOn.has(s.id)){ e.dataset.terminal="1"; shown.add(p.sid); } else delete e.dataset.terminal;
+      if(s.terminal || x.asTerm){ e.dataset.terminal="1"; shown.add(p.sid); } else delete e.dataset.terminal;
     } else patchChat(o,s,x,mode);
   }
   if(zoom===o.id && o.crumbL!==label(p)){ o.crumbL=label(p); refreshCrumbs(); }
@@ -698,10 +691,14 @@ function updateSession(o,mode){
 const FOLD_KEY = "op-page-fold", FOLD_KINDS = ["inbound","summary","reminder","echo","notice"];
 const ECHO_TAGS = ["<bash-input>","<bash-stdout>","<bash-stderr>","<local-command-stdout>","<local-command-stderr>","<local-command-caveat>"];
 function foldStart(){
-  try{
-    const v=JSON.parse(localStorage.getItem(FOLD_KEY)), a=v && Array.isArray(v.expand) ? v.expand : [];
-    return a.includes("all") ? new Set(FOLD_KINDS) : new Set(a.filter(k=>FOLD_KINDS.includes(k)));
-  }catch(e){ return new Set(); }
+  const v=lsGet(FOLD_KEY), a=v && Array.isArray(v.expand) ? v.expand : [];
+  return a.includes("all") ? new Set(FOLD_KINDS) : new Set(a.filter(k=>FOLD_KINDS.includes(k)));
+}
+function toggleSet(set,key){ if(set.delete(key)) return false; set.add(key); return true; }
+function wireDisclosure(btn,set,key,render,flip){
+  const paint=()=>{ const on=!!flip!==set.has(key); btn.setAttribute("aria-expanded",on?"true":"false"); render(on); };
+  btn.addEventListener("click",()=>{ toggleSet(set,key); paint(); });
+  paint();
 }
 function foldKind(m,s){
   if(m.kind!=="user") return "";
@@ -730,15 +727,8 @@ function foldedEntry(m,s,kind){
   b.textContent=who+first;
   b.title=first;
   const body=el("div","feedbody");
-  const start=foldStart().has(kind);
-  const paint=()=>{
-    const on=start!==feedFlipped.has(key);
-    b.setAttribute("aria-expanded",on?"true":"false");
-    body.replaceChildren();
-    if(on) body.appendChild(entryFull(m,s,true));
-  };
-  b.addEventListener("click",()=>{ if(!feedFlipped.delete(key)) feedFlipped.add(key); paint(); });
-  paint(); w.append(b,body);
+  wireDisclosure(b,feedFlipped,key,on=>{ body.replaceChildren(); if(on) body.appendChild(entryFull(m,s,true)); },foldStart().has(kind));
+  w.append(b,body);
   return w;
 }
 function entry(m,s){
@@ -773,9 +763,9 @@ function entryFull(m,s,raw){
     d.innerHTML=`<div class="who">${esc(who)}${msgTime(m.at)}</div><div>${esc(whole ? m.raw : m.text)}</div>`;
     if(m.raw && !raw){
       const key=s.id+":"+m.n, tb=el("button","rawtoggle","&lt;/&gt;"); tb.type="button"; tb.title="Show the whole block, tags included";
-      const txt=d.lastChild, paint=()=>{ const on=rawOpen.has(key); tb.setAttribute("aria-expanded",on?"true":"false"); txt.textContent=on?m.raw:m.text; linkRefs(txt,issueRepo(m,s)); };
-      tb.addEventListener("click",()=>{ if(!rawOpen.delete(key)) rawOpen.add(key); paint(); });
-      paint(); d.firstChild.appendChild(tb);
+      const txt=d.lastChild;
+      wireDisclosure(tb,rawOpen,key,on=>{ txt.textContent=on?m.raw:m.text; linkRefs(txt,issueRepo(m,s)); });
+      d.firstChild.appendChild(tb);
     } else linkRefs(d.lastChild,issueRepo(m,s));
   } else {
     const wh=el("div","who",esc(who)+msgTime(m.at));
@@ -876,10 +866,7 @@ function agentText(m,s,who){
     const b=el("button","srcbtn"); b.type="button";
     const label=()=>{ const on=srcOn.has(key); b.textContent=on?"Formatted":"Source"; b.setAttribute("aria-pressed",on?"true":"false"); };
     label();
-    b.addEventListener("click",()=>{
-      if(srcOn.has(key)) srcOn.delete(key); else srcOn.add(key);
-      show(srcOn.has(key)); label();
-    });
+    b.addEventListener("click",()=>{ show(toggleSet(srcOn,key)); label(); });
     who.appendChild(b);
     root.addEventListener("click",ev=>{ const d=root.closest(".msg"); if(d && isNarrow() && !ev.target.closest("a,button,.tablewrap") && !getSelection().toString()) d.toggleAttribute("data-tap"); });
   }
@@ -1111,10 +1098,7 @@ function patchSubagent(root,m,s,depth,kids){
       const wrap=el("div","subraw-wrap"), btn=el("button","subraw","Prompt & raw result"), det=el("div","calldetail");
       btn.type="button";
       wrap._raw={btn,det};
-      btn.addEventListener("click",()=>{
-        if(subagentRaw.has(key)) subagentRaw.delete(key); else subagentRaw.add(key);
-        patchSubRaw(wrap,st.m,sessOf(st.s.id),key);
-      });
+      btn.addEventListener("click",()=>{ toggleSet(subagentRaw,key); patchSubRaw(wrap,st.m,sessOf(st.s.id),key); });
       wrap.append(btn,det);
       patchSubRaw(wrap,m,s,key);
       return wrap;
@@ -1134,10 +1118,7 @@ function foldNode(it,s){
   const row=el("button","foldrow"); row.type="button";
   const list=el("div","foldlist");
   w._fold={key,row,list,it,s};
-  row.addEventListener("click",()=>{
-    if(foldOpen.has(key)) foldOpen.delete(key); else foldOpen.add(key);
-    patchFoldNode(w,w._fold.it,sessOf(w._fold.s.id));
-  });
+  row.addEventListener("click",()=>{ toggleSet(foldOpen,key); patchFoldNode(w,w._fold.it,sessOf(w._fold.s.id)); });
   w.append(row,list);
   patchFoldNode(w,it,s);
   return w;
@@ -1163,11 +1144,10 @@ function patchFoldNode(w,it,s){
 const skillOpen = new Set();   // "<session>:<n>" while a skill row is expanded
 function skillRow(m,s){
   const key=s.id+":"+m.n, w=el("div","skillwrap"); w.dataset.n=m.n;
-  const b=el("button","foldrow skillrow"); b.type="button"; b.textContent="skill · "+(m.tool||"skill");
+  const b=mk("button","foldrow skillrow","skill · "+(m.tool||"skill")); b.type="button";
   const body=el("pre","skilltext");
-  const paint=()=>{ const on=skillOpen.has(key); b.setAttribute("aria-expanded",on?"true":"false"); body.hidden=!on; body.textContent=on?m.text:""; };
-  b.addEventListener("click",()=>{ if(skillOpen.has(key)) skillOpen.delete(key); else skillOpen.add(key); paint(); });
-  paint(); w.append(b,body);
+  wireDisclosure(b,skillOpen,key,on=>{ body.hidden=!on; body.textContent=on?m.text:""; });
+  w.append(b,body);
   return w;
 }
 
@@ -1180,21 +1160,17 @@ function callLine(m,s){
   b.textContent=(m.text||m.tool||"tool")+(nk?" · "+nk+(nk===1?" call":" calls"):"");
   b.title=m.text||"";
   const body=el("div","calldetail");
-  const paint=()=>{
-    const on=callOpen.has(key);
-    b.setAttribute("aria-expanded",on?"true":"false");
+  w.appendChild(b);
+  if(m.result){ const r=mk("div","callresult"+(m.resultFailed?" failed":""),m.result); w.appendChild(r); }
+  w.appendChild(body);
+  const a=m.assets ? assetsBox(m.assets,s) : null; if(a) w.appendChild(a);
+  wireDisclosure(b,callOpen,key,on=>{
     body.replaceChildren();
     if(!on) return;
     kids.forEach(k=>body.appendChild(k.kind==="tool" ? callLine(k,s) : entry(k,s)));
     const own=el("div","callown"); body.appendChild(own);
     showCall(own,m,sessOf(s.id),key);
-  };
-  b.addEventListener("click",()=>{ if(callOpen.has(key)) callOpen.delete(key); else callOpen.add(key); paint(); });
-  w.appendChild(b);
-  if(m.result){ const r=el("div","callresult"+(m.resultFailed?" failed":"")); r.textContent=m.result; w.appendChild(r); }
-  w.appendChild(body);
-  const a=m.assets ? assetsBox(m.assets,s) : null; if(a) w.appendChild(a);
-  paint();
+  });
   return w;
 }
 function showCall(box,m,s,key){
@@ -1221,9 +1197,18 @@ function callDetail(box,r){
 
 // ---------- termtoggle: the Chat | Terminal toggle of a chat session ----------
 // Terminal asks the node to attach the session as a follower, which moves it to its tool's terminal; Chat leaves
-// the stream, and the node moves it back to its headless harness. The choice is per pane and lives in memory only.
-const termOn = new Set();  // ids of the chat sessions showing their Terminal view
-function termViewOn(s,down,ended,gone){ return termOn.has(s.id) && !gone && !ended && !down; }
+// the stream, and the node moves it back to its headless harness. The choice is per session and kept
+// in this browser across reloads; a saved id attaches only once ps reports the session (a stub has no socket yet).
+const TERM_KEY = "op-page-term";
+const termOn = new Set((v=>Array.isArray(v) ? v.filter(x=>typeof x==="string" && /^[^/]+\/[^/]+$/.test(x)) : [])(lsGet(TERM_KEY))); // ids of the chat sessions showing their Terminal view
+const termSeen = new Set(); // ids whose first non-stub, non-starting state was observed
+function termSet(id,on){
+  if(termOn.has(id)===on) return false;
+  if(on) termOn.add(id); else termOn.delete(id);
+  lsSet(TERM_KEY,termOn.size ? [...termOn] : null);
+  return true;
+}
+function termViewOn(s,down,ended,gone){ return termOn.has(s.id) && !s.stub && !gone && !ended && !down; }
 function termWhyNot(s,down,ended,gone){
   if(gone) return "This session is gone.";
   if(down) return "The node is unreachable.";
@@ -1238,8 +1223,8 @@ function viewToggle(s,asTerm,down,ended,gone){
   chat.setAttribute("aria-pressed",asTerm?"false":"true"); tm.setAttribute("aria-pressed",asTerm?"true":"false");
   const why=termWhyNot(s,down,ended,gone);
   if(why && !asTerm){ tm.disabled=true; tm.title=why; }
-  chat.addEventListener("click",()=>{ if(!termOn.delete(s.id)) return; OpTerminal.drop(s.id); publish("ui:"+s.id); });
-  tm.addEventListener("click",()=>{ if(termOn.has(s.id)) return; termOn.add(s.id); publish("ui:"+s.id); });
+  chat.addEventListener("click",()=>{ if(!termSet(s.id,false)) return; OpTerminal.drop(s.id); publish("ui:"+s.id); });
+  tm.addEventListener("click",()=>{ if(termSet(s.id,true)) publish("ui:"+s.id); });
   seg.append(chat,tm);
   return seg;
 }
@@ -1344,10 +1329,13 @@ function thrUnread(st,m,key){
 }
 const OpThreads = {
   live(s){ return !!s && s.id===chiefId(); },
-  mount(c,s,x){ phoneChrome(c,s,x); },
-  patch(o,s,x){
-    const c=o.parts && o.parts.c;
-    return c ? phoneChrome(c,s,x) : false;
+  sync(c,s,x){
+    if(!c) return;
+    if(s.id!==chiefId()){ directSync(c,s,x); return; }
+    if(hasChief()){ topWatch(); if(TOP.sig!==topSig()) TOP.refresh(); TOP.backstop(); }
+    topicsMark(c,topModel(s));
+    const comp=x.narrow && c.querySelector(":scope > form.compose");
+    const to=comp && comp.querySelector(":scope > .composeto"); if(to) to.remove();
   },
   sent(s,text){
     if(!OpThreads.live(s)) return;
@@ -1358,30 +1346,18 @@ const OpThreads = {
 
 // ---------- threads-phone: the direct-message label ----------
 // A phone card other than the chief's names who the message goes to, and says what the chief will not see.
-function phoneDirect(s){ const cid=chiefId(); return isNarrow() && !!cid && s.id!==cid; }
-function directLabel(s){ return phoneDirect(s) ? "Direct to "+thrLabel(s.id) : null; }
-function directNote(s){ return phoneDirect(s) ? "The chief does not see direct messages unless "+thrLabel(s.id)+" reports them." : null; }
-// the agent card's composer names who the message goes to, and says what the chief will not see
 function directSync(c,s,x){
   const comp=c.querySelector(":scope > form.compose"); if(!comp) return;
   const to=comp.querySelector(":scope > .composeto"), note=comp.querySelector(":scope > .directnote");
-  const label=directLabel(s), text=directNote(s);
-  if(!label){ if(note) note.remove(); if(to && s.id!==chiefId() && x.narrow) to.remove(); return; }
+  const cid=chiefId(), show=isNarrow() && !!cid && s.id!==cid;
+  if(!show){ if(note) note.remove(); if(to && s.id!==cid && x.narrow) to.remove(); return; }
+  const who=thrLabel(s.id);
   let t=to;
   if(!t){ t=el("div","composeto"); comp.insertBefore(t,comp.querySelector(":scope > .imgerr")||comp.firstChild); }
-  setText(t,label);
+  setText(t,"Direct to "+who);
   let n=note;
   if(!n){ n=el("div","directnote"); t.after(n); }
-  setText(n,text);
-}
-// phoneChrome keeps the topic hook of the chief card and the direct label of any other card. It returns false: no view change empties the log.
-function phoneChrome(c,s,x){
-  if(s.id!==chiefId()){ directSync(c,s,x); return false; }
-  topicsTick(c,s);
-  topicsMark(c,topModel(s));
-  const comp=c.querySelector(":scope > form.compose");
-  if(x.narrow && comp){ const to=comp.querySelector(":scope > .composeto"); if(to) to.remove(); }
-  return false;
+  setText(n,"The chief does not see direct messages unless "+who+" reports them.");
 }
 
 // ---------- threads-re: the reply hint ----------
@@ -1390,8 +1366,42 @@ function reOf(m){ return (!m.role || m.role==="operator") && typeof m.re==="stri
 
 // ---------- threads-topics: the rail keyed by topic ----------
 // Topic records drive the tree. Session windows keep their own transcripts; the aggregate log is retained for closed history.
-const TOPIC_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{6}|[0-9a-f]{32})$/;
-const TOP = {ls:[], logs:{}, ready:false, busy:false, again:false, sig:"", rev:0, timer:0, subs:new Set()};
+const TOPIC_ID = /^(?:[0-9a-f]{8}-(?:[0-9a-f]{6}|[0-9a-f]{32})|[a-z0-9][a-z0-9-]{0,40}-[1-9][0-9]{0,8})$/;
+function makePoller(init,{can,sig,load,onDone,pollWhen,retryUnready}){
+  const st=Object.assign({ready:false,busy:false,again:false,sig:"",timer:0},init);
+  async function refresh(){
+    if(can && !can()) return;
+    if(st.busy){ st.again=true; return; }
+    st.busy=true; st.sig=sig();
+    let ok=false;
+    try{ await load(st); ok=true; }catch(e){}
+    st.busy=false;
+    if(ok) st.ready=true;
+    if(onDone) onDone(st);
+    if(st.again){ st.again=false; refresh(); }
+  }
+  function tick(){
+    if(can && !can()) return;
+    if((retryUnready && !st.ready && !st.busy) || st.sig!==sig()) refresh();
+    backstop();
+  }
+  function backstop(){ if(!st.timer) st.timer=setInterval(()=>{ if(pollWhen()) refresh(); },10000); }
+  st.refresh=refresh; st.tick=tick; st.backstop=backstop;
+  return st;
+}
+const TOP = makePoller({ls:[], logs:{}, rev:0, subs:new Set()}, {
+  can: ()=>!!chiefId() || Object.values(S).some(s=>!s.project && (s.topic||s.lead_of)),
+  sig: topSig,
+  load: async st=>{
+    const r=await call(LOCAL,"topic.ls",{});
+    st.ls=r && Array.isArray(r.topics) ? r.topics : [];
+    const keys=[...st.ls.map(x=>x.id),"general"];
+    if(chiefId()) for(const k of keys){ try{ await topLog(k); }catch(e){ /* a topic with no log yet reads as empty */ } }
+  },
+  onDone: st=>{ st.rev++; wanted().forEach(id=>publish("tx:"+id)); },
+  pollWhen: ()=>!!document.querySelector('.chat[data-topics="1"], .nodes[data-tree="topic"], .topichead'),
+});
+const topRefresh=()=>TOP.refresh(), topBackstop=()=>TOP.backstop();
 function hasChief(){ const id=chiefId(); return !!id && !!S[id]; }
 function topicTitle(key){ const r=TOP.ls.find(x=>x.id===key); return r ? (r.title||r.id) : ""; }
 // what the page re-reads topic.ls on: any row's topic, and the chief's last message
@@ -1415,34 +1425,6 @@ async function topLog(key){
     if(ls.length<1000 && !(r && r.more)) return;
   }
 // ---------- threads-topics: the rail keyed by topic ----------
-}
-async function topRefresh(){
-  const cid=chiefId();
-  if(!cid && !Object.values(S).some(s=>!s.project && (s.topic||s.lead_of))) return;
-  if(TOP.busy){ TOP.again=true; return; }
-  TOP.busy=true; TOP.sig=topSig();
-  try{
-    const r=await call(LOCAL,"topic.ls",{});
-    TOP.ls=r && Array.isArray(r.topics) ? r.topics : [];
-    const keys=[...TOP.ls.map(x=>x.id),"general"];
-    if(cid) for(const k of keys){ try{ await topLog(k); }catch(e){ /* a topic with no log yet reads as empty */ } }
-    TOP.ready=true;
-  }catch(e){ /* the next row change or the 10 s backstop asks again */ }
-  TOP.busy=false;
-  TOP.rev++;
-  wanted().forEach(id=>publish("tx:"+id));
-  if(TOP.again){ TOP.again=false; topRefresh(); }
-}
-// topicsTick runs on every patch of the chief card: it starts the watch and the backstop and asks again when the rows changed
-function topicsTick(c,s){
-  if(!hasChief()) return;
-  topWatch();
-  if(TOP.sig!==topSig()) topRefresh();
-  topBackstop();
-}
-// topBackstop starts the 10 s refresh once; it runs while the chief pane, the tree or a topic header is on the page
-function topBackstop(){
-  if(!TOP.timer) TOP.timer=setInterval(()=>{ if(document.querySelector('.chat[data-topics="1"], .nodes[data-tree="topic"], .topichead')) topRefresh(); },10000);
 }
 function topicsMark(c,m){
   if(!hasChief()){ delete c.dataset.topics; delete c.dataset.tready; return; }
@@ -1473,7 +1455,7 @@ function topModel(s){
     burst.push(k); keys.set(e.n,k||"general");
     if(!owner){ const ck=k||"general"; if(!inb.has(ck)) inb.set(ck,[]); inb.get(ck).push(e.n); }
   });
-  const m={keys,inb,act:new Map(),ord:new Map(),sources:[],lastN:es.length?es[es.length-1].n:0,ready:TOP.ready || (!!t && Array.isArray(t.entries) && !(t.err && !es.length))};
+  const m={keys,inb,lastN:es.length?es[es.length-1].n:0,ready:TOP.ready || (!!t && Array.isArray(t.entries) && !(t.err && !es.length))};
   st.model=m; st.mk=mk;
   return m;
 }

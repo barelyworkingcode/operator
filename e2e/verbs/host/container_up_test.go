@@ -17,7 +17,7 @@ var testContainerUpOKGolden string
 
 // TestContainerUpOK stops at the dial of the container's node: the fake engine runs no op, so up's exit is not asserted.
 func TestContainerUpOK(t *testing.T) {
-	// Not parallel: op writes hosts.json with no lock, so two host adds at once lose one.
+	// Not parallel: modifies the shared node's hosts.json.
 	f := fx.Load(t)
 	n := f.Node(0)
 	name := f.Host(t)

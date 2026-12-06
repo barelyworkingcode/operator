@@ -51,12 +51,10 @@ func (*pi) Command(l Launch) (argv, env []string) {
 		argv = append(argv, "--append-system-prompt", l.Instructions)
 	}
 	argv = append(argv, l.Args...)
-	env = append([]string{}, l.Env...)
 	if l.Model != "" && l.LLM == nil {
 		argv = append(argv, "--model", l.Model)
 	}
-	env = append(env, l.ConfigEnv...)
-	env = append(env, l.SecretEnv...)
+	env = joinEnv(l.Env, l.ConfigEnv, l.SecretEnv)
 	if l.ConfigDir != "" {
 		env = slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "PI_CODING_AGENT_DIR=") })
 		env = append(env, "PI_CODING_AGENT_DIR="+l.ConfigDir)
@@ -96,7 +94,7 @@ const piLocalProvider = "optest"
 
 // request encodes one command. Its id is "<type>:<n>", so a response says what it answers without
 // state: a fresh instance reading out.jsonl classifies it the same way.
-func (p *pi) request(typ string, extra map[string]any) []byte {
+func (p *pi) request(typ string, extra map[string]any) (string, []byte) {
 	p.mu.Lock()
 	p.nextID++
 	id := typ + ":" + strconv.Itoa(p.nextID)
@@ -106,35 +104,38 @@ func (p *pi) request(typ string, extra map[string]any) []byte {
 		m[k] = v
 	}
 	b, _ := marshal(m)
-	return b
+	return id, b
 }
 
 func (p *pi) Open(Launch) [][]byte {
-	return [][]byte{p.request("get_state", nil)}
+	_, b := p.request("get_state", nil)
+	return [][]byte{b}
 }
 
 // Interrupt is the abort command; pi answers it with a response and ends the run with agent_settled.
 func (p *pi) Interrupt() [][]byte {
-	return [][]byte{p.request("abort", nil)}
+	_, b := p.request("abort", nil)
+	return [][]byte{b}
+}
+
+func (p *pi) prompt(text string) (string, []byte) {
+	return p.request("prompt", map[string]any{"message": text, "streamingBehavior": "followUp"})
 }
 
 // Message always sets followUp: pi starts a run when idle and joins the run when busy, and one
 // agent_settled ends both.
 func (p *pi) Message(text string) []byte {
-	return p.request("prompt", map[string]any{"message": text, "streamingBehavior": "followUp"})
+	_, b := p.prompt(text)
+	return b
 }
 
 // MessageWithReply is Message with the response to its request id delivered on the returned channel.
 // The caller holds the send serialization, so one slot is enough.
 func (p *pi) MessageWithReply(text string) ([]byte, <-chan PromptReply) {
 	ch := make(chan PromptReply, 1)
-	b := p.Message(text)
-	var m struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(b, &m)
+	id, b := p.prompt(text)
 	p.mu.Lock()
-	p.pending, p.reply = m.ID, ch
+	p.pending, p.reply = id, ch
 	p.mu.Unlock()
 	return b, ch
 }
@@ -212,6 +213,21 @@ func (b piBlock) toolLine() string {
 	return toolLine(block{Name: b.Name, Input: b.Arguments})
 }
 
+func (m piMessage) walkBlocks(onText func(string), onTool func(b piBlock, line string)) {
+	for _, b := range m.blocks() {
+		switch b.Type {
+		case "text":
+			if m.Role != "assistant" || strings.TrimSpace(b.Text) != "" {
+				onText(b.Text)
+			}
+		case "toolCall":
+			if onTool != nil {
+				onTool(b, cutRunes(b.toolLine(), toolCallRunes))
+			}
+		}
+	}
+}
+
 func (p *pi) Parse(line []byte) Record {
 	var in piIn
 	if json.Unmarshal(line, &in) != nil {
@@ -262,11 +278,7 @@ func (p *pi) messageEnd(m piMessage) Record {
 	switch m.Role {
 	case "user":
 		var lines []string
-		for _, b := range m.blocks() {
-			if b.Type == "text" {
-				lines = append(lines, splitLines(b.Text, "> ")...)
-			}
-		}
+		m.walkBlocks(func(t string) { lines = append(lines, splitLines(t, "> ")...) }, nil)
 		if len(lines) == 0 {
 			return Record{Kind: KindOther}
 		}
@@ -274,19 +286,17 @@ func (p *pi) messageEnd(m piMessage) Record {
 	case "assistant":
 		rec := Record{Kind: KindText, Assistant: true, Model: m.Model}
 		var text string
-		for _, b := range m.blocks() {
-			switch b.Type {
-			case "text":
-				if strings.TrimSpace(b.Text) != "" {
-					text = b.Text
-					rec.Lines = append(rec.Lines, splitLines(b.Text, "")...)
-				}
-			case "toolCall":
+		m.walkBlocks(
+			func(t string) {
+				text = t
+				rec.Lines = append(rec.Lines, splitLines(t, "")...)
+			},
+			func(b piBlock, line string) {
 				if b.ID != "" {
-					rec.ToolStarts = append(rec.ToolStarts, ToolCall{ID: b.ID, Line: cutRunes(b.toolLine(), toolCallRunes)})
+					rec.ToolStarts = append(rec.ToolStarts, ToolCall{ID: b.ID, Line: line})
 				}
-			}
-		}
+			},
+		)
 		p.mu.Lock()
 		p.usage.InputTokens += m.Usage.Input
 		p.usage.OutputTokens += m.Usage.Output
@@ -342,24 +352,14 @@ func (*pi) Entries(line []byte) []Entry {
 		switch m.Role {
 		case "user":
 			var out []Entry
-			for _, b := range m.blocks() {
-				if b.Type == "text" {
-					out = append(out, Entry{Kind: "user", Text: b.Text})
-				}
-			}
+			m.walkBlocks(func(t string) { out = append(out, Entry{Kind: "user", Text: t}) }, nil)
 			return out
 		case "assistant":
 			var out []Entry
-			for _, b := range m.blocks() {
-				switch b.Type {
-				case "text":
-					if strings.TrimSpace(b.Text) != "" {
-						out = append(out, Entry{Kind: "assistant", Text: b.Text, Assets: markdownAssets(b.Text)})
-					}
-				case "toolCall":
-					out = append(out, Entry{Kind: "tool", Text: cutRunes(b.toolLine(), toolCallRunes), Tool: b.Name})
-				}
-			}
+			m.walkBlocks(
+				func(t string) { out = append(out, Entry{Kind: "assistant", Text: t, Assets: markdownAssets(t)}) },
+				func(b piBlock, line string) { out = append(out, Entry{Kind: "tool", Text: line, Tool: b.Name}) },
+			)
 			if m.StopReason == "error" && m.ErrorMessage != "" {
 				out = append(out, Entry{Kind: "result", Text: m.ErrorMessage})
 			}

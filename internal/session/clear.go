@@ -41,15 +41,7 @@ func (m *Manager) clear(_ context.Context, req serve.Request) (any, error) {
 		}
 	}
 	st := rec.Status()
-	live := !st.State.Ended()
-	if run != nil {
-		select {
-		case <-run.Done():
-		default:
-			live = true
-		}
-	}
-	if live || leftoverRuns(st) {
+	if isLiveRun(run, st) || leftoverRuns(st) {
 		m.endKill(p.Name)
 		return nil, &protocol.Error{
 			Code:    protocol.CodeSessionRunning,

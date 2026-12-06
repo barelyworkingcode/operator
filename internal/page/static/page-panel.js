@@ -6,7 +6,6 @@
   const DRAG_CLOSE = 64;
   let cur = null; // {el, scrim, opener}
 
-  function mk(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function reduced() { return !!(window.opPrefs && window.opPrefs.reduceMotion()); }
   function animates(e) { return !reduced() && parseFloat(getComputedStyle(e).transitionDuration) > 0; }
 

@@ -51,27 +51,32 @@ type Log struct {
 	n   map[string]int // lines in each file this process has counted
 }
 
-var (
-	logsMu sync.Mutex
-	logs   = map[string]*Log{}
-)
+type dirPool[T any] struct {
+	mu    sync.Mutex
+	items map[string]*T
+	make  func(dir string) *T
+}
 
-// OpenLog gives the logs of a state folder. Every call for one folder returns the same Log, so its one
-// mutex orders every append and the line numbers stay unique.
-func OpenLog(stateDir string) *Log {
+func (p *dirPool[T]) open(stateDir string) *T {
 	abs, err := filepath.Abs(stateDir)
 	if err != nil {
 		abs = stateDir
 	}
-	logsMu.Lock()
-	defer logsMu.Unlock()
-	if l, ok := logs[abs]; ok {
-		return l
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if v, ok := p.items[abs]; ok {
+		return v
 	}
-	l := &Log{dir: filepath.Join(abs, topicsDir), n: map[string]int{}}
-	logs[abs] = l
-	return l
+	v := p.make(filepath.Join(abs, topicsDir))
+	p.items[abs] = v
+	return v
 }
+
+var logs = dirPool[Log]{items: map[string]*Log{}, make: func(dir string) *Log { return &Log{dir: dir, n: map[string]int{}} }}
+
+// OpenLog gives the logs of a state folder. Every call for one folder returns the same Log, so its one
+// mutex orders every append and the line numbers stay unique.
+func OpenLog(stateDir string) *Log { return logs.open(stateDir) }
 
 func (l *Log) valid(id string) bool { return id == GeneralID || ValidID(id) }
 

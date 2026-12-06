@@ -23,9 +23,7 @@ func TestNodeJobsRunMemlogOK(t *testing.T) {
 	path := filepath.Join(n.Home, ".op", "node", "mem.jsonl")
 	run := func() {
 		t.Helper()
-		if r := n.Op(t, "node", "jobs", "run", "memlog"); r.Exit != 0 {
-			t.Fatalf("node jobs run memlog: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, "node", "jobs", "run", "memlog")
 	}
 	read := func() (lines []struct {
 		PID     int    `json:"pid"`
@@ -48,9 +46,7 @@ func TestNodeJobsRunMemlogOK(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("memlog wrote %s while off (stat err %v)", path, err)
 	}
-	if r := n.Op(t, "node", "set", "mem-log", "on"); r.Exit != 0 {
-		t.Fatalf("node set mem-log on: exit %d: %s", r.Exit, r.Stderr)
-	}
+	n.MustOp(t, "node", "set", "mem-log", "on")
 	run()
 	first, _ := read()
 	if len(first) != 1 || first[0].PID <= 0 || first[0].Version == "" || first[0].RSS <= 0 {

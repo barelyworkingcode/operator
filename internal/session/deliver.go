@@ -40,13 +40,30 @@ func (p *proc) Deliver(ctx context.Context, m Message) (Receipt, error) {
 	default:
 	}
 	if !p.rec.queued(m.ID) {
+		if p.a.Caps().SequentialTurns {
+			// drainNext already delivered it from inbox/ while this call waited for sendMu.
+			st := p.rec.Status()
+			p.mu.Unlock()
+			return Receipt{ID: m.ID, ReceivedAt: time.Now().UTC(), Before: st.State, After: st.State, Unanswered: st.Unanswered}, nil
+		}
 		// The switch back delivered it from the inbox while this call waited for sendMu.
 		p.mu.Unlock()
 		return Receipt{}, ErrAttached
 	}
-	before, turns := p.rec.Status().State, p.rec.Status().Turns
+	st := p.rec.Status()
+	before, turns := st.State, st.Turns
+	if p.a.Caps().SequentialTurns && p.inTurn {
+		p.mu.Unlock()
+		return Receipt{ID: m.ID, ReceivedAt: time.Now().UTC(), Before: before, After: before, Unanswered: st.Unanswered}, nil
+	}
 	p.mu.Unlock()
 
+	return p.deliverOne(ctx, m, before, turns)
+}
+
+// deliverOne writes m to stdin, awaits any prompt reply, and records the receipt under p.mu.
+// The caller holds p.sendMu and must not hold p.mu.
+func (p *proc) deliverOne(ctx context.Context, m Message, before State, turns int) (Receipt, error) {
 	cleared, err := p.coldClear(ctx, -1)
 	if err != nil {
 		p.rec.discard(m.ID)
@@ -56,12 +73,21 @@ func (p *proc) Deliver(ctx context.Context, m Message) (Receipt, error) {
 		turns = p.rec.Status().Turns
 	}
 
-	wire, reply, err := p.wire(m)
-	if err != nil {
-		p.rec.discard(m.ID)
-		return Receipt{}, err
+	wire, echo, reply := p.wire(m)
+	if !m.NoTurnNote && m.From.Carrier != noticeCarrier && isChiefRecord(p.rec) {
+		noteChiefInput(p.rec, m.Topic)
+	}
+	if len(echo) > 0 {
+		p.mu.Lock()
+		p.pendingEcho = echo
+		p.mu.Unlock()
 	}
 	if _, err := p.stdin.Write(wire); err != nil {
+		if len(echo) > 0 {
+			p.mu.Lock()
+			p.pendingEcho = nil
+			p.mu.Unlock()
+		}
 		p.rec.discard(m.ID)
 		return Receipt{}, fmt.Errorf("write to the harness of %s: %w", p.rec.Name(), err)
 	}
@@ -72,6 +98,7 @@ func (p *proc) Deliver(ctx context.Context, m Message) (Receipt, error) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.flushEchoLocked()
 	ended := p.rec.Status().State.Ended()
 	if !handled {
 		p.inTurn = !ended
@@ -111,6 +138,80 @@ func (p *proc) Deliver(ctx context.Context, m Message) (Receipt, error) {
 	p.refreshStall()
 	p.syncCold()
 	return receipt, errors.Join(errs...)
+}
+
+// drainNext delivers the oldest waiting inbox message after a sequential turn ends.
+// Launched in a goroutine from afterTurn so the stdout pump never waits on p.sendMu.
+func (p *proc) drainNext() {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+
+	p.mu.Lock()
+	if p.held || p.released || p.stopReason != "" {
+		p.mu.Unlock()
+		return
+	}
+	select {
+	case <-p.exited:
+		p.mu.Unlock()
+		return
+	default:
+	}
+	m, ok, err := p.rec.nextInbox()
+	if err != nil {
+		p.logError("session.inbox", err)
+		p.mu.Unlock()
+		return
+	}
+	if !ok {
+		if p.inTurn {
+			if err := p.settleAfterWrite(); err != nil {
+				p.logError("session.state", err)
+			}
+			p.refreshStall()
+			p.syncCold()
+		}
+		p.mu.Unlock()
+		return
+	}
+	st := p.rec.Status()
+	before, turns := st.State, st.Turns
+	p.mu.Unlock()
+
+	if _, err := p.deliverOne(context.Background(), m, before, turns); err != nil {
+		p.logError("session.send", err)
+	}
+}
+
+// flushEchoLocked appends a staged EchoUser line to out.jsonl once. The caller holds p.mu.
+func (p *proc) flushEchoLocked() {
+	if len(p.pendingEcho) == 0 {
+		return
+	}
+	echo := p.pendingEcho
+	p.pendingEcho = nil
+	if err := p.rec.AppendOut(echo); err != nil {
+		p.logError("session.transcript", err)
+	}
+}
+
+// nextInbox returns the oldest message waiting in inbox/, or false when none waits.
+func (r *Record) nextInbox() (Message, bool, error) {
+	entries, err := os.ReadDir(filepath.Join(r.dir, inboxDir))
+	if err != nil {
+		return Message{}, false, fmt.Errorf("read the inbox of %s: %w", r.meta.Name, err)
+	}
+	for _, de := range entries {
+		if de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+			continue
+		}
+		var m Message
+		if err := readJSON(filepath.Join(r.dir, inboxDir, de.Name()), &m); err != nil {
+			return Message{}, false, fmt.Errorf("read %s from the inbox of %s: %w", de.Name(), r.meta.Name, err)
+		}
+		return m, true, nil
+	}
+	return Message{}, false, nil
 }
 
 // settleAfterWrite applies the rest rule for a turn end that came before the receipt.
@@ -187,27 +288,25 @@ func (r *Record) queued(id string) bool {
 }
 
 // wire is the harness input for m: wrapped text, or the typed line for a raw slash send. A harness
-// that answers a prompt without a turn also gets a channel for that answer.
-func (p *proc) wire(m Message) ([]byte, <-chan adapter.PromptReply, error) {
+// that does not echo user messages also gets the out.jsonl line to append once stdin.Write succeeds.
+// A harness that answers a prompt without a turn also gets a channel for that answer.
+func (p *proc) wire(m Message) ([]byte, []byte, <-chan adapter.PromptReply) {
+	var echo []byte
 	if m.RawSlash {
 		if e, ok := p.a.(adapter.UserEchoer); ok {
-			if err := p.rec.AppendOut(e.EchoUser(m.Text)); err != nil {
-				return nil, nil, fmt.Errorf("record the message for %s: %w", p.rec.Name(), err)
-			}
+			echo = e.EchoUser(m.Text)
 		}
 		if rm, ok := p.a.(adapter.ReplyMessager); ok {
 			b, ch := rm.MessageWithReply(m.Text)
-			return b, ch, nil
+			return b, echo, ch
 		}
-		return p.a.Message(m.Text), nil, nil
+		return p.a.Message(m.Text), echo, nil
 	}
 	wrapped := wrapMessage(m, p.rec.Dir())
 	if e, ok := p.a.(adapter.UserEchoer); ok {
-		if err := p.rec.AppendOut(e.EchoUser(wrapped)); err != nil {
-			return nil, nil, fmt.Errorf("record the message for %s: %w", p.rec.Name(), err)
-		}
+		echo = e.EchoUser(wrapped)
 	}
-	return p.a.Message(wrapped), nil, nil
+	return p.a.Message(wrapped), echo, nil
 }
 
 // awaitReply waits, outside p.mu, for the harness's answer to a raw prompt. Handled is true when the harness

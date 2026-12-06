@@ -4,7 +4,6 @@
 package frontend
 
 import (
-	"encoding/json"
 	"slices"
 	"testing"
 
@@ -14,19 +13,6 @@ import (
 
 // shownJS gives the data-id of the one pane on screen ("" when the overview shows).
 const shownJS = `(() => { const p = [...document.querySelectorAll('#ws .pane[data-id]')].filter((e) => e.isConnected && e.offsetParent !== null); return p.length === 1 ? p[0].dataset.id : p.length ? "many" : ""; })()`
-
-// openCards sets the saved open panes and reloads; the phone then shows each as a card, and a pane only after a tap.
-func openCards(t *testing.T, tab *page.Tab, ids ...string) {
-	t.Helper()
-	open, _ := json.Marshal(ids)
-	key, _ := json.Marshal(string(open))
-	tab.Eval(t, "(localStorage.setItem('op-page-open', "+string(key)+"), true)", new(bool))
-	tab.Reload(t)
-	for _, id := range ids {
-		tab.WaitSel(t, `.card[data-sid="`+id+`"]`)
-	}
-	tab.Settled(t)
-}
 
 // TestDeckSwipe: on the phone three open sessions are a deck, one pane on screen at a time. A horizontal swipe steps to the next and a
 // swipe back returns; the pager's next and previous buttons do the same.
@@ -40,14 +26,14 @@ func TestDeckSwipe(t *testing.T) {
 		}
 		op1 := fx.Load(t).Node(0)
 		s := []string{op1.Session(t), op1.Session(t), op1.Session(t)}
-		host := localHost(t, op1)
+		host := page.LocalHost(t, op1)
 		for i := range s {
 			op1.WaitState(t, s[i], "idle")
 			s[i] = host + "/" + s[i]
 		}
 
 		tab := v.Open(t)
-		openCards(t, tab, s...)
+		tab.OpenPanes(t, s...)
 		if n := tab.Count(t, `.card[data-sid]`); n < 3 {
 			t.Fatalf("overview shows %d cards, want the 3 open sessions", n)
 		}
@@ -114,14 +100,14 @@ func TestDeckClose(t *testing.T) {
 		}
 		op1 := fx.Load(t).Node(0)
 		s := []string{op1.Session(t), op1.Session(t), op1.Session(t)}
-		host := localHost(t, op1)
+		host := page.LocalHost(t, op1)
 		for i := range s {
 			op1.WaitState(t, s[i], "idle")
 			s[i] = host + "/" + s[i]
 		}
 
 		tab := v.Open(t)
-		openCards(t, tab, s...)
+		tab.OpenPanes(t, s...)
 		var ord []string
 		tab.Eval(t, `phoneOrder()`, &ord)
 		if len(ord) != 4 {

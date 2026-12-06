@@ -20,11 +20,7 @@ const xtermKeys = ` .xterm-helper-textarea`
 // screenOf is the terminal session's screen as op peek prints it.
 func screenOf(t *testing.T, node *fx.Node, name string) string {
 	t.Helper()
-	r := node.Op(t, "peek", name, "-n", "200")
-	if r.Exit != 0 {
-		t.Fatalf("peek %s: exit %d: %s%s", name, r.Exit, r.Stdout, r.Stderr)
-	}
-	return r.Stdout
+	return node.MustOp(t, "peek", name, "-n", "200").Stdout
 }
 
 // typeLine types text and Enter into the terminal's key sink, as a keyboard does.
@@ -44,19 +40,14 @@ func TestTerminalInput(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		tool := "ptc-" + v.Name
 		termToolMu.Lock()
-		r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
+		op1.AddTool(t, "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
 		termToolMu.Unlock()
-		if r.Exit != 0 {
-			t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
 		name := fx.Name(t, "tc")
 		t.Cleanup(func() { op1.Op(t, "kill", name) })
-		if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name); r.Exit != 0 {
-			t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name)
 		fx.Eventually(t, 30*time.Second, func() bool { return strings.Contains(screenOf(t, op1, name), "standin-term ready") })
 
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 		screen := pane + ` .term`
 		tab.WaitSel(t, screen+`[data-term="live"]`)
 
@@ -65,7 +56,7 @@ func TestTerminalInput(t *testing.T) {
 			BarHidden bool
 			AutoFocus bool
 		}
-		tab.Eval(t, `(() => { const p = document.querySelector(`+jsq(pane)+`), bar = p.querySelector('.tbar'), ta = p.querySelector('.xterm-helper-textarea');
+		tab.Eval(t, `(() => { const p = document.querySelector(`+page.JS(pane)+`), bar = p.querySelector('.tbar'), ta = p.querySelector('.xterm-helper-textarea');
 			return {Controls: p.querySelectorAll('.take, .release').length, BarHidden: !!(bar && bar.hidden), AutoFocus: !!ta && document.activeElement === ta}; })()`, &st)
 		if st.Controls != 0 || !st.BarHidden || st.AutoFocus {
 			t.Fatalf("live terminal pane: controls=%d barHidden=%v autoFocus=%v, want 0, true, false", st.Controls, st.BarHidden, st.AutoFocus)
@@ -73,49 +64,114 @@ func TestTerminalInput(t *testing.T) {
 
 		typeLine(t, tab, pane, "yes")
 		fx.Eventually(t, 30*time.Second, func() bool { return strings.Contains(screenOf(t, op1, name), "standin-term got: yes") })
+
+		// a plain URL in the output opens in a new tab with noopener when clicked
+		const link = "https://example.com/x"
+		tab.Eval(t, `(() => { window.__opened = []; window.open = (...a) => { window.__opened.push(a); return null; }; return 1; })()`, new(int))
+		typeLine(t, tab, pane, link)
+		tab.Wait(t, `([sel, url]) => [...document.querySelectorAll(sel + ' .xterm-rows > div')].some(r => r.textContent.includes('got: ' + url))`, []string{screen, link})
+		var opened [][]string
+		tab.Eval(t, `(async () => {
+			const row = [...document.querySelectorAll(`+page.JS(screen+" .xterm-rows > div")+`)].find(r => r.textContent.includes(`+page.JS("got: "+link)+`));
+			let at = row.textContent.indexOf("got: ") + 8; const w = document.createTreeWalker(row, NodeFilter.SHOW_TEXT); let n, r = document.createRange();
+			while ((n = w.nextNode()) && at >= n.length) at -= n.length;
+			r.setStart(n, at); r.setEnd(n, at + 1); const b = r.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2;
+			const fire = (type, el) => (el || document.elementFromPoint(x, y)).dispatchEvent(new MouseEvent(type, {bubbles: true, clientX: x, clientY: y, button: 0}));
+			for (let i = 0; i < 50 && !document.querySelector(`+page.JS(screen+" .xterm-cursor-pointer")+`); i++) { fire('mousemove'); await new Promise(r => setTimeout(r, 100)); }
+			fire('mousedown'); fire('mouseup'); fire('click');
+			return window.__opened;
+		})()`, &opened)
+		if len(opened) != 1 || len(opened[0]) != 3 || opened[0][0] != link || opened[0][1] != "_blank" || opened[0][2] != "noopener" {
+			t.Fatalf("click on %s: window.open calls %v, want [[%s _blank noopener]]", link, opened, link)
+		}
 	})
 }
 
-// TestTerminalToggle: a chat session's Terminal button moves its pane to the live terminal view, which attaches the session (op ps counts a
-// viewer and op send queues with exit 12); Chat returns the pane to the chat view and the viewer leaves.
+// TestTerminalToggle: a chat session's Terminal button moves its pane to the live terminal view, attaches the session (op ps counts a viewer,
+// op send queues with exit 12), and persists per session across reload; Chat returns to chat view, clears op-page-term, and the viewer leaves.
 func TestTerminalToggle(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		op1 := fx.Load(t).Node(0)
-		name := op1.Session(t)
+		name, other := op1.Session(t), op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		tab, pane := openPane(t, v, op1, name)
+		op1.WaitState(t, other, "idle")
+		host := page.LocalHost(t, op1)
+		id, otherID := host+"/"+name, host+"/"+other
+		pane, otherPane, card := `.pane[data-sid="`+id+`"]`, `.pane[data-sid="`+otherID+`"]`, `.card[data-sid="`+id+`"] .chead`
+		tab := v.Open(t)
+		tab.OpenPanes(t, id, otherID)
+		if !v.IsTablet() {
+			tab.Tap(t, card)
+			pane = ".pane"
+		}
 		tab.WaitSel(t, pane+` .chat:not(.tchat)`)
+		reopen := func() {
+			t.Helper()
+			tab.Reload(t)
+			if !v.IsTablet() {
+				tab.WaitSel(t, card)
+				tab.Settled(t)
+				tab.Tap(t, card)
+			}
+		}
 
 		// a tablet toggles in the bar; a phone has no bar and toggles from the session menu
 		toTerm, toChat := `.seg[aria-label="View"] button:nth-child(2)`, `.seg[aria-label="View"] button:nth-child(1)`
-		if v.IsTablet() {
-			toTerm, toChat = pane+` `+toTerm, pane+` `+toChat
-		}
-		view := func(sel string) {
+		view := func(tb *page.Tab, p, sel string) {
 			t.Helper()
 			if v.IsTablet() {
-				tab.Tap(t, sel)
+				tb.Tap(t, p+` `+sel)
 				return
 			}
-			tab.Tap(t, pane+` [data-act="pane-menu"]`)
-			tab.Tap(t, `#hmenu [data-act="view"]`)
+			tb.Tap(t, p+` [data-act="pane-menu"]`)
+			tb.Tap(t, `#hmenu [data-act="view"]`)
 		}
-		view(toTerm)
+		view(tab, pane, toTerm)
 		tab.WaitSel(t, pane+` .tchat .term[data-term="live"]`)
 		if v.IsTablet() {
-			tab.WaitSel(t, toTerm+`[aria-pressed="true"]`)
+			tab.WaitSel(t, pane+` `+toTerm+`[aria-pressed="true"]`)
 		}
 		fx.Eventually(t, 30*time.Second, func() bool { return psViewers(t, op1, name) > 0 })
 		if r := op1.Op(t, "send", name, "queued"); r.Exit != 12 {
 			t.Fatalf("op send %s while in Terminal view: exit %d, want 12: %s%s", name, r.Exit, r.Stdout, r.Stderr)
 		}
+		reopen()
+		tab.WaitSel(t, pane+` .tchat .term[data-term="live"]`)
+		if v.IsTablet() {
+			tab.WaitSel(t, pane+` `+toTerm+`[aria-pressed="true"]`)
+			tab.WaitSel(t, otherPane+` .chat:not(.tchat)`)
+		}
+		fx.Eventually(t, 30*time.Second, func() bool { return psViewers(t, op1, name) > 0 })
 
-		view(toChat)
+		view(tab, pane, toChat)
 		tab.WaitSel(t, pane+` .chat:not(.tchat)`)
 		if v.IsTablet() {
-			tab.WaitSel(t, toChat+`[aria-pressed="true"]`)
+			tab.WaitSel(t, pane+` `+toChat+`[aria-pressed="true"]`)
 		}
 		fx.Eventually(t, 30*time.Second, func() bool { return psViewers(t, op1, name) == 0 })
+		var stored *string
+		if tab.Eval(t, `localStorage.getItem("op-page-term")`, &stored); stored != nil {
+			t.Fatalf("op-page-term after Chat: %q, want null", *stored)
+		}
+		reopen()
+		tab.WaitSel(t, pane+` .mark[data-state="idle"]`)
+		tab.WaitSel(t, pane+` .chat:not(.tchat)`)
+
+		tname := fx.Name(t, "ts")
+		t.Cleanup(func() { op1.Op(t, "kill", tname) })
+		op1.MustOp(t, "start", "local", "claude", "--dir", t.TempDir(), "--name", tname, "--terminal")
+		ttab, tpane := v.OpenPane(t, op1, tname)
+		ttab.WaitSel(t, tpane+` .tchat .term[data-term="live"]`)
+		if r := op1.RunPty(t, "attach", tname); r.Exit != 0 {
+			t.Fatalf("attach %s: exit %d: %s", tname, r.Exit, r.Stdout)
+		}
+		fx.Eventually(t, 30*time.Second, func() bool { return psViewers(t, op1, tname) == 1 })
+		// an Enter that submits no line, as on the real tool's start dialog
+		ttab.Press(t, tpane+xtermKeys, "Enter")
+		view(ttab, tpane, toChat)
+		ttab.WaitSel(t, tpane+` .chat:not(.tchat)`)
+		fx.Eventually(t, 30*time.Second, func() bool { return psViewers(t, op1, tname) == 0 })
+		op1.WaitState(t, tname, "idle")
 	})
 }
 
@@ -127,7 +183,7 @@ func psViewers(t *testing.T, node *fx.Node, name string) int {
 			Viewers int    `json:"viewers"`
 		} `json:"sessions"`
 	}
-	node.Op(t, "ps", "local", "--json").JSON(t, &d)
+	node.MustOpJSON(t, &d, "ps", "local", "--json")
 	for _, s := range d.Sessions {
 		if s.Name == name {
 			return s.Viewers

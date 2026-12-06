@@ -23,12 +23,8 @@ func TestAgentShowOK(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agent.md"), []byte("---\nformat: 1\nname: "+name+"\ndescription: Test agent\n---\n# Test agent\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := op1.Op(t, "agent", "show", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("agent show: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct{ Name, Source, Revision string }
-	r.JSON(t, &doc)
+	op1.MustOpJSON(t, &doc, "agent", "show", name, "--json")
 	if doc.Name != name || doc.Source != "custom" || len(doc.Revision) != 64 {
 		t.Fatalf("agent show: %+v, want %s custom with a 64-digit revision", doc, name)
 	}

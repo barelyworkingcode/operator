@@ -1,8 +1,7 @@
-// Package mcp is op mcp add|ls|rm: the node's registry of the MCP servers it runs.
+// Package mcp is op mcp add|ls|rm: the chief's registry of MCP servers, each run by the node it names.
 package mcp
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -32,18 +31,19 @@ func Verb(deps base.Deps) base.Verb {
 	nameArg := base.Arg{Name: "name", Summary: "the MCP's name: a-z, 0-9 and -, up to 41 characters", Required: true}
 	return base.Verb{
 		Name:    "mcp",
-		Summary: "register the MCP servers this node runs",
+		Summary: "register the MCP servers the chief keeps and its nodes run",
 		Usage:   "op mcp <add|ls|rm> ...",
 		Subs: []base.Verb{
 			{
 				Name:    "add",
 				Summary: "register an MCP server and start it",
-				Usage:   "op mcp add <name> [--] <command> [<arg>...] [--json]\nop mcp add <name> --url <url> [--secret <name>[=header:<H>]] [--json]",
+				Usage:   "op mcp add <name> [--node <node>] [--] <command> [<arg>...] [--json]\nop mcp add <name> [--node <node>] --url <url> [--secret <name>[=header:<H>]] [--json]",
 				Args: []base.Arg{
 					nameArg,
 					{Name: "command", Summary: "the program to run, then its arguments; the node keeps them in mcp.json, so put no secret there", Variadic: true},
 				},
 				Flags: []base.Flag{
+					{Name: "--node", Value: "node", Summary: "the node that runs it; the chief keeps the entry and checks every call (default: the chief itself)"},
 					{Name: "--url", Value: "url", Summary: "the HTTP MCP endpoint (HTTPS or loopback HTTP); replaces the command"},
 					{Name: "--secret", Value: "name[=header:<H>]", Summary: "stored secret name for Bearer authentication, or for a custom HTTP header; requires --url"},
 				},
@@ -76,7 +76,7 @@ func Verb(deps base.Deps) base.Verb {
 
 func add(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
-		p := mcp.PutParams{Name: c.Args[0], Command: c.Args[1:]}
+		p := mcp.PutParams{Name: c.Args[0], Command: c.Args[1:], Node: c.Flags["--node"]}
 		const hint = "run: op help mcp add"
 		if url, ok := c.Flags["--url"]; ok {
 			if url == "" {
@@ -91,16 +91,11 @@ func add(deps base.Deps) func(base.Call) (base.Result, error) {
 			}
 			p.Secret, p.SecretHeader = name, header
 		}
-		if err := mcp.Validate(mcp.Entry{Name: p.Name, Command: p.Command, URL: p.URL, Secret: p.Secret, SecretHeader: p.SecretHeader}); err != nil {
+		if err := mcp.Validate(mcp.Entry{Name: p.Name, Command: p.Command, URL: p.URL, Secret: p.Secret, SecretHeader: p.SecretHeader, Node: p.Node}); err != nil {
 			return base.Result{}, base.Usage(hint, "%v", err)
 		}
-		conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
-		if err != nil {
-			return base.Result{}, err
-		}
-		defer conn.Close()
 		var res mcp.PutResult
-		if err := link.AskedCall(conn, "mcp.put", p, &res); err != nil {
+		if err := link.AskedLocal(deps, c, "mcp.put", p, &res); err != nil {
 			return base.Result{}, err
 		}
 		return base.Result{Text: fmt.Sprintf("%s  %s\n", res.MCP.Name, res.MCP.State), Data: added{Node: hosts.Local, MCP: res.MCP}}, nil
@@ -144,6 +139,9 @@ func ls(deps base.Deps) func(base.Call) (base.Result, error) {
 				}
 			} else {
 				b.WriteString(strings.Join(m.Command, " "))
+			}
+			if m.Node != "" {
+				fmt.Fprintf(&b, "  node %s", m.Node)
 			}
 			if m.State == mcp.StateReady {
 				fmt.Fprintf(&b, "  %d tools", len(m.Tools))

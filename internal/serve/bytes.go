@@ -86,26 +86,12 @@ func (b *Bytes) forward() {
 func (s *session) startBytes(info reqInfo, f protocol.Frame, h BytesHandler) {
 	c := s.begin(info, true)
 	b := &Bytes{s: s, c: c, recv: make(chan protocol.Frame, inboxFrames)}
-	req := Request{ID: f.ID, Method: f.Method, Trace: f.Trace, Params: f.Params, Caller: s.caller}
+	req := s.requestOf(f)
 	go b.forward()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		result, err := h(c.ctx, req, b)
-		switch {
-		case err != nil:
-			s.finish(c, errorFrame(c.id, asProtocolError(err)), err)
-			return
-		case result == nil:
-			s.finish(c, protocol.Frame{ID: c.id, Type: protocol.TypeEnd}, nil)
-			return
-		}
-		raw, merr := json.Marshal(result)
-		if merr != nil {
-			perr := &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("encode the result: %v", merr)}
-			s.finish(c, errorFrame(c.id, perr), perr)
-			return
-		}
-		s.finish(c, protocol.Frame{ID: c.id, Type: protocol.TypeResponse, Result: raw}, nil)
+		s.finishResult(c, result, err, true)
 	}()
 }

@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,29 +88,9 @@ func assetLabel(a adapter.Asset, k int) string {
 	if a.Origin == "block" {
 		return "image-" + strconv.Itoa(a.Block)
 	}
-	name := a.Path
-	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
-		name = name[i+1:]
-	}
-	var b strings.Builder
-	runes := 0
-	for _, r := range name {
-		if runes == maxLabelRunes {
-			break
-		}
-		switch {
-		case unicode.IsLetter(r), unicode.IsDigit(r), unicode.IsMark(r), strings.ContainsRune("._ -()+,", r):
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
-		}
-		runes++
-	}
-	label := b.String()
-	if strings.Trim(label, ". ") == "" {
-		return "asset-" + strconv.Itoa(k)
-	}
-	return label
+	return sanitizeLabel(a.Path, maxLabelRunes, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || strings.ContainsRune("._ -()+,", r)
+	}, "asset-"+strconv.Itoa(k))
 }
 
 // assetRefs numbers the assets of a line's entries from 1 in entry order. The ids and the transcript,
@@ -192,14 +173,10 @@ type offLine struct {
 	text []byte
 }
 
-// eachLine calls fn with each whole line of the journal from offset from, and the offset it starts at. The line
-// is valid only during fn. A last line with no newline is not passed; end is the offset after the last whole line.
-func eachLine(path string, from int64, fn func(off int64, line []byte) error) (end int64, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return from, err
-	}
-	defer f.Close()
+// eachReaderLine seeks f to from and calls fn with each whole line (without its trailing '\n')
+// and its starting byte offset. The line slice is valid only during fn. A trailing line with no
+// newline is not passed; end is the offset past the last whole line.
+func eachReaderLine(f io.ReadSeeker, from int64, fn func(off int64, line []byte) error) (end int64, err error) {
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return from, err
 	}
@@ -228,27 +205,24 @@ func eachLine(path string, from int64, fn func(off int64, line []byte) error) (e
 	}
 }
 
-// readLinesAt is readLines from the start of the journal, keeping each line's offset.
-func readLinesAt(path string) ([]offLine, error) {
+// eachLine calls fn with each whole line of path from offset from.
+func eachLine(path string, from int64, fn func(off int64, line []byte) error) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return from, err
 	}
 	defer f.Close()
+	return eachReaderLine(f, from, fn)
+}
+
+// readLinesAt is readLines from the start of the journal, keeping each line's offset.
+func readLinesAt(path string) ([]offLine, error) {
 	var lines []offLine
-	var off int64
-	br := bufio.NewReaderSize(f, 64<<10)
-	for {
-		line, err := br.ReadBytes('\n')
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return lines, nil
-			}
-			return lines, err
-		}
-		lines = append(lines, offLine{off: off, text: line[:len(line)-1]})
-		off += int64(len(line))
-	}
+	_, err := eachLine(path, 0, func(off int64, line []byte) error {
+		lines = append(lines, offLine{off: off, text: bytes.Clone(line)})
+		return nil
+	})
+	return lines, err
 }
 
 var errLineGone = errors.New("no such line")
@@ -369,7 +343,7 @@ func resolveAsset(ad adapter.Adapter, folder *assetFolder, a adapter.Asset, k in
 }
 
 func extOfMime(mime string) string {
-	for _, k := range []imageKind{kindPNG, kindJPEG, kindGIF, kindWebP} {
+	for _, k := range allImageKinds {
 		if k.mime == mime {
 			return k.ext
 		}
@@ -387,13 +361,16 @@ func resolveBlock(ad adapter.Adapter, a adapter.Asset, line []byte) fileOutcome 
 		return refusal(reasonType)
 	}
 	data, ok := br.BlockData(line, a.Block)
-	if !ok || !completeImage(data) {
-		if len(data) > MaxAssetBytes {
-			return fileOutcome{state: assetTooLarge, size: int64(len(data))}
-		}
+	if !ok {
 		return refusal(reasonType)
 	}
-	k, _ := sniffKind(data)
+	if len(data) > MaxAssetBytes {
+		return fileOutcome{state: assetTooLarge, size: int64(len(data))}
+	}
+	k, ok := completeImage(data)
+	if !ok {
+		return refusal(reasonType)
+	}
 	return fileOutcome{state: assetOK, typ: k.mime, size: int64(len(data)), inline: true, data: data}
 }
 

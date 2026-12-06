@@ -12,19 +12,8 @@ import (
 
 func TestPageLoads(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
-		var d struct {
-			Hosts []struct{ Name, Kind string }
-		}
-		fx.Load(t).Node(0).Op(t, "node", "ls", "--json").JSON(t, &d)
-		local := ""
-		for _, h := range d.Hosts {
-			if h.Kind == "local" {
-				local = h.Name // the page names op1 by its host name in op node ls, not by its mesh name
-			}
-		}
-		if local == "" {
-			t.Fatalf("op node ls lists no local host: %+v", d.Hosts)
-		}
+		// the page names op1 by its host name in op node ls, not by its mesh name
+		local := page.LocalHost(t, fx.Load(t).Node(0))
 		tab := v.Open(t)
 		tab.WaitText(t, ".nodes", local)
 		if tab.Title(t) == "" {

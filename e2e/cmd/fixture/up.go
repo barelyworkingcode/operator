@@ -124,6 +124,13 @@ func up(args []string) error {
 		}
 
 		t = time.Now()
+		if i > 0 {
+			// A peer takes its configuration from op1's chief and runs no passkey ceremony: its console needs no login.
+			if err := emptyCredential(nd.Credential); err != nil {
+				return err
+			}
+			continue
+		}
 		c := exec.Command(os.Args[0], "login", "--home", nd.Home, "--key", filepath.Join(nd.Home, ".optest", "passkey.json"))
 		c.Stdout, c.Stderr = os.Stdout, os.Stderr
 		if err := c.Run(); err != nil {
@@ -261,4 +268,12 @@ func peersOnline(out string, want []node) bool {
 		}
 	}
 	return true
+}
+
+// emptyCredential writes the credential file of a node that holds no login, so every reader finds "".
+func emptyCredential(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, nil, 0o600)
 }

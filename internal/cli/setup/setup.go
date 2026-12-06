@@ -329,17 +329,12 @@ func mintFailure(err error, step, secretName string, tags []string) error {
 	var ae *tsapi.Error
 	switch {
 	case errors.As(err, &ae) && ae.Step == tokenStep:
-		return apiFailure(err, "step 2 (oauth)",
-			"check the client secret, or run: op secret add "+secretName+" --replace, then run: op setup")
+		return base.Failed("check the client secret, or run: op secret add "+secretName+" --replace, then run: op setup", "step 2 (oauth): %v", err)
 	case errors.As(err, &ae) && ae.Status >= 400 && ae.Status < 500:
 		return base.Failed("step 1 (policy): add "+policySnippet+" at "+policyLink+", give the OAuth client the scope auth_keys and the tag, then run: op setup",
 			"Tailscale refused to mint a key for %s (HTTP %d): check the policy (step 1) or the OAuth client's scopes (step 2)", strings.Join(tags, ", "), ae.Status)
 	}
-	return apiFailure(err, step, "check that the API answers, then run: op setup")
-}
-
-func apiFailure(err error, step, hint string) *base.Error {
-	return base.Failed(hint, "%s: %v", step, err)
+	return base.Failed("check that the API answers, then run: op setup", "%s: %v", step, err)
 }
 
 // validAPIURL refuses a plain-http API outside this machine and its private networks: the token request carries the OAuth secret.

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/outbox"
 	"barelyworkingcode/operator/internal/peernet"
 	"barelyworkingcode/operator/internal/protocol"
@@ -241,7 +240,11 @@ func (s *Service) deliverQueued(ctx context.Context, tn peernet.Network, e outbo
 	if c.Role != protocol.RoleWorker {
 		return outcome{kind: refused, code: "role", reason: "only a worker's message is kept"}
 	}
-	conn, err := s.connectCaller(ctx, tn, peer, c)
+	hello := protocol.Hello{Session: c.Session, Role: c.Role}
+	if s.onContainer() {
+		hello.Role = protocol.RoleWorker
+	}
+	conn, err := s.connectHello(ctx, tn, peer.Addr, "", hello)
 	if err != nil {
 		var perr *protocol.Error
 		if errors.As(err, &perr) {
@@ -262,20 +265,6 @@ func (s *Service) deliverQueued(ctx context.Context, tn peernet.Network, e outbo
 		return outcome{kind: refused, code: perr.Code, reason: perr.Message}
 	}
 	return outcome{kind: keep}
-}
-
-// connectCaller dials the peer and says hello as c. The hello carries no credential, as forward strips it.
-func (s *Service) connectCaller(ctx context.Context, tn peernet.Network, p peernet.Peer, c protocol.Caller) (*client.Conn, error) {
-	s.mu.Lock()
-	self := s.cfg.Name
-	s.mu.Unlock()
-	hctx, cancel := context.WithTimeout(ctx, peerTimeout)
-	defer cancel()
-	hello := protocol.Hello{Session: c.Session, Role: c.Role, Node: self}
-	if s.onContainer() {
-		hello.Role = protocol.RoleWorker
-	}
-	return client.ConnectHello(hctx, tailnetDialer{tn: tn, addr: p.Addr}, "", hello)
 }
 
 func (s *Service) logUnreadable(id string, cause error) {

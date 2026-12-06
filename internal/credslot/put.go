@@ -6,26 +6,12 @@ import (
 	"fmt"
 	"slices"
 
-	"barelyworkingcode/operator/internal/adapter"
 	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/secret"
 )
 
 const putMethod = "credential.put"
-
-// refreshable lists the names of the slots a harness rewrites while it runs.
-func refreshable() []string {
-	var names []string
-	for _, a := range adapter.Names() {
-		for _, s := range adapter.SlotsOf(a) {
-			if s.Refreshable && !slices.Contains(names, s.Name) {
-				names = append(names, s.Name)
-			}
-		}
-	}
-	return names
-}
 
 // apply replaces a stored credential. A path secret's file is rewritten; a value secret's value is replaced.
 // A name that is not stored is not_found: a refresh never creates a secret.

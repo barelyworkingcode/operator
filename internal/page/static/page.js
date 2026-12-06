@@ -2,7 +2,7 @@
 // ---------- keys: close, zoom, step keys and the crumbs ----------
 function closePane(id){
   const ord=phoneOrder();
-  open=open.filter(x=>x!==id); save(); delete T[id];
+  open=open.filter(x=>x!==id); save(); delete T[id]; termSet(id,false);
   if(zoom==="p:"+id && isNarrow()){
     const i=ord.indexOf(id), c=chiefId(), next=i>=0&&i+1<ord.length ? ord[i+1] : (c&&c!==id ? c : null);
     if(next && find(tree(),"p:"+next)){ zoom="p:"+next; zprev=null; } else zoom="root";
@@ -38,15 +38,12 @@ ws.addEventListener("touchend",e=>{
 // The bindings are the browser's localStorage key op-page-keys: {"prev":",","next":".","up":"/"}, each a single character.
 const KEYS_KEY = "op-page-keys", KEY_DEFAULTS = {prev:",",next:".",up:"/"}, KEY_NAMES = {prev:"Previous session",next:"Next session",up:"Up to the list"};
 function loadKeys(){
-  const k=Object.assign({},KEY_DEFAULTS);
-  try{
-    const v=JSON.parse(localStorage.getItem(KEYS_KEY));
-    if(v && typeof v==="object" && !Array.isArray(v)){
-      const c=Object.assign({},k);
-      for(const a in KEY_DEFAULTS) if(typeof v[a]==="string" && [...v[a]].length===1 && v[a]!==" ") c[a]=v[a].toLowerCase();
-      if(new Set(Object.values(c)).size===3) return c;
-    }
-  }catch(e){}
+  const k=Object.assign({},KEY_DEFAULTS), v=lsGet(KEYS_KEY);
+  if(v && typeof v==="object" && !Array.isArray(v)){
+    const c=Object.assign({},k);
+    for(const a in KEY_DEFAULTS) if(typeof v[a]==="string" && [...v[a]].length===1 && v[a]!==" ") c[a]=v[a].toLowerCase();
+    if(new Set(Object.values(c)).size===3) return c;
+  }
   return k;
 }
 let stepKeys=loadKeys(), keyCapture=null;
@@ -70,7 +67,7 @@ function setStepKey(a,c){
   const n=Object.assign({},stepKeys,{[a]:c});
   if(new Set(Object.values(n)).size<3) return false;
   stepKeys=n;
-  try{ localStorage.setItem(KEYS_KEY,JSON.stringify(n)); }catch(e){}
+  lsSet(KEYS_KEY,n);
   return true;
 }
 // Listens on the window, not the button: WebKit does not focus a clicked button.
@@ -100,7 +97,7 @@ function keysPanel(){
       row.append(el("span","kn",KEY_NAMES[a]),b); p.appendChild(row);
     }
     const r=el("button","tbtn","Reset"); r.type="button"; r.dataset.keyAction="reset";
-    r.addEventListener("click",()=>{ stepKeys=Object.assign({},KEY_DEFAULTS); try{ localStorage.removeItem(KEYS_KEY); }catch(e){} keyCapture=null; draw(); refreshCrumbs(); });
+    r.addEventListener("click",()=>{ stepKeys=Object.assign({},KEY_DEFAULTS); lsSet(KEYS_KEY,null); keyCapture=null; draw(); refreshCrumbs(); });
     p.appendChild(r);
   };
   keysRedraw=draw; draw();

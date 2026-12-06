@@ -135,21 +135,13 @@ func (m *Manager) resume(ctx context.Context, req serve.Request) (any, error) {
 		}
 	}
 
-	configSecrets := configSecretValues(p.ConfigSecrets)
-	if p.ConfigValues != nil {
-		if rec.Meta().Project != "" {
-			return nil, badParams("config_values cannot accompany a project resume")
-		}
-		configSecrets, err = m.deliveredConfigSecrets(rec.Meta().Tool, rec.Meta().Config, p.ConfigValues)
-		if err != nil {
-			return nil, err
-		}
+	meta := rec.Meta()
+	if p.ConfigValues != nil && meta.Project != "" {
+		return nil, badParams("config_values cannot accompany a project resume")
 	}
-	if meta := rec.Meta(); meta.Config != "" && p.ConfigSecrets == nil && p.ConfigValues == nil {
-		configSecrets, err = m.configSecretsFor(meta.Tool, meta.Config, meta.Project)
-		if err != nil {
-			return nil, configStoreError(err, req.Caller, meta.Tool, meta.Config)
-		}
+	configSecrets, err := m.resolveConfigSecrets(req.Caller, meta.Tool, meta.Config, meta.Project, p.ConfigValues, p.ConfigSecrets)
+	if err != nil {
+		return nil, err
 	}
 	err = rec.Update(Event{Kind: EventState, State: Starting, Reason: "resume", Trace: req.Trace}, func(s *Status) {
 		s.State, s.Reason, s.ExitCode, s.Unanswered = Starting, "resume", nil, 0
@@ -164,7 +156,6 @@ func (m *Manager) resume(ctx context.Context, req serve.Request) (any, error) {
 			Hint:    fmt.Sprintf("make %s writable, then run: op resume local/%s", rec.Dir(), p.Name),
 		}
 	}
-	meta := rec.Meta()
 	var secrets []Secret
 	if meta.Project != "" {
 		secrets = bound
@@ -267,20 +258,28 @@ func restoreEnded(rec *Record, prev Status, trace string) {
 		})
 }
 
+// isLiveRun reports whether st is not ended or run has not finished yet.
+func isLiveRun(run Running, st Status) bool {
+	if !st.State.Ended() {
+		return true
+	}
+	if run == nil {
+		return false
+	}
+	select {
+	case <-run.Done():
+		return false
+	default:
+		return true
+	}
+}
+
 // stillRunning is the session_running answer, or nil when nothing of the session runs. A
 // harness that an earlier node left, and that recovery could not end, counts as running.
 func stillRunning(e *entry, st Status) *protocol.Error {
 	name := e.rec.Name()
 	target := "local/" + name
-	live := !st.State.Ended()
-	if e.run != nil {
-		select {
-		case <-e.run.Done():
-		default:
-			live = true
-		}
-	}
-	if live {
+	if isLiveRun(e.run, st) {
 		return &protocol.Error{
 			Code:    protocol.CodeSessionRunning,
 			Message: fmt.Sprintf("session %s is %s (%s), so it is not resumed", target, st.State, st.Reason),

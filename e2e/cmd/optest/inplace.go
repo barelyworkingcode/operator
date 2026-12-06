@@ -73,7 +73,7 @@ func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, inPla
 	patterns := strings.Split(pkgs, ",")
 	if full {
 		fmt.Println("full run")
-		patterns = fullPackages
+		patterns = fullSet(netw)
 	}
 	list, err := expandPkgs(patterns, full)
 	if err != nil {
@@ -81,15 +81,21 @@ func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, inPla
 	}
 	skipLine := ""
 	if full {
-		if changed, err := changedFiles(); err == nil && !pageRule(changed) {
-			var kept []string
-			for _, pkg := range list {
-				if !isPagePkg(pkg) {
-					kept = append(kept, pkg)
-				}
+		if changed, err := changedFiles(); err == nil {
+			if appsOnly(changed) {
+				fmt.Println("skipped every package: only apps/ in the diff against origin/main")
+				return 0, nil
 			}
-			skipLine = fmt.Sprintf("skipped e2e/page/... (%d packages): no page path in the diff against origin/main", len(list)-len(kept))
-			list = kept
+			if !pageRule(changed) {
+				var kept []string
+				for _, pkg := range list {
+					if !isPagePkg(pkg) {
+						kept = append(kept, pkg)
+					}
+				}
+				skipLine = fmt.Sprintf("skipped e2e/page/... (%d packages): no page path in the diff against origin/main", len(list)-len(kept))
+				list = kept
+			}
 		}
 	}
 	var jobs []job
@@ -142,6 +148,10 @@ func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, inPla
 	if !full || code != 0 || err != nil {
 		return code, err
 	}
+	if netw == "tailscale" {
+		fmt.Println("optest: real-engine pass skipped: --net tailscale runs the tailnet set only")
+		return code, nil
+	}
 	if reason := canRunRealPass(ctx); reason != "" {
 		fmt.Printf("optest: real-engine pass skipped: %s\n", reason)
 		return code, nil
@@ -156,8 +166,11 @@ func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, inPla
 		return 1, err
 	}
 	realRun := strings.TrimPrefix(filepath.Base(realDir), "optest-")
+	if dev != nil {
+		realRun = newRunID()
+	}
 	realJobs := []job{{pkg: "./e2e/verbs/host", re: "^(" + strings.Join(names, "|") + ")$", tags: "kvm"}}
-	return runInPlaceDir(ctx, realDir, realRun, netw, "", nil, realJobs, fs.Args(), true, "", 1, memAvail)
+	return runInPlaceDir(ctx, realDir, realRun, netw, "", dev, realJobs, fs.Args(), true, "", 1, memAvail)
 }
 
 func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *devTailnet, jobs []job, extra []string, kvm bool, skipLine string, lanes int, memAvail int64) (code int, err error) {
@@ -215,13 +228,14 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 		env = append(env, "OPTEST_BROWSER="+pwCore(pwRoot), "PLAYWRIGHT_BROWSERS_PATH="+browser)
 		env = append(env, browserThreadEnv...)
 	}
-	for _, key := range []string{"TMPDIR", "TZ", "LANG", "LC_ALL", "TERM", "USER"} {
+	for _, key := range []string{"TMPDIR", "TZ", "LANG", "LC_ALL", "TERM", "USER", "OPTEST_SHOTS"} {
 		if value, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+value)
 		}
 	}
 
-	if err := buildInto(ctx, bin, usesNext(jobs), false, kvm); err != nil {
+	scoped := netw == "tailscale" && !kvm && !hasWire(jobs) && lanes > 1
+	if err := buildInto(ctx, bin, usesNext(jobs), false, kvm, scoped); err != nil {
 		return 1, err
 	}
 	var testsJobs []job
@@ -270,26 +284,32 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 		return c.Run()
 	}
 	main, last := testPhases(testsJobs, names, tests, extra)
-	var cli, rest []phase
+	var cli, par, serialOnly []phase
 	for _, ph := range main {
-		if isPagePkg(testsJobs[ph.ni].pkg) {
-			rest = append(rest, ph)
-		} else {
+		pkg := testsJobs[ph.ni].pkg
+		switch {
+		case !isPagePkg(pkg):
 			cli = append(cli, ph)
+		case isSerialPkg(pkg):
+			serialOnly = append(serialOnly, ph)
+		default:
+			par = append(par, ph)
 		}
 	}
-	k := min(lanes, len(cli))
-	if netw == "tailscale" || kvm || k < 1 {
-		k = 1
-	}
-	if k > 1 {
+	cli = orderCLI(cli, testsJobs)
+	cliK, pageK, parallel, reason := planInPlaceLanes(lanes, len(cli), len(par), netw, kvm, hasWire(testsJobs), memAvail)
+	if cliK > 1 || parallel {
 		env = append(env, "GOMAXPROCS=4")
 	}
+	peerRun := ""
+	if scoped {
+		peerRun = run
+		env = append(env, fmt.Sprintf("OPTEST_PEER_PREFIX=optest-%s-1-", run))
+	}
 	fixtureCmd := func(ctx context.Context, args ...string) error { return fixtureCmdIn(ctx, env, args...) }
-	start := time.Now()
 	upArgs := func(lane int) []string {
 		id := run
-		if lane > 1 {
+		if scoped || lane > 1 {
 			id = fmt.Sprintf("%s-%d", run, lane)
 		}
 		return []string{"up", "--nodes", "3", "--net", netw, "--run", id}
@@ -299,87 +319,110 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 		laneUp = append(laneUp, "--page")
 	}
 	pageUp := func(lane int) []string { return append(upArgs(lane), "--page") }
-	upErr := fixtureCmd(ctx, laneUp...)
-	up := secs(start)
-	start = time.Now()
-	var pass, fail, skip int
-	var laneErr error
-	if upErr == nil {
-		var mu sync.Mutex
-		// A test binary runs in its package's folder, as under go test: a test may name files relative to it.
-		pkgDirs := map[string]string{}
-		for i, name := range names {
-			if name != "" {
-				pkgDirs[filepath.Join(tests, name)] = pkgDir(testsJobs[i].pkg)
-			}
+
+	// A test binary runs in its package's folder, as under go test: a test may name files relative to it.
+	pkgDirs := map[string]string{}
+	for i, name := range names {
+		if name != "" {
+			pkgDirs[filepath.Join(tests, name)] = pkgDir(testsJobs[i].pkg)
 		}
-		exec1 := func(env []string, args []string) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+	}
+	var counts testCounts
+	exec1 := func(env []string, args []string) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := execPhase(&counts, func(w io.Writer) error {
 			c := exec.CommandContext(ctx, args[0], args[1:]...)
-			c.Dir, c.Env, c.Stderr = pkgDirs[args[0]], env, os.Stderr
+			c.Dir, c.Env, c.Stderr, c.Stdout = pkgDirs[args[0]], env, os.Stderr, w
 			c.WaitDelay = 2 * time.Second
-			out, writer := io.Pipe()
-			c.Stdout = writer
-			done := make(chan error, 1)
-			go func() {
-				defer out.Close()
-				done <- scanTests(out, func(line string) {
-					mu.Lock()
-					countTest(line, &pass, &fail, &skip)
-					mu.Unlock()
-				})
-			}()
-			runErr := c.Run()
-			_ = writer.Close()
-			if err := errors.Join(runErr, <-done); err != nil {
-				mu.Lock()
-				if fail == 0 {
-					fail++
+			return c.Run()
+		})
+		if err != nil {
+			counts.bumpFail()
+			fmt.Fprintln(os.Stderr, "optest:", err)
+		}
+		return nil
+	}
+
+	if hasPage(testsJobs) {
+		cliIdx, parIdx, serIdx := phases(testsJobs)
+		fmt.Printf("optest: phases cli %d page %d (%d at once) serial %d\n", len(cliIdx), len(parIdx), pageK, len(serIdx))
+	}
+	var (
+		upErr   error
+		up      string
+		laneErr error
+		start   time.Time
+	)
+	if parallel {
+		start = time.Now()
+		var (
+			wg             sync.WaitGroup
+			cliErr, pagErr error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			t0 := time.Now()
+			cliErr = runLanes(ctx, cliK, pageK+1, false, nil, dir, peerRun, env, fixtureCmdIn, upArgs, cli, exec1)
+			fmt.Printf("optest: cli %d packages, lanes %d, %s\n", len(cli), cliK, secs(t0))
+		}()
+		go func() {
+			defer wg.Done()
+			t0 := time.Now()
+			bootLane1 := func() error {
+				u0 := time.Now()
+				upErr = fixtureCmd(ctx, laneUp...)
+				up = secs(u0)
+				return upErr
+			}
+			pagErr = runLanes(ctx, pageK, 2, true, bootLane1, dir, peerRun, env, fixtureCmdIn, pageUp, par, exec1)
+			fmt.Printf("optest: page %d packages, lanes %d, %s\n", len(par), pageK, secs(t0))
+		}()
+		wg.Wait()
+		laneErr = errors.Join(cliErr, pagErr)
+		if upErr == nil {
+			exec1Lane1 := func(args []string) error { return exec1(env, args) }
+			if phaseErr := runPhases(testsJobs, 1, serialOnly, last, exec1Lane1, func() error { return nil }); phaseErr != nil && ctx.Err() == nil {
+				fmt.Fprintln(os.Stderr, "optest:", phaseErr)
+			}
+		}
+	} else {
+		start = time.Now()
+		upErr = fixtureCmd(ctx, laneUp...)
+		up = secs(start)
+		start = time.Now()
+		if upErr == nil {
+			if len(cli) > 0 {
+				t0 := time.Now()
+				laneErr = runLanes(ctx, cliK, 2, true, nil, dir, peerRun, env, fixtureCmdIn, upArgs, cli, exec1)
+				fmt.Printf("optest: cli %d packages, lanes %d, %s\n", len(cli), cliK, secs(t0))
+			}
+			var phaseErr error
+			if len(cli) > 0 && hasPage(testsJobs) {
+				// The page phase starts on op1-op3 alone: the Status pane counts every node and session of the mesh.
+				phaseErr = fixtureCmd(ctx, "settle")
+			}
+			if reason != "" {
+				if pageK == 1 {
+					fmt.Printf("optest: page lanes 1: %s\n", reason)
+				} else {
+					fmt.Printf("optest: %s\n", reason)
 				}
-				mu.Unlock()
-				fmt.Fprintln(os.Stderr, "optest:", err)
 			}
-			return nil
-		}
-		var par, serialOnly []phase
-		for _, ph := range rest {
-			if isSerialPkg(testsJobs[ph.ni].pkg) {
-				serialOnly = append(serialOnly, ph)
-			} else {
-				par = append(par, ph)
+			if phaseErr == nil && len(par) > 0 {
+				t0 := time.Now()
+				laneErr = errors.Join(laneErr, runLanes(ctx, pageK, max(cliK, 1)+1, true, nil, dir, peerRun, env, fixtureCmdIn, pageUp, par, exec1))
+				fmt.Printf("optest: page %d packages, lanes %d, %s\n", len(par), pageK, secs(t0))
 			}
-		}
-		kp, reason := pageLanes(lanes, len(par), netw, kvm, memAvail)
-		if hasPage(testsJobs) {
-			cliIdx, parIdx, serIdx := phases(testsJobs)
-			fmt.Printf("optest: phases cli %d page %d (%d at once) serial %d\n", len(cliIdx), len(parIdx), kp, len(serIdx))
-		}
-		if len(cli) > 0 {
-			t0 := time.Now()
-			laneErr = runLanes(ctx, k, 2, dir, env, fixtureCmdIn, upArgs, cli, exec1)
-			fmt.Printf("optest: cli %d packages, lanes %d, %s\n", len(cli), k, secs(t0))
-		}
-		var phaseErr error
-		if len(cli) > 0 && hasPage(testsJobs) {
-			// The page phase starts on op1-op3 alone: the Status pane counts every node and session of the mesh.
-			phaseErr = fixtureCmd(ctx, "settle")
-		}
-		if reason != "" {
-			fmt.Printf("optest: page lanes 1: %s\n", reason)
-		}
-		if phaseErr == nil && len(par) > 0 {
-			t0 := time.Now()
-			laneErr = errors.Join(laneErr, runLanes(ctx, kp, k+1, dir, env, fixtureCmdIn, pageUp, par, exec1))
-			fmt.Printf("optest: page %d packages, lanes %d, %s\n", len(par), kp, secs(t0))
-		}
-		exec1Lane1 := func(args []string) error { return exec1(env, args) }
-		if phaseErr == nil {
-			phaseErr = runPhases(testsJobs, 1, serialOnly, last, exec1Lane1, func() error { return nil })
-		}
-		if phaseErr != nil && ctx.Err() == nil {
-			fmt.Fprintln(os.Stderr, "optest:", phaseErr)
+			exec1Lane1 := func(args []string) error { return exec1(env, args) }
+			if phaseErr == nil {
+				phaseErr = runPhases(testsJobs, 1, serialOnly, last, exec1Lane1, func() error { return nil })
+			}
+			if phaseErr != nil && ctx.Err() == nil {
+				fmt.Fprintln(os.Stderr, "optest:", phaseErr)
+			}
 		}
 	}
 	testsTime := secs(start)
@@ -417,7 +460,7 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 	if laneErr != nil && ctx.Err() == nil {
 		return 1, laneErr
 	}
-	return finish(ctx, pass, fail, skip, len(testsJobs), up, testsTime, secs(start), skipLine, nil)
+	return finish(ctx, counts.pass, counts.fail, counts.skip, len(testsJobs), up, testsTime, secs(start), skipLine, nil)
 }
 
 func inPlaceWireSecret(run, secret, chiefSecret string) (bindings []string, dir string, err error) {
@@ -561,6 +604,17 @@ var browserThreadEnv = []string{
 	"JSC_numberOfDFGCompilerThreads=1",
 	"JSC_numberOfFTLCompilerThreads=1",
 	"GOMAXPROCS=4",
+}
+
+// hasWire reports whether e2e/wire is selected; wire runs stay unfiltered on 1 lane.
+func hasWire(jobs []job) bool {
+	for _, j := range jobs {
+		d := pkgDir(j.pkg)
+		if d == "e2e/wire" || strings.HasPrefix(d, "e2e/wire/") {
+			return true
+		}
+	}
+	return false
 }
 
 // kvmHost refuses a --kvm run where no VM can start: off Linux, or without read and write access to /dev/kvm.

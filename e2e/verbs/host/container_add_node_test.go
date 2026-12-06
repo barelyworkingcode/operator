@@ -6,8 +6,10 @@ package host
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 
 	"barelyworkingcode/operator/e2e/fx"
@@ -24,10 +26,6 @@ func TestNodeAddOK(t *testing.T) {
 	peer := f.StartNode(t, "ndpeer", net)
 	name := peer.Name
 
-	r := ctl.Op(t, "node", "add", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var added struct {
 		Host struct {
 			Kind string `json:"kind"`
@@ -36,7 +34,7 @@ func TestNodeAddOK(t *testing.T) {
 			} `json:"node"`
 		} `json:"host"`
 	}
-	r.JSON(t, &added)
+	r := ctl.MustOpJSON(t, &added, "node", "add", name, "--json")
 	if added.Host.Kind != "node" || added.Host.Node.Tailnet["name"] != name {
 		t.Fatalf("node add: kind %q, tailnet %v, want node on %s: %s", added.Host.Kind, added.Host.Node.Tailnet, name, r.Stdout)
 	}
@@ -46,34 +44,23 @@ func TestNodeAddOK(t *testing.T) {
 
 	// A secret bound to the node host reaches the session started there.
 	secret, value, envName := fx.Name(t, "ndk"), fx.Name(t, "optest-fake-node"), "OPT_K"
-	if r := ctl.OpStdin(t, value+"\n", "secret", "add", secret); r.Exit != 0 {
-		t.Fatalf("secret add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { ctl.Op(t, "secret", "rm", secret, "--yes") })
-	if r := ctl.Op(t, "node", "set", name, "--secret", secret+"=env:"+envName); r.Exit != 0 {
-		t.Fatalf("node set --secret: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	ctl.AddSecret(t, secret, value)
+	ctl.MustOp(t, "node", "set", name, "--secret", secret+"=env:"+envName)
 	sess := fx.Name(t, "ndsess")
-	if r := ctl.Op(t, "start", name, "claude", "--dir", t.TempDir(), "--name", sess, "--", "standin env-digest "+envName); r.Exit != 0 {
-		t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	ctl.MustOp(t, "start", name, "claude", "--dir", t.TempDir(), "--name", sess, "--", "standin env-digest "+envName)
 	t.Cleanup(func() { peer.Op(t, "kill", sess) })
 	peer.WaitState(t, sess, "idle")
 	sum := sha256.Sum256([]byte(value))
-	if p := peer.Op(t, "peek", sess, "-n", "40"); p.Exit != 0 || !strings.Contains(p.Stdout, "env:"+envName+":"+hex.EncodeToString(sum[:])) {
-		t.Fatalf("peek: want the digest of the bound value: exit %d: %s", p.Exit, p.Stdout)
+	if p := peer.MustOp(t, "peek", sess, "-n", "40"); !strings.Contains(p.Stdout, "env:"+envName+":"+hex.EncodeToString(sum[:])) {
+		t.Fatalf("peek: want the digest of the bound value: %s", p.Stdout)
 	}
 
 	listRow := func(stage string) map[string]any {
 		t.Helper()
-		r := ctl.Op(t, "node", "ls", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("%s: ls: exit %d: %s%s", stage, r.Exit, r.Stdout, r.Stderr)
-		}
 		var d struct {
 			Hosts []map[string]any `json:"hosts"`
 		}
-		r.JSON(t, &d)
+		r := ctl.MustOpJSON(t, &d, "node", "ls", "--json")
 		for _, h := range d.Hosts {
 			if h["name"] == name {
 				return h
@@ -86,25 +73,54 @@ func TestNodeAddOK(t *testing.T) {
 	if _, ok := row["ssh"]; ok || row["kind"] != "node" {
 		t.Fatalf("ls row: kind %v, want node with no ssh key: %v", row["kind"], row)
 	}
-	sr := ctl.Op(t, "node", "show", name, "--json")
-	if sr.Exit != 0 {
-		t.Fatalf("node show: exit %d: %s%s", sr.Exit, sr.Stdout, sr.Stderr)
+	// evidence: concurrent op CLI processes writing hosts.json lost rows and tool entries before hosts.lock.
+	var wg sync.WaitGroup
+	for i := range 5 {
+		tn := fmt.Sprintf("ct%d", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if r := ctl.Op(t, "tool", "add", "local", tn, "--adapter", "claude", "--path", f.Standin); r.Exit != 0 {
+				t.Errorf("tool add %s: exit %d: %s%s", tn, r.Exit, r.Stdout, r.Stderr)
+			}
+		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if r := ctl.Op(t, "node", "set", name, "--isolation", "host", "--offers", "container=docker"); r.Exit != 0 {
+			t.Errorf("node set %s: exit %d: %s%s", name, r.Exit, r.Stdout, r.Stderr)
+		}
+	}()
+	wg.Wait()
+	var tl struct{ Tools []struct{ Name string } }
+	ctl.MustOpJSON(t, &tl, "tool", "ls", "local", "--json")
+	have := map[string]bool{}
+	for _, x := range tl.Tools {
+		have[x.Name] = true
+	}
+	for i := range 5 {
+		if tn := fmt.Sprintf("ct%d", i); !have[tn] {
+			t.Fatalf("concurrent hosts.json write lost %s: %+v", tn, tl.Tools)
+		}
+	}
+
 	var shown struct {
 		Kind    string `json:"kind"`
 		Secrets []struct {
 			Name string `json:"name"`
 		} `json:"secrets"`
+		Isolation *struct {
+			Minimum string `json:"minimum"`
+		} `json:"isolation"`
 	}
-	sr.JSON(t, &shown)
-	if shown.Kind != "node" || len(shown.Secrets) != 1 || shown.Secrets[0].Name != secret {
-		t.Fatalf("node show: want kind node with secret %s: %s", secret, sr.Stdout)
+	sr := ctl.MustOpJSON(t, &shown, "node", "show", name, "--json")
+	if shown.Kind != "node" || len(shown.Secrets) != 1 || shown.Secrets[0].Name != secret || shown.Isolation == nil || shown.Isolation.Minimum != "host" {
+		t.Fatalf("node show: want kind node with secret %s and host isolation: %s", secret, sr.Stdout)
 	}
 
 	// rm removes the entry only: the peer stays on the tailnet as a node row.
-	if r := ctl.Op(t, "node", "rm", name); r.Exit != 0 {
-		t.Fatalf("node rm: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	ctl.MustOp(t, "node", "rm", name)
 	if r := ctl.Op(t, "node", "show", name); r.Exit != 3 {
 		t.Fatalf("node show after rm: exit %d, want 3: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}

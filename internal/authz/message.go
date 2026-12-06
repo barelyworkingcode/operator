@@ -26,7 +26,7 @@ const ProofPeer = "peer"
 // session and credential params and rewrites role and node), so it is op's provenance for the call, and
 // no node rating is involved. Any other role stays a worker. Only a tag:op-chief or an untagged device is believed
 // for chief, operator, lead and chief_node. A container node (onContainer) still believes chief and lead from a
-// tag:op device, because its host relays the chief's start and brief to it.
+// host node (tags exactly tag:op), because its host relays the chief's start and brief to it; any other tag is a worker.
 func (m *Manager) ApplyPeerClaim(c protocol.Caller, h protocol.Hello, onContainer bool) protocol.Caller {
 	c.ChiefNode = false
 	c.Topic = ""
@@ -50,8 +50,13 @@ func (m *Manager) ApplyPeerClaim(c protocol.Caller, h protocol.Hello, onContaine
 		}
 		return c
 	}
+	if c.OwnerRelay && (h.Role == protocol.RoleChief || h.Role == protocol.RoleOperator) {
+		// The owner's passkey tap, relayed from a host node's terminal: a peer chief and nothing more.
+		c.Role, c.Proof, c.Lead, c.ChiefNode, c.Human, c.ShellStarter, c.Topic = protocol.RoleChief, ProofPeer, false, false, false, "", ""
+		return c
+	}
 	capped := len(c.Tags) > 0 && !c.ChiefDevice()
-	if capped && !onContainer && (h.Role == protocol.RoleChief || h.Role == protocol.RoleOperator) {
+	if capped && (!onContainer || !c.HostNode()) && (h.Role == protocol.RoleChief || h.Role == protocol.RoleOperator) {
 		c.Role, c.Proof, c.Lead, c.ChiefNode, c.Human, c.ShellStarter, c.Topic = protocol.RoleWorker, ProofPeer, false, false, false, "", ""
 		return c
 	}

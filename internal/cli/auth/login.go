@@ -16,7 +16,6 @@ import (
 
 	"barelyworkingcode/operator/internal/authz"
 	"barelyworkingcode/operator/internal/client"
-	"barelyworkingcode/operator/internal/credstore"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/owner"
 	"barelyworkingcode/operator/internal/protocol"
@@ -34,7 +33,7 @@ func loginSub(deps base.Deps) base.Verb {
 			{Name: "--recover", Summary: "enrol a new passkey with the recovery code and log in; a terminal prompts for the code with no echo"},
 			{Name: "--code-stdin", Summary: "with --recover: read the recovery code from stdin"},
 			{Name: "--no-browser", Summary: "open nothing; print the same lines (also the case with no terminal)"},
-			{Name: "--print-token", Summary: "print the login token alone, and keep nothing in the login store"},
+			{Name: "--print-token", Summary: "print the login token alone, for OP_CREDENTIAL"},
 		},
 		Handler: loginHandler(deps),
 	}
@@ -42,10 +41,6 @@ func loginSub(deps base.Deps) base.Verb {
 
 func loginHandler(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
-		if _, ok := c.Flags["--print-token"]; ok {
-			// --print-token neither reads nor writes the store (D7).
-			client.SetAmbient(link.AmbientEnvOnly(deps))
-		}
 		conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
 		if err != nil {
 			return base.Result{}, err
@@ -83,20 +78,9 @@ func loginHandler(deps base.Deps) func(base.Call) (base.Result, error) {
 		} else if err := conn.Call(context.Background(), "login.begin", params, &info); err != nil {
 			return base.Result{}, link.NodeCallError(hosts.Local, err)
 		}
-		lines := fmt.Sprintf("code: %s\nurl: %s\n", info.Code, info.URL)
-		if printToken {
-			fmt.Fprint(os.Stderr, lines) // stdout carries the token alone
-		} else if !c.JSON {
-			if _, err := io.WriteString(deps.Stdout, lines); err != nil {
-				return base.Result{}, base.Failed("check where stdout goes", "write to stdout: %v", err)
-			}
-		}
-		if _, no := c.Flags["--no-browser"]; !no && (link.IsTerminal(deps.Stdin) || link.StderrIsTerminal()) {
-			openEnrolPage(info.URL)
-		}
-		var st owner.FlowStatus
-		if err := conn.Stream(context.Background(), "login.wait", map[string]string{"flow": info.Flow}, func(json.RawMessage) error { return nil }, &st); err != nil {
-			return base.Result{}, link.NodeCallError(hosts.Local, err)
+		st, err := waitPasskeyCeremony(deps, c, conn, info, printToken)
+		if err != nil {
+			return base.Result{}, err
 		}
 		data := struct {
 			owner.FlowInfo
@@ -121,9 +105,7 @@ func loginHandler(deps base.Deps) func(base.Call) (base.Result, error) {
 				fmt.Fprint(os.Stderr, recoveryNote) // stdout carries the token alone
 				return base.Result{Text: st.Token + "\n", Data: data}, nil
 			}
-			if err := keepLogin(deps, st.Token); err != nil {
-				return base.Result{}, err
-			}
+			link.HoldLogin(st.Token) // for a verb this process runs next; op keeps no login on disk
 			data.ExpiresAt = st.ExpiresAt
 			return base.Result{Text: fmt.Sprintf("Logged in until %s.\n", st.ExpiresAt) + recoveryNote, Data: data}, nil
 		case st.State == owner.FlowExpired:
@@ -135,6 +117,27 @@ func loginHandler(deps base.Deps) func(base.Call) (base.Result, error) {
 		}
 		return base.Result{}, base.Failed("run: op owner login", "the login did not finish: %s", st.Error)
 	}
+}
+
+// waitPasskeyCeremony prints the code and URL, opens the browser unless --no-browser,
+// and waits on login.wait for the passkey ceremony to finish.
+func waitPasskeyCeremony(deps base.Deps, c base.Call, conn *client.Conn, info owner.FlowInfo, stderrOnly bool) (owner.FlowStatus, error) {
+	lines := fmt.Sprintf("code: %s\nurl: %s\n", info.Code, info.URL)
+	if stderrOnly {
+		fmt.Fprint(os.Stderr, lines)
+	} else if !c.JSON {
+		if _, err := io.WriteString(deps.Stdout, lines); err != nil {
+			return owner.FlowStatus{}, base.Failed("check where stdout goes", "write to stdout: %v", err)
+		}
+	}
+	if _, no := c.Flags["--no-browser"]; !no && (link.IsTerminal(deps.Stdin) || link.StderrIsTerminal()) {
+		openEnrolPage(info.URL)
+	}
+	var st owner.FlowStatus
+	if err := conn.Stream(context.Background(), "login.wait", map[string]string{"flow": info.Flow}, func(json.RawMessage) error { return nil }, &st); err != nil {
+		return owner.FlowStatus{}, link.NodeCallError(hosts.Local, err)
+	}
+	return st, nil
 }
 
 // recoveryText is the one place a recovery code is printed.
@@ -173,20 +176,6 @@ func readRecoveryCode(deps base.Deps, c base.Call) (string, error) {
 	return raw, nil
 }
 
-// keepLogin puts the token in the login store. A store that fails ends the command: a login
-// that no later op can present is not a login the person asked for.
-func keepLogin(deps base.Deps, token string) error {
-	hint := "run: op owner login --print-token, and set OP_CREDENTIAL to its output"
-	account, err := link.StoreAccount(deps)
-	if err != nil {
-		return base.Failed(hint, "the login was not kept: read the node id: %v", err)
-	}
-	if err := credstore.Put(deps.StateDir, account, token); err != nil {
-		return base.Failed(hint, "the login was not kept: the login store is missing or locked: %v", err)
-	}
-	return nil
-}
-
 // openEnrolPage is best effort: the URL is already printed, so a missing opener or a failed open costs nothing.
 func openEnrolPage(url string) {
 	opener, args := page.BrowserOpener()
@@ -209,6 +198,12 @@ func (s LoginService) Register(srv *serve.Server) {
 			Repo         string `json:"repo"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
+		if p.Kind == "peer" {
+			if !peerLoginCaller(req.Caller) {
+				return nil, &protocol.Error{Code: protocol.CodeForbidden, Message: "a peer login is raised only by a host node's own terminal caller"}
+			}
+			return s.Owner.BeginPeerLogin(req.Caller.Device)
+		}
 		if p.Kind == "release_grant" && req.Caller.Session != "" {
 			// A session reaches here only after the owner's passkey signed the grant on the page.
 			g := s.Owner.ReleaseGrantStatus()
@@ -234,6 +229,9 @@ func (s LoginService) Register(srv *serve.Server) {
 		return map[string]string{"recovery_code": code}, nil
 	})
 	srv.HandleStream("login.wait", func(ctx context.Context, req serve.Request, _ *serve.Stream) (any, error) {
+		if peerLoginCaller(req.Caller) {
+			return s.Owner.WaitPeerFlow(ctx, flowParam(req), req.Caller.Device)
+		}
 		return s.Owner.WaitFlow(ctx, flowParam(req))
 	})
 	srv.Handle("login.status", func(_ context.Context, req serve.Request) (any, error) {
@@ -248,6 +246,9 @@ func (s LoginService) Register(srv *serve.Server) {
 		return s.Owner.FlowStatus(flowParam(req))
 	})
 }
+
+// peerLoginCaller is true for a host node's own caller with no session: the only caller a peer login is minted for.
+func peerLoginCaller(c protocol.Caller) bool { return c.HostNode() && c.Session == "" }
 
 // shellOf gives the guid of the local terminal-adapter session the caller is, if it is one.
 func (s LoginService) shellOf(c protocol.Caller) (string, bool) {

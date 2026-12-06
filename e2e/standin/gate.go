@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -26,20 +27,9 @@ var (
 )
 
 func recordInterrupt(raw []byte) {
-	path := os.Getenv(interruptFileEnv)
-	if path == "" {
-		return
+	if path := os.Getenv(interruptFileEnv); path != "" {
+		appendLine(path, strings.TrimRight(string(raw), "\r\n"))
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	line := string(raw)
-	for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
-		line = line[:len(line)-1]
-	}
-	_, _ = f.WriteString(line + "\n")
 }
 
 // interrupt is what a mode does with an interrupt request: record it, answer it, and, unless the

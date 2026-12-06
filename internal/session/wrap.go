@@ -65,7 +65,7 @@ func wrapMessage(m Message, dir string) string {
 		fmt.Fprintf(&b, " re=%q", m.Re)
 	}
 	if topic.ValidID(m.Topic) {
-		fmt.Fprintf(&b, " topic=%q", m.Topic)
+		fmt.Fprintf(&b, " topic=%q", topic.Short(m.Topic))
 	}
 	b.WriteString(">\n")
 	b.WriteString(intro)
@@ -169,6 +169,9 @@ func unwrap(text string) (body, from, role, node, suffix, re, topicID string, ok
 		case "re":
 			re = v
 		case "topic":
+			if id, ok := topic.ParseRef(v); ok {
+				v = id
+			}
 			if topic.ValidID(v) {
 				topicID = v
 			}

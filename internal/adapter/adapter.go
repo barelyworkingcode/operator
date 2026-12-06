@@ -77,6 +77,7 @@ type Record struct {
 	Interrupted  bool        // KindTurnEnd: the harness ended the turn because it was interrupted; IsError is false
 	Conversation string      // the tool reports the id of its conversation
 	Assistant    bool        // the harness itself produced it, as opposed to a replayed message
+	TurnActive   bool        // the harness is actively working on a turn before assistant output arrives
 	Usage        Usage       // KindTurnEnd: the turn's token counts; zero when the harness gave none or op cannot read them
 	Context      Context     // KindTurnEnd: the fill after the turn's last call; zero when the harness gave none or op cannot read it
 	Cache        Cache       // KindTurnEnd: what the turn's last call did to the prompt cache; zero when the harness gave none
@@ -226,6 +227,16 @@ type ConversationKeeper interface {
 	HasConversation(env []string, id string) bool
 }
 
+// TerminalLogger is an adapter whose tool, run in its terminal, keeps its conversation in a log the
+// node can read. The node copies the turns the terminal added into out.jsonl when the terminal ends.
+type TerminalLogger interface {
+	// TerminalLog is the log of conversation id under the home env gives; "" when id is "".
+	TerminalLog(env []string, conversation string) string
+	// TerminalLines returns the out.jsonl lines (no newline), oldest first, for the turns in log whose
+	// step index is above after, and the highest step index in log (after when log has none).
+	TerminalLines(log []byte, after int) (lines [][]byte, last int)
+}
+
 // InitInfo is what an init line reports: the id of the conversation the harness runs and the
 // commands it accepts.
 type InitInfo struct {
@@ -265,6 +276,7 @@ const EffortUnknown = "unknown"
 type Capabilities struct {
 	TerminalOnly        bool     // no headless protocol: the tool runs on a pty from its start
 	RawSlash            bool     // the headless input takes a line starting with / as the tool's own command, unwrapped
+	SequentialTurns     bool     // the harness processes one stdin message per turn; mid-turn sends queue in inbox/ until turn end
 	ReportsConversation bool     // the harness reports its conversation id, so op never has to guess whether one exists
 	ReportsCache        bool     // the harness reports a cache tier
 	EffortLevels        []string // the fixed levels /effort takes; nil when it takes none
@@ -340,6 +352,33 @@ func envValue(env []string, key string) (string, bool) {
 		}
 	}
 	return v, ok
+}
+
+// joinEnv builds a fresh slice combining base with extra slices.
+func joinEnv(base []string, extra ...[]string) []string {
+	n := len(base)
+	for _, s := range extra {
+		n += len(s)
+	}
+	out := make([]string, 0, n)
+	out = append(out, base...)
+	for _, s := range extra {
+		out = append(out, s...)
+	}
+	return out
+}
+
+// dropEnv removes the variables whose name starts with prefix, except keep.
+func dropEnv(env []string, prefix, keep string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, prefix) && key != keep {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // homeOf is <HOME>/<dir> from the session's env, else from the node's own home.

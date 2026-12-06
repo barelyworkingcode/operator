@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,28 +47,9 @@ func piStoreDir() string {
 
 func piFile(id string) string { return filepath.Join(piStoreDir(), id) }
 
-func piRemember(id, line string) {
-	if os.MkdirAll(piStoreDir(), 0o700) != nil {
-		return
-	}
-	f, err := os.OpenFile(piFile(id), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.WriteString(line + "\n")
-}
+func piRemember(id, line string) { appendLine(piFile(id), line) }
 
-func piEarlier(id string) []string {
-	b, _ := os.ReadFile(piFile(id))
-	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
-		if l != "" {
-			out = append(out, l)
-		}
-	}
-	return out
-}
+func piEarlier(id string) []string { return readLines(piFile(id)) }
 
 func runPi(args []string) {
 	ps.model = piModel
@@ -91,16 +70,7 @@ func runPi(args []string) {
 	if ps.session == "" {
 		ps.session = newUUID()
 	}
-	r := bufio.NewReader(os.Stdin)
-	for {
-		line, err := r.ReadBytes('\n')
-		if len(strings.TrimSpace(string(line))) > 0 {
-			ps.command(line)
-		}
-		if err != nil {
-			break
-		}
-	}
+	eachLine(os.Stdin, ps.command)
 	// A run in flight ends before the process does, as pi settles a run when its input closes.
 	for {
 		ps.mu.Lock()
@@ -271,15 +241,8 @@ func (s *piState) turn(text string) bool {
 				failMsg = c.arg
 			}
 		case "usage":
-			f := strings.Fields(c.arg)
-			n := func(i int) int {
-				v := 0
-				if i < len(f) {
-					v, _ = strconv.Atoi(f[i])
-				}
-				return v
-			}
-			u = piUsage{in: n(0), out: n(1), cache: n(2)}
+			v := parseInts(c.arg, 3)
+			u = piUsage{in: v[0], out: v[1], cache: v[2]}
 		case "recall":
 			reply = "recall: " + strings.Join(earlier, " | ")
 		case "prompt-has":

@@ -95,6 +95,16 @@ func (m *Store) releaseGrantPath() string {
 	return filepath.Join(m.stateDir, "authz", releaseGrantFile)
 }
 
+func expandHome(path, home string) string {
+	if path == "~" {
+		return home
+	}
+	if strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		return filepath.Join(home, filepath.FromSlash(path[2:]))
+	}
+	return path
+}
+
 func ownerWorkDir(stateDir string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -116,13 +126,7 @@ func ownerWorkDir(stateDir string) (string, error) {
 	if w.WorkDir == "" {
 		return filepath.Join(home, "op"), nil
 	}
-	if w.WorkDir == "~" {
-		return home, nil
-	}
-	if strings.HasPrefix(w.WorkDir, "~/") || strings.HasPrefix(w.WorkDir, `~\`) {
-		return filepath.Join(home, filepath.FromSlash(w.WorkDir[2:])), nil
-	}
-	return filepath.Clean(w.WorkDir), nil
+	return filepath.Clean(expandHome(w.WorkDir, home)), nil
 }
 
 func (m *Store) resolveReleaseGrantRepo(repo string) (string, error) {
@@ -167,11 +171,7 @@ func (m *Store) resolveReleaseGrantRepo(repo string) (string, error) {
 		if err != nil || home == "" {
 			return "", &protocol.Error{Code: protocol.CodeBadParams, Message: fmt.Sprintf("cannot expand ~ in %q", repo), Hint: "pass an absolute --repo <dir>"}
 		}
-		if expanded == "~" {
-			expanded = home
-		} else {
-			expanded = filepath.Join(home, expanded[2:])
-		}
+		expanded = expandHome(expanded, home)
 	}
 	abs, err := filepath.Abs(expanded)
 	if err != nil {
@@ -233,7 +233,7 @@ func (m *Store) completeReleaseGrant(f *flow, body []byte, challenge string, pro
 	g.Assertion = a
 	m.grantMu.Lock()
 	m.mu.Lock()
-	err := m.writeReleaseGrantLocked(g)
+	err := atomicfile.WriteJSON(m.releaseGrantPath(), g, 0o600)
 	m.mu.Unlock()
 	m.grantMu.Unlock()
 	if err != nil {
@@ -248,13 +248,6 @@ func (m *Store) completeReleaseGrant(f *flow, body []byte, challenge string, pro
 	f.releaseGrant = g.status()
 	f.mu.Unlock()
 	return nil
-}
-
-func (m *Store) writeReleaseGrantLocked(g ReleaseGrant) error {
-	if err := os.MkdirAll(filepath.Dir(m.releaseGrantPath()), 0o700); err != nil {
-		return fmt.Errorf("create the authz folder: %w", err)
-	}
-	return atomicfile.WriteJSON(m.releaseGrantPath(), g, 0o600)
 }
 
 func (m *Store) loadValidReleaseGrantLocked(now time.Time) (*ReleaseGrant, string) {
@@ -303,19 +296,8 @@ func (m *Store) verifyReleaseGrantAssertion(g ReleaseGrant) bool {
 	if err != nil {
 		return false
 	}
-	challenge := ReleaseGrantChallenge(m.nodeID, g)
-	for _, p := range doc.Passkeys {
-		if p.ID != g.Assertion.ID || storedRPID(p) != g.RPID {
-			continue
-		}
-		spki, err := b64(p.PublicKey)
-		if err != nil {
-			return false
-		}
-		_, err = verifyAssertion(g.Assertion, spki, challenge, g.RPID, g.Origin)
-		return err == nil
-	}
-	return false
+	_, _, err = verifyStoredAssertion(doc, g.Assertion, ReleaseGrantChallenge(m.nodeID, g), g.RPID, g.Origin)
+	return err == nil
 }
 
 // GrantAskOptions opens the signing of a pending release-grant ask: it proposes the grant for the page's host name
@@ -323,14 +305,9 @@ func (m *Store) verifyReleaseGrantAssertion(g ReleaseGrant) bool {
 // is not a pending release-grant ask.
 func (m *Store) GrantAskOptions(id, rpID, origin string) (challenge string, ok bool) {
 	m.mu.Lock()
-	var p *pendingAsk
-	for _, a := range m.asks {
-		if a.ID == id && a.grantRepo != "" {
-			p = a
-		}
-	}
+	_, p := m.findAskLocked(id)
 	m.mu.Unlock()
-	if p == nil {
+	if p == nil || p.grantRepo == "" {
 		return "", false
 	}
 	f := &flow{repo: p.grantRepo, rpID: rpID, origin: origin}
@@ -347,10 +324,8 @@ func (m *Store) GrantAskOptions(id, rpID, origin string) (challenge string, ok b
 func (m *Store) SignGrantAsk(id string, assertion []byte) (ok bool, err error) {
 	m.mu.Lock()
 	var f *flow
-	for _, a := range m.asks {
-		if a.ID == id && a.grantRepo != "" {
-			ok, f, a.grant = true, a.grant, nil
-		}
+	if _, a := m.findAskLocked(id); a != nil && a.grantRepo != "" {
+		ok, f, a.grant = true, a.grant, nil
 	}
 	m.mu.Unlock()
 	if !ok {
@@ -478,7 +453,7 @@ func (m *Store) TryUseReleaseGrant(ctx context.Context, caller protocol.Caller, 
 
 	m.mu.Lock()
 	g.Used++
-	err = m.writeReleaseGrantLocked(*g)
+	err = atomicfile.WriteJSON(m.releaseGrantPath(), *g, 0o600)
 	m.mu.Unlock()
 	if err != nil {
 		return fallback("write grant: " + err.Error())

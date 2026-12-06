@@ -24,20 +24,15 @@ func notifyNode(t *testing.T) *fx.Node {
 	if err := os.WriteFile(filepath.Join(dir, "notify.json"), []byte(`{"kind":"log"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r := n.Op(t, "node", "up", "--notify"); r.Exit != 0 {
-		t.Fatalf("node up --notify: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "up", "--notify")
 	return n
 }
 
 func TestNotifyTestOK(t *testing.T) {
 	t.Parallel()
 	n := notifyNode(t)
-	if r := n.Op(t, "notify", "test"); r.Exit != 0 {
-		t.Fatalf("notify test: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r := n.Op(t, "notify", "log")
-	if r.Exit != 0 || !strings.Contains(r.Stdout, "test from") {
-		t.Fatalf("notify log: exit %d, no test line: %s%s", r.Exit, r.Stdout, r.Stderr)
+	n.MustOp(t, "notify", "test")
+	if r := n.MustOp(t, "notify", "log"); !strings.Contains(r.Stdout, "test from") {
+		t.Fatalf("notify log: no test line: %s%s", r.Stdout, r.Stderr)
 	}
 }

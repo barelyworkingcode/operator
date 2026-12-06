@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	stdpath "path"
@@ -21,8 +22,8 @@ const (
 
 // ContextField is one field declared in an MCP's serverInfo.contextSchema.
 type ContextField struct {
-	Restrict  bool
-	AppliesTo []string
+	Restrict  bool     `json:"restrict,omitempty"`
+	AppliesTo []string `json:"applies_to,omitempty"`
 }
 
 // Governs reports whether the field applies to tool. Absent, empty, "" or malformed globs govern every tool.
@@ -44,7 +45,7 @@ func (f ContextField) Governs(tool string) bool {
 
 // ContextSchema is the parsed serverInfo.contextSchema an MCP published during initialize.
 type ContextSchema struct {
-	Fields map[string]ContextField
+	Fields map[string]ContextField `json:"fields"`
 }
 
 func isJSONNull(raw json.RawMessage) bool {
@@ -57,68 +58,82 @@ func ParseContextSchema(initResult json.RawMessage) (*ContextSchema, error) {
 	if len(bytes.TrimSpace(initResult)) == 0 || isJSONNull(initResult) {
 		return nil, nil
 	}
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(initResult, &root); err != nil {
-		return nil, fmt.Errorf("contextSchema: initialize result is not an object")
+	decodeObj := func(raw json.RawMessage, errMsg string) (map[string]json.RawMessage, error) {
+		var m map[string]json.RawMessage
+		if isJSONNull(raw) || json.Unmarshal(raw, &m) != nil {
+			return nil, errors.New(errMsg)
+		}
+		return m, nil
+	}
+	decodeStringList := func(raw json.RawMessage, errMsg string) ([]string, error) {
+		var rawElems []json.RawMessage
+		if isJSONNull(raw) || json.Unmarshal(raw, &rawElems) != nil {
+			return nil, errors.New(errMsg)
+		}
+		out := make([]string, len(rawElems))
+		for i, rawElem := range rawElems {
+			if isJSONNull(rawElem) || json.Unmarshal(rawElem, &out[i]) != nil {
+				return nil, errors.New(errMsg)
+			}
+		}
+		return out, nil
+	}
+	root, err := decodeObj(initResult, "contextSchema: initialize result is not an object")
+	if err != nil {
+		return nil, err
 	}
 	rawInfo, ok := root["serverInfo"]
 	if !ok || isJSONNull(rawInfo) {
 		return nil, nil
 	}
-	var info map[string]json.RawMessage
-	if err := json.Unmarshal(rawInfo, &info); err != nil {
-		return nil, fmt.Errorf("contextSchema: serverInfo is not an object")
+	info, err := decodeObj(rawInfo, "contextSchema: serverInfo is not an object")
+	if err != nil {
+		return nil, err
 	}
 	rawSchema, ok := info["contextSchema"]
 	if !ok || isJSONNull(rawSchema) {
 		return nil, nil
 	}
-	var rawFields map[string]json.RawMessage
-	if err := json.Unmarshal(rawSchema, &rawFields); err != nil {
-		return nil, fmt.Errorf("contextSchema: must be an object")
+	rawFields, err := decodeObj(rawSchema, "contextSchema: must be an object")
+	if err != nil {
+		return nil, err
 	}
 	fields := make(map[string]ContextField, len(rawFields))
 	for key, rawField := range rawFields {
-		if isJSONNull(rawField) {
-			return nil, fmt.Errorf("contextSchema.%s: must be an object", key)
-		}
-		var fieldObj map[string]json.RawMessage
-		if err := json.Unmarshal(rawField, &fieldObj); err != nil {
-			return nil, fmt.Errorf("contextSchema.%s: must be an object", key)
+		fieldObj, err := decodeObj(rawField, fmt.Sprintf("contextSchema.%s: must be an object", key))
+		if err != nil {
+			return nil, err
 		}
 		var cf ContextField
 		if rawScope, ok := fieldObj["scope"]; ok {
-			if isJSONNull(rawScope) {
-				return nil, fmt.Errorf("contextSchema.%s.scope: must be a string", key)
-			}
 			var scope string
-			if err := json.Unmarshal(rawScope, &scope); err != nil {
+			if isJSONNull(rawScope) || json.Unmarshal(rawScope, &scope) != nil {
 				return nil, fmt.Errorf("contextSchema.%s.scope: must be a string", key)
 			}
 			cf.Restrict = scope == "restrict"
 		}
 		if rawApplies, ok := fieldObj["applies_to"]; ok {
-			if isJSONNull(rawApplies) {
-				return nil, fmt.Errorf("contextSchema.%s.applies_to: must be a list of strings", key)
-			}
-			var rawElems []json.RawMessage
-			if err := json.Unmarshal(rawApplies, &rawElems); err != nil {
-				return nil, fmt.Errorf("contextSchema.%s.applies_to: must be a list of strings", key)
-			}
-			applies := make([]string, len(rawElems))
-			for i, rawElem := range rawElems {
-				if isJSONNull(rawElem) {
-					return nil, fmt.Errorf("contextSchema.%s.applies_to: must be a list of strings", key)
-				}
-				if err := json.Unmarshal(rawElem, &applies[i]); err != nil {
-					return nil, fmt.Errorf("contextSchema.%s.applies_to: must be a list of strings", key)
-				}
+			applies, err := decodeStringList(rawApplies, fmt.Sprintf("contextSchema.%s.applies_to: must be a list of strings", key))
+			if err != nil {
+				return nil, err
 			}
 			cf.AppliesTo = applies
 		}
 		fields[key] = cf
 	}
 	return &ContextSchema{Fields: fields}, nil
+}
+
+func (cs *ContextSchema) undeclaredKeys(ctx map[string][]string) []string {
+	var undeclared []string
+	for _, key := range slices.Sorted(maps.Keys(ctx)) {
+		if cs == nil {
+			undeclared = append(undeclared, key)
+		} else if _, ok := cs.Fields[key]; !ok {
+			undeclared = append(undeclared, key)
+		}
+	}
+	return undeclared
 }
 
 // ValidateGrant checks a grant's context keys against the MCP's declared schema.
@@ -129,13 +144,7 @@ func (cs *ContextSchema) ValidateGrant(mcpName string, ctx map[string][]string) 
 	if cs == nil || len(cs.Fields) == 0 {
 		return fmt.Errorf("mcp %q declares no context schema", mcpName)
 	}
-	var unknown []string
-	for _, key := range slices.Sorted(maps.Keys(ctx)) {
-		if _, ok := cs.Fields[key]; !ok {
-			unknown = append(unknown, key)
-		}
-	}
-	if len(unknown) > 0 {
+	if unknown := cs.undeclaredKeys(ctx); len(unknown) > 0 {
 		return fmt.Errorf("mcp %q does not declare context keys: %s", mcpName, strings.Join(unknown, ", "))
 	}
 	return nil
@@ -158,17 +167,7 @@ func Check(rules []Rule, mcp, name string, tool json.RawMessage, schema *Context
 		return ReasonNotReadOnly
 	}
 	if len(r.Context) > 0 {
-		var undeclared []string
-		for _, key := range slices.Sorted(maps.Keys(r.Context)) {
-			if schema == nil {
-				undeclared = append(undeclared, key)
-				continue
-			}
-			if _, ok := schema.Fields[key]; !ok {
-				undeclared = append(undeclared, key)
-			}
-		}
-		if len(undeclared) > 0 {
+		if undeclared := schema.undeclaredKeys(r.Context); len(undeclared) > 0 {
 			return ReasonUndeclaredContext + ": " + strings.Join(undeclared, ", ")
 		}
 	}

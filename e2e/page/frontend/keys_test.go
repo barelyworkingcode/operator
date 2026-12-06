@@ -20,7 +20,7 @@ var keysToolMu sync.Mutex
 func keysDeck(t *testing.T, v *page.View) (tab *page.Tab, ord []string, mid int, on func(id string)) {
 	t.Helper()
 	op1 := fx.Load(t).Node(0)
-	host := localHost(t, op1)
+	host := page.LocalHost(t, op1)
 	var s []string
 	for i := 0; i < 3; i++ {
 		n := op1.Session(t)
@@ -28,7 +28,7 @@ func keysDeck(t *testing.T, v *page.View) (tab *page.Tab, ord []string, mid int,
 		s = append(s, host+"/"+n)
 	}
 	tab = v.Open(t)
-	openCards(t, tab, s...)
+	tab.OpenPanes(t, s...)
 	tab.Eval(t, `phoneOrder()`, &ord)
 	pos := func(id string) int {
 		for i, o := range ord {
@@ -95,7 +95,7 @@ func TestKeysCustomAndIgnored(t *testing.T) {
 		}
 		tab, ord, mid, on := keysDeck(t, v)
 
-		tab.Eval(t, `(localStorage.setItem('op-page-keys', JSON.stringify({prev:'[',next:']',up:'\\'})), true)`, new(bool))
+		tab.SetStorage(t, "op-page-keys", `{"prev":"[","next":"]","up":"\\"}`)
 		tab.Reload(t)
 		tab.Settled(t)
 		tab.WaitSel(t, `.card[data-sid="`+ord[mid]+`"]`)
@@ -124,33 +124,22 @@ func keysTerminal(t *testing.T, v *page.View) {
 	op1 := fx.Load(t).Node(0)
 	tool := "keys-" + v.Name
 	keysToolMu.Lock()
-	r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
+	op1.AddTool(t, "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
 	keysToolMu.Unlock()
-	if r.Exit != 0 {
-		t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	name := fx.Name(t, "kt")
 	t.Cleanup(func() { op1.Op(t, "kill", name) })
-	if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name); r.Exit != 0 {
-		t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name)
 	peek := func() string {
 		t.Helper()
-		r := op1.Op(t, "peek", name, "-n", "200")
-		if r.Exit != 0 {
-			t.Fatalf("peek %s: exit %d: %s%s", name, r.Exit, r.Stdout, r.Stderr)
-		}
-		return r.Stdout
+		return op1.MustOp(t, "peek", name, "-n", "200").Stdout
 	}
 	fx.Eventually(t, 30*time.Second, func() bool { return strings.Contains(peek(), "standin-term ready") })
 
-	id := localHost(t, op1) + "/" + name
+	id := page.LocalHost(t, op1) + "/" + name
 	tab := v.Open(t)
 	// xterm sends nothing for Ctrl+/; Ctrl+A is a control key it sends (0x01) and the pty does not turn into a signal, so the up key is bound to a
-	tab.Eval(t, `(localStorage.setItem('op-page-keys', JSON.stringify({prev:',',next:'.',up:'a'})), true)`, new(bool))
-	openCards(t, tab, id)
-	tab.Tap(t, `.card[data-sid="`+id+`"] .chead`)
-	pane := ".pane"
+	tab.SetStorage(t, "op-page-keys", `{"prev":",","next":".","up":"a"}`)
+	pane := tab.OpenPane(t, id)
 	tab.WaitSel(t, pane+` .term[data-term="live"]`)
 
 	sink := pane + ` .xterm-helper-textarea`

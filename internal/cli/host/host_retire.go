@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -14,7 +13,6 @@ import (
 	"barelyworkingcode/operator/internal/cli/hostenv"
 	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/container"
-	"barelyworkingcode/operator/internal/container/runtimes"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/projecthost"
@@ -100,26 +98,18 @@ func reapRowlessContainers(ctx context.Context, deps base.Deps, file hosts.File,
 	if err != nil {
 		return err
 	}
-	for _, name := range container.Known() {
-		if !runtimes.SupportsOS(name, runtime.GOOS) {
-			continue
-		}
-		rt, err := deps.Runtimes(name)
-		if err != nil {
-			return err
-		}
-		inv, ok := rt.(container.Inventory)
-		if !ok {
-			continue
+	return hostenv.ForEachInventory(deps, func(_ string, rt container.Runtime, inv container.Inventory) error {
+		if inv == nil {
+			return nil
 		}
 		if err := rt.Check(ctx); errors.Is(err, container.ErrUnavailable) {
-			continue
+			return nil
 		} else if err != nil {
 			return err
 		}
 		held, err := inv.Containers(ctx, container.TopicLabel)
 		if errors.Is(err, container.ErrUnavailable) {
-			continue
+			return nil
 		}
 		if err != nil {
 			return err
@@ -129,8 +119,8 @@ func reapRowlessContainers(ctx context.Context, deps base.Deps, file hosts.File,
 				reapRowless(ctx, rt, c, force, sweep)
 			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // reapRowless checks /work of one rowless container (unless force or TestRunLabel) and stops and destroys it.
@@ -290,6 +280,22 @@ func RetireIdleProjectWorkers(ctx context.Context, deps base.Deps, key string) (
 	return retireMatching(ctx, deps, func(h hosts.Host) bool {
 		c := h.Container
 		return c.Worker && c.Project == key && c.Topic == "" && !c.Starting
+	})
+}
+
+// RetireIdleWorkers removes safe, unassigned workers named in names. It takes the launch lock itself.
+func RetireIdleWorkers(ctx context.Context, deps base.Deps, names map[string]bool) (WorkerSweep, error) {
+	if len(names) == 0 {
+		return WorkerSweep{}, nil
+	}
+	unlock, err := projecthost.Lock(ctx, deps.StateDir)
+	if err != nil {
+		return WorkerSweep{}, err
+	}
+	defer unlock()
+	return retireMatching(ctx, deps, func(h hosts.Host) bool {
+		c := h.Container
+		return c.Worker && c.Topic == "" && !c.Starting && names[h.Name]
 	})
 }
 

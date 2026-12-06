@@ -5,8 +5,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/x509"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -34,6 +32,8 @@ func main() {
 		err = login(os.Args[2:])
 	case len(os.Args) >= 2 && os.Args[1] == "key":
 		err = key()
+	case len(os.Args) == 3 && os.Args[1] == "rmdev":
+		err = rmdev(os.Args[2])
 	case len(os.Args) >= 2 && os.Args[1] == "hold":
 		err = hold(os.Args[2:])
 	case len(os.Args) >= 2 && os.Args[1] == "settle":
@@ -43,19 +43,13 @@ func main() {
 	case len(os.Args) >= 2 && os.Args[1] == "down":
 		err = down()
 	default:
-		fmt.Fprintln(os.Stderr, "usage: fixture up [--nodes 3] [--net loop] [--run id] | fixture down | fixture login --home <dir> --key <file> | fixture key (tailscale: prints one join key) | fixture settle (kills left nodes, stale registry entries and left sessions) | fixture hold --home <dir> (credential on stdin)")
+		fmt.Fprintln(os.Stderr, "usage: fixture up [--nodes 3] [--net loop] [--run id] | fixture down | fixture login --home <dir> --key <file> | fixture key (tailscale: prints one join key) | fixture rmdev <hostname> (tailscale: deletes that device) | fixture settle (kills left nodes, stale registry entries and left sessions) | fixture hold --home <dir> (credential on stdin)")
 		os.Exit(2)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fixture:", err)
 		os.Exit(1)
 	}
-}
-
-type stored struct {
-	Key     []byte `json:"key"` // PKCS8 DER
-	CredID  string `json:"credential_id"`
-	Counter uint32 `json:"counter"`
 }
 
 func login(args []string) error {
@@ -67,29 +61,23 @@ func login(args []string) error {
 		return fmt.Errorf("--home and --key are required")
 	}
 	env := append(os.Environ(), "HOME="+*home, "OP_CREDENTIAL=", "OP_SESSION=")
-	if err := os.MkdirAll(filepath.Dir(*keyFile), 0o700); err != nil {
-		return err
+	cred := filepath.Join(*home, ".optest", "credential")
+	err := loginAt(env, *keyFile, cred)
+	if err != nil && strings.Contains(err.Error(), "passkey is on the chief node") {
+		// A node pinned to a chief holds no login: its console is the owner.
+		fmt.Println("pinned to a chief: no login")
+		return writeCredential(cred, nil)
 	}
+	return err
+}
 
-	var st stored
-	var key *ecdsa.PrivateKey
-	if b, err := os.ReadFile(*keyFile); err == nil {
-		if err := json.Unmarshal(b, &st); err != nil {
-			return err
-		}
-		if key, err = x509.ParseECPrivateKey(st.Key); err != nil {
-			return err
-		}
-	} else {
-		k, id, err := passkey.NewKey()
+func loginAt(env []string, keyFile, cred string) error {
+	st, key, err := passkey.LoadKey(keyFile)
+	if err != nil {
+		st, key, err = passkey.NewStoredKey()
 		if err != nil {
 			return err
 		}
-		der, err := x509.MarshalECPrivateKey(k)
-		if err != nil {
-			return err
-		}
-		key, st = k, stored{Key: der, CredID: id}
 		url, wait, err := begin(env, false, "--enroll")
 		if err != nil {
 			return err
@@ -102,7 +90,7 @@ func login(args []string) error {
 			return err
 		}
 		fmt.Println("enrolled")
-		if err := save(*keyFile, st); err != nil {
+		if err := passkey.SaveKey(keyFile, st); err != nil {
 			return err
 		}
 	}
@@ -120,17 +108,12 @@ func login(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := save(*keyFile, st); err != nil {
+	if err := passkey.SaveKey(keyFile, st); err != nil {
 		return err
 	}
-	cred := filepath.Join(*home, ".optest", "credential")
-	if err := os.MkdirAll(filepath.Dir(cred), 0o700); err != nil {
+	if err := writeCredential(cred, bytes.TrimSpace(tok)); err != nil {
 		return err
 	}
-	if err := os.WriteFile(cred, bytes.TrimSpace(tok), 0o600); err != nil {
-		return err
-	}
-	_ = os.Chmod(cred, 0o600)
 
 	c := exec.Command("op", "owner", "status", "--json")
 	c.Env = append(env, "OP_CREDENTIAL="+string(bytes.TrimSpace(tok)))
@@ -144,14 +127,6 @@ func login(args []string) error {
 	json.Unmarshal(out, &s)
 	fmt.Println("logged in until", s.ExpiresAt)
 	return nil
-}
-
-func save(path string, st stored) error {
-	b, _ := json.Marshal(st)
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		return err
-	}
-	return os.Chmod(path, 0o600)
 }
 
 var lastOut *bytes.Buffer
@@ -169,13 +144,14 @@ func begin(env []string, token bool, flags ...string) (string, func() error, err
 	c.Env = env
 	out := &bytes.Buffer{}
 	lastOut = out
+	var said strings.Builder // the scanned stream, so a refusal reaches the error
 	var r io.ReadCloser
 	var err error
 	if token {
 		c.Stdout = out
 		r, err = c.StderrPipe()
 	} else {
-		c.Stderr = os.Stderr
+		c.Stderr = io.MultiWriter(os.Stderr, &said)
 		r, err = c.StdoutPipe()
 	}
 	if err != nil {
@@ -191,7 +167,11 @@ func begin(env []string, token bool, flags ...string) (string, func() error, err
 		defer close(done)
 		sent := false
 		for sc.Scan() {
-			if l := sc.Text(); !sent && strings.HasPrefix(l, "url: ") {
+			l := sc.Text()
+			if token {
+				said.WriteString(l + "\n")
+			}
+			if !sent && strings.HasPrefix(l, "url: ") {
 				urlc <- strings.TrimPrefix(l, "url: ")
 				sent = true
 			}
@@ -205,11 +185,21 @@ func begin(env []string, token bool, flags ...string) (string, func() error, err
 	case u, ok := <-urlc:
 		if !ok {
 			wait()
-			return "", nil, fmt.Errorf("op owner login printed no url")
+			return "", nil, fmt.Errorf("op owner login printed no url: %s", said.String())
 		}
 		return u, wait, nil
 	case <-time.After(30 * time.Second):
 		c.Process.Kill()
 		return "", nil, fmt.Errorf("op owner login printed no url in 30s")
 	}
+}
+
+func writeCredential(path string, tok []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, tok, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }

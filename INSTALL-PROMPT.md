@@ -84,6 +84,11 @@ Walk the user through each step in the Tailscale admin console. Tell them exactl
      }
    ]
    ```
+   Only if the user runs the op app on a phone or Mac, also merge these entries, but only once every node runs a release in which only a device tagged exactly `tag:op` is a host node (`op version` on each node; ask the user if unsure). The device is then tagged `tag:op-human` in the admin console and named `human-<label>`:
+   ```json
+   "tagOwners": { "tag:op-human": ["autogroup:admin"] },
+   "acls": [ {"action": "accept", "src": ["tag:op-human"], "dst": ["tag:op-chief:*", "tag:op:*", "tag:op-worker:*"]} ]
+   ```
 3. **Create two OAuth clients** at `https://login.tailscale.com/admin/settings/oauth`:
    - **`tailscale-oauth`**: scopes `auth_keys` (write) and `devices:core` (write), tag `tag:op`.
    - **`tailscale-oauth-chief`**: scope `auth_keys` (write), tag `tag:op-chief`.

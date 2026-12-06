@@ -378,7 +378,7 @@ func (s *session) request(f protocol.Frame) {
 		s.refuse(info, protocol.CodeUnknownMethod, fmt.Sprintf("no method %q", f.Method), "see docs/PROTOCOL.md for the methods")
 		return
 	}
-	req := Request{ID: f.ID, Method: f.Method, Trace: f.Trace, Params: f.Params, Caller: s.caller}
+	req := s.requestOf(f)
 	var held <-chan owner.AskOutcome
 	var ask owner.Ask
 	if asked {
@@ -403,17 +403,7 @@ func (s *session) request(f protocol.Frame) {
 			}
 		}
 		result, err := h(c.ctx, req)
-		if err != nil {
-			s.finish(c, errorFrame(c.id, asProtocolError(err)), err)
-			return
-		}
-		b, merr := json.Marshal(result)
-		if merr != nil {
-			perr := &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("encode the result: %v", merr)}
-			s.finish(c, errorFrame(c.id, perr), perr)
-			return
-		}
-		s.finish(c, protocol.Frame{ID: c.id, Type: protocol.TypeResponse, Result: b}, nil)
+		s.finishResult(c, result, err, false)
 	}()
 }
 

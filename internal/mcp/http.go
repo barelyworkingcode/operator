@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -86,7 +85,7 @@ func (c *httpConn) request(ctx context.Context, method string, params any) (json
 	c.next++
 	id := c.next
 	c.mu.Unlock()
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	body, err := rpcRequest(id, method, params)
 	if err != nil {
 		return nil, errors.New("cannot encode HTTP MCP request")
 	}
@@ -132,7 +131,7 @@ func (c *httpConn) request(ctx context.Context, method string, params any) (json
 func (c *httpConn) notify(method string) error {
 	ctx, cancel := context.WithTimeout(c.ctx, httpNotifyTimeout)
 	defer cancel()
-	body, err := json.Marshal(map[string]string{"jsonrpc": "2.0", "method": method})
+	body, err := rpcNotify(method)
 	if err != nil {
 		return errors.New("cannot encode HTTP MCP notification")
 	}
@@ -229,8 +228,7 @@ func readHTTPReply(res *http.Response, id int64) (inbound, error) {
 }
 
 func readSSEReply(r io.Reader, id int64) (inbound, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), maxLine)
+	sc := newLineScanner(r)
 	var data bytes.Buffer
 	for sc.Scan() {
 		line := sc.Bytes()

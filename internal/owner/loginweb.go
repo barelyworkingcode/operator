@@ -38,7 +38,12 @@ func (m *Store) flowHandler(f *flow, host string) http.Handler {
 		if mode == "recover" {
 			mode = "enroll" // the page runs the same registration ceremony
 		}
-		_, _ = w.Write(bytes.Replace(loginPage, []byte("__MODE__"), []byte(mode), 1))
+		pairName := []byte(`""`)
+		if f.pair != nil {
+			pairName, _ = json.Marshal(f.pair.Device)
+		}
+		page := bytes.Replace(loginPage, []byte("__MODE__"), []byte(mode), 1)
+		_, _ = w.Write(bytes.Replace(page, []byte("__PAIR__"), pairName, 1))
 	}))
 	mux.HandleFunc("POST /login/"+f.code+"/options", guard(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -59,17 +64,10 @@ func (m *Store) flowHandler(f *flow, host string) http.Handler {
 		}
 		f.mu.Unlock()
 		if f.kind == "login" || f.kind == "release_grant" {
-			allow := []map[string]string{}
-			for _, id := range m.PasskeyIDsFor(f.rpID) {
-				allow = append(allow, map[string]string{"type": "public-key", "id": id})
-			}
-			reply(w, http.StatusOK, map[string]any{"mode": "get", "challenge": challenge, "rpId": f.rpID, "allowCredentials": allow})
+			reply(w, http.StatusOK, map[string]any{"mode": "get", "challenge": challenge, "rpId": f.rpID, "allowCredentials": AllowCredentials(m.PasskeyIDsFor(f.rpID))})
 			return
 		}
-		reply(w, http.StatusOK, map[string]any{
-			"mode": "create", "challenge": challenge, "rpId": f.rpID, "algs": []int{algES256},
-			"user": map[string]string{"id": f.userID, "name": "owner", "displayName": "Owner"},
-		})
+		reply(w, http.StatusOK, createOptions(challenge, f.rpID, f.userID))
 	}))
 	mux.HandleFunc("POST /login/"+f.code+"/finish", guard(func(w http.ResponseWriter, r *http.Request) {
 		// The challenge is spent by the first finish that sees it, right or wrong.
@@ -85,14 +83,13 @@ func (m *Store) flowHandler(f *flow, host string) http.Handler {
 		}
 		var reg Registration
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
-		if err == nil && f.kind == "login" {
-			if err = m.completeLogin(f, body, challenge); err == nil {
-				reply(w, http.StatusOK, map[string]bool{"ok": true})
-				m.endFlow(f, FlowLoggedIn, "")
-				return
+		if err == nil && (f.kind == "login" || f.kind == "release_grant") {
+			if f.kind == "login" {
+				err = m.completeLogin(f, body, challenge)
+			} else {
+				err = m.completeReleaseGrant(f, body, challenge, proposal)
 			}
-		} else if err == nil && f.kind == "release_grant" {
-			if err = m.completeReleaseGrant(f, body, challenge, proposal); err == nil {
+			if err == nil {
 				reply(w, http.StatusOK, map[string]bool{"ok": true})
 				m.endFlow(f, FlowLoggedIn, "")
 				return

@@ -21,15 +21,6 @@ type goalResp struct {
 	Goals []struct{ ID, Text string }
 }
 
-func mustOp(t *testing.T, n *fx.Node, args ...string) fx.Result {
-	t.Helper()
-	r := n.Op(t, args...)
-	if r.Exit != 0 {
-		t.Fatalf("op %v: exit %d: %s%s", args, r.Exit, r.Stdout, r.Stderr)
-	}
-	return r
-}
-
 func logHas(n *fx.Node, opName, id string) bool {
 	raw, err := os.ReadFile(filepath.Join(n.Home, ".op", "log", "op.jsonl"))
 	return err == nil && strings.Contains(string(raw), `"op":"`+opName+`"`) && strings.Contains(string(raw), id)
@@ -43,7 +34,7 @@ func TestGoalAddOK(t *testing.T) {
 	}
 	n.StartChief(t)
 	var added, listed goalResp
-	mustOp(t, n, "goal", "add", "Ship release checklist", "--json").JSON(t, &added)
+	n.MustOpJSON(t, &added, "goal", "add", "Ship release checklist", "--json")
 	if info, err := os.Stat(filepath.Join(n.Home, ".op", "goals.json")); added.Goal.ID != "g-1" || added.Goal.Text != "Ship release checklist" || err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("goal add: %+v err=%v info=%v", added.Goal, err, info)
 	}
@@ -59,22 +50,22 @@ func TestGoalAddOK(t *testing.T) {
 	}
 	n.WaitState(t, "chief", "needs-you")
 	peekHas("unanswered owner questions:", "q-000001")
-	mustOp(t, n, "answer", "chief", "q-000001", "--dismiss")
+	n.MustOp(t, "answer", "chief", "q-000001", "--dismiss")
 	n.WaitState(t, "chief", "idle")
-	mustOp(t, n, "send", "chief", "standin crash")
+	n.MustOp(t, "send", "chief", "standin crash")
 	peekHas("tool_died", "auto-resumed")
 	n.WaitState(t, "chief", "idle")
-	mustOp(t, n, "slash", "chief", "/clear")
-	mustOp(t, n, "stop", "chief")
+	n.MustOp(t, "slash", "chief", "/clear")
+	n.MustOp(t, "stop", "chief")
 	n.WaitState(t, "chief", "exited")
-	mustOp(t, n, "resume", "chief")
+	n.MustOp(t, "resume", "chief")
 	n.WaitState(t, "chief", "idle")
-	mustOp(t, n, "goal", "ls", "--json").JSON(t, &listed)
+	n.MustOpJSON(t, &listed, "goal", "ls", "--json")
 	if len(listed.Goals) != 1 || listed.Goals[0].ID != "g-1" {
 		t.Fatalf("goal ls after clear/stop/resume: %+v", listed.Goals)
 	}
 	// C1, C2: with no goal left, a killed node's chief is resumed and the new node names the dead pid.
-	mustOp(t, n, "goal", "done", "g-1")
+	n.MustOp(t, "goal", "done", "g-1")
 	opLog := func() string {
 		raw, _ := os.ReadFile(filepath.Join(n.Home, ".op", "log", "op.jsonl"))
 		return string(raw)
@@ -89,7 +80,12 @@ func TestGoalAddOK(t *testing.T) {
 	if err := proc.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	mustOp(t, n, "node", "up")
+	// Until the kernel tears the killed node down, its socket still accepts and node up answers "already running".
+	fx.Eventually(t, 20*time.Second, func() bool {
+		var up struct{ Started bool }
+		r := n.Op(t, "node", "up", "--json")
+		return r.Exit == 0 && json.Unmarshal([]byte(r.Stdout), &up) == nil && up.Started
+	})
 	fx.Eventually(t, 20*time.Second, func() bool { return strings.Count(opLog(), "session.goal_resume") > before })
 	n.WaitState(t, "chief", "idle")
 	warned := false

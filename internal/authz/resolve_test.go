@@ -19,6 +19,7 @@ type shellOwner struct{}
 
 func (shellOwner) HoldsPasskey() bool                              { return true }
 func (shellOwner) UseLogin(string) bool                            { return true }
+func (shellOwner) UsePeerLogin(string, string) bool                { return false }
 func (shellOwner) Verify(string) (kind, guid, jti string, ok bool) { return "", "", "", false }
 func (shellOwner) Boot() string                                    { return "boot" }
 func (shellOwner) SessionLogin(guid string) (string, bool)         { return "j-shell", guid == "g" }

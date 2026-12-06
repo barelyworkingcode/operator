@@ -54,6 +54,8 @@ type PsRow struct {
 
 	Cache *CacheBrief `json:"cache,omitempty"` // every row of a non-terminal session whose adapter reports a cache, zero value included
 
+	CanCancel bool `json:"can_cancel"` // a non-terminal session whose adapter can interrupt a turn; an older node has no key
+
 	ColdDueAt *time.Time `json:"cold_due_at,omitempty"` // a cold-restart chief with a known due time only
 
 	Waiting *WaitingBrief `json:"waiting,omitempty"` // a declared wait that still stands
@@ -153,6 +155,9 @@ func (m *Manager) ps(_ context.Context, req serve.Request) (any, error) {
 			row.Effort = effortOf(st, meta)
 			b := briefOf(st.Context)
 			row.Context = &b
+			if a, ok := adapter.Lookup(meta.Adapter); ok {
+				_, row.CanCancel = a.(adapter.Interrupter)
+			}
 			if reportsCache(meta.Adapter) {
 				cb := briefOfCache(st.Cache)
 				row.Cache = &cb

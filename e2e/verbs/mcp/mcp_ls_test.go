@@ -19,8 +19,8 @@ func TestMcpLsOK(t *testing.T) {
 	if s.State != "ready" || len(s.Tools) != 3 {
 		t.Fatalf("mcp ls --json: %+v", s)
 	}
-	r := op1.Op(t, "mcp", "ls")
-	if r.Exit != 0 || !strings.Contains(r.Stdout, name) || !strings.Contains(r.Stdout, "ready") {
-		t.Fatalf("text mcp ls: exit %d: %s", r.Exit, r.Stdout)
+	r := op1.MustOp(t, "mcp", "ls")
+	if !strings.Contains(r.Stdout, name) || !strings.Contains(r.Stdout, "ready") {
+		t.Fatalf("text mcp ls: %s", r.Stdout)
 	}
 }

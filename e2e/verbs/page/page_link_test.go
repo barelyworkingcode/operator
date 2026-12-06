@@ -21,9 +21,7 @@ import (
 func pageNode(t *testing.T) *fx.Node {
 	t.Helper()
 	n := fx.Load(t).StartNode(t, "page", fx.NoJoin())
-	if r := n.Op(t, "node", "up", "--page"); r.Exit != 0 {
-		t.Fatalf("node up --page: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "up", "--page")
 	return n
 }
 
@@ -33,12 +31,8 @@ func startChief(t *testing.T, n *fx.Node) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if r := n.Op(t, "chief", "set", "--tool", "claude", "--dir", dir); r.Exit != 0 {
-		t.Fatalf("chief set: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "start", "chief"); r.Exit != 0 {
-		t.Fatalf("start chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "chief", "set", "--tool", "claude", "--dir", dir)
+	n.MustOp(t, "start", "chief")
 	t.Cleanup(func() { n.Op(t, "kill", "chief") })
 	n.WaitState(t, "chief", "idle")
 }
@@ -46,14 +40,10 @@ func startChief(t *testing.T, n *fx.Node) {
 func TestPageLinkOK(t *testing.T) {
 	t.Parallel()
 	n := pageNode(t)
-	r := n.Op(t, "page", "link", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("page link: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var res struct {
 		URL string `json:"url"`
 	}
-	r.JSON(t, &res)
+	n.MustOpJSON(t, &res, "page", "link", "--json")
 	u, err := url.Parse(res.URL)
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" {
 		t.Fatalf("url %q is not http://127.0.0.1:<port>/...", res.URL)
@@ -70,8 +60,8 @@ func TestPageLinkOK(t *testing.T) {
 		t.Fatalf("GET %s: status %d, want 200", res.URL, resp.StatusCode)
 	}
 	// --open: the box has no browser, so op prints the link and says no opener was found.
-	o := n.Op(t, "page", "link", "--open")
-	if o.Exit != 0 || !strings.Contains(o.Stdout, "http://127.0.0.1:") {
-		t.Fatalf("page link --open: exit %d, no page URL printed: %s%s", o.Exit, o.Stdout, o.Stderr)
+	o := n.MustOp(t, "page", "link", "--open")
+	if !strings.Contains(o.Stdout, "http://127.0.0.1:") {
+		t.Fatalf("page link --open: no page URL printed: %s%s", o.Stdout, o.Stderr)
 	}
 }

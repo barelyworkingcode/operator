@@ -1,7 +1,6 @@
 package adapter
 
 import (
-	"slices"
 	"strings"
 )
 
@@ -23,7 +22,7 @@ func (terminal) Caps() Capabilities { return Capabilities{TerminalOnly: true} }
 
 func (terminal) Command(l Launch) (argv, env []string) {
 	argv = append([]string{l.Path}, l.Args...)
-	return argv, append(slices.Clone(l.Env), l.ConfigEnv...)
+	return argv, joinEnv(l.Env, l.ConfigEnv)
 }
 
 // Message is the keys of text: each newline is a carriage return, and one more ends the line unless the text did.

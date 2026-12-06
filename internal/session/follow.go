@@ -7,7 +7,6 @@ import (
 
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/serve"
-	"barelyworkingcode/operator/internal/term"
 )
 
 const (
@@ -66,82 +65,12 @@ func (m *Manager) terminal(ctx context.Context, req serve.Request, b *serve.Byte
 	case st.State == Starting:
 		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("session local/%s is starting", p.Name), Hint: "try again"}
 	}
-	tp, v := m.joinFollower(p.Name, req.Trace)
+	tp, v := m.joinWith(p.Name, func(tp Terminal, _ *entry) (*Viewer, bool) { return tp.Viewers().JoinFollower(req.Trace) })
 	if v == nil {
 		if _, _, err := m.Lookup(p.Name); err == nil && rec.Status().State.Ended() {
 			return nil, endedDuringAttach(rec, ", so it was not followed")
 		}
 		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("session local/%s cannot be followed now", p.Name), Hint: "try again"}
 	}
-	return m.serveFollower(ctx, req, b, rec, tp, v)
-}
-
-func (m *Manager) joinFollower(name, trace string) (Terminal, *Viewer) {
-	return m.joinWith(name, func(tp Terminal, _ *entry) (*Viewer, bool) { return tp.Viewers().JoinFollower(trace) })
-}
-
-func (m *Manager) serveFollower(ctx context.Context, req serve.Request, b *serve.Bytes, rec *Record, tp Terminal, v *Viewer) (any, error) {
-	hello := map[string]any{"kind": controlAttached, "cols": v.joinSize.Cols, "rows": v.joinSize.Rows, "input": false}
-	return m.serveStream(ctx, req, b, rec, tp, v, hello, "terminal stream", "reopen the pane", func() string { return m.followPump(b, rec, tp, v, req.Trace) })
-}
-
-// followPump moves screen bytes and size notices out and a follower's frames in. Keys the follower sends
-// while its input is off are dropped, with one warning per stream.
-func (m *Manager) followPump(b *serve.Bytes, rec *Record, tp Terminal, v *Viewer, trace string) string {
-	pty := tp.Pty()
-	warned := false
-	for {
-		select {
-		case chunk, open := <-v.out:
-			if !open {
-				<-tp.Exited()
-				return endTool
-			}
-			if b.Data(chunk) != nil {
-				return endWrite
-			}
-		case size := <-v.sizes:
-			if b.Control(map[string]any{"kind": controlSize, "cols": size.Cols, "rows": size.Rows}) != nil {
-				return endWrite
-			}
-		case <-v.dropped:
-			return endSlow
-		case f, ok := <-b.Recv():
-			if !ok {
-				return endLeft
-			}
-			switch f.Type {
-			case protocol.TypeData:
-				if v.input.Load() {
-					tp.Viewers().typed.Store(true)
-					_, _ = pty.Write(f.Data)
-				} else if !warned {
-					warned = true
-					m.log(rec.Name(), "session.follow", "warn", fmt.Sprintf("keys from a follower of %s were dropped: its input is off", rec.Name()), trace, nil)
-				}
-			case protocol.TypeControl:
-				var c AttachControl
-				if json.Unmarshal(f.Control, &c) != nil {
-					continue
-				}
-				switch c.Kind {
-				case controlDetach:
-					return endDetach
-				case controlTake, controlRelease:
-					tp.Viewers().SetInput(v, c.Kind == controlTake)
-					if b.Control(map[string]any{"kind": controlInput, "on": c.Kind == controlTake}) != nil {
-						return endWrite
-					}
-				case controlResize:
-					if c.Cols > 0 && c.Cols <= maxTermDim && c.Rows > 0 && c.Rows <= maxTermDim {
-						tp.Viewers().SizeFollower(v, term.Size{Cols: uint16(c.Cols), Rows: uint16(c.Rows)})
-					}
-				case controlUnsize:
-					tp.Viewers().UnsizeFollower(v)
-				}
-			}
-		case <-tp.Exited():
-			return flush(b, v)
-		}
-	}
+	return m.serveViewer(ctx, req, b, rec, tp, v)
 }

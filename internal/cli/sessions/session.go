@@ -11,11 +11,15 @@ import (
 	"time"
 	"unicode"
 
+	"barelyworkingcode/operator/internal/agent"
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/peerworkers"
+	"barelyworkingcode/operator/internal/project"
+	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/session"
+	"barelyworkingcode/operator/internal/workers"
 )
 
 const (
@@ -157,4 +161,107 @@ func NeedsYouText(t link.SessionTarget, qs []session.Question, hint string, now 
 
 func TooLargeMessage(detail string) *base.Error {
 	return base.Usage("a request frame is at most 1 MiB; shorten it, or put the rest in a file the session reads itself", "%s", detail)
+}
+
+// PeerWorkerMode reads host's worker mode from node.stats on an open connection.
+// Absent workers or CodeUnknownMethod means workers.Host.
+func PeerWorkerMode(ctx context.Context, peer *client.Conn, host string) (workers.Mode, error) {
+	var st struct {
+		Workers string `json:"workers"`
+	}
+	if err := peer.Call(ctx, "node.stats", struct{}{}, &st); err != nil {
+		var perr *protocol.Error
+		if errors.As(err, &perr) && perr.Code == protocol.CodeUnknownMethod {
+			return workers.Host, nil
+		}
+		return "", link.NodeCallError(host, fmt.Errorf("node.stats: %w", err))
+	}
+	if m, err := workers.Valid(st.Workers); err == nil {
+		return m, nil
+	}
+	return workers.Host, nil
+}
+
+func LoadProjects(stateDir string) (project.File, error) {
+	projects, err := project.Load(stateDir)
+	if err != nil {
+		return project.File{}, base.Failed("check projects.json", "%v", err)
+	}
+	return projects, nil
+}
+
+func CheckHost(projects project.File, place, name, dir string) error {
+	if r := projects.CheckHost(place, name, dir); r != nil {
+		return base.Usage(r.Hint(), "%s", r.Error())
+	}
+	return nil
+}
+
+func CheckProjectHost(stateDir, place, name, dir string) error {
+	projects, err := LoadProjects(stateDir)
+	if err != nil {
+		return err
+	}
+	return CheckHost(projects, place, name, dir)
+}
+
+// SendPeerBrief connects to host (waiting on the tailnet) and sends brief to sessionName.
+// If wrapCallErr is non-nil, conn.Call errors are passed through it.
+func SendPeerBrief(ctx context.Context, deps base.Deps, host, trace, sessionName, brief string, wrapCallErr func(error) error) (session.SendResult, error) {
+	var sent session.SendResult
+	conn, err := link.ConnectPeerWait(ctx, deps, host, trace)
+	if err != nil {
+		return sent, err
+	}
+	defer conn.Close()
+	if err := conn.Call(ctx, "send", session.SendParams{Name: sessionName, Text: brief}, &sent); err != nil {
+		if wrapCallErr != nil {
+			return sent, wrapCallErr(err)
+		}
+		return sent, err
+	}
+	return sent, nil
+}
+
+// RecordPeerWorker writes a peer worker's container record to peerworkers when c is non-nil.
+func RecordPeerWorker(stateDir, node, host, sessionName string, c *session.WorkerContainer) error {
+	if c == nil {
+		return nil
+	}
+	record := peerworkers.Record{Host: host, Node: node, Name: c.Name, Image: c.Image, Runtime: c.Runtime, Mounts: c.Mounts}
+	if err := peerworkers.Put(stateDir, record); err != nil {
+		target := link.SessionTarget{Host: host, Name: sessionName}
+		return base.Failed("check that the state folder is writable", "%s started, but its container could not be recorded: %v", target, err)
+	}
+	return nil
+}
+
+// ValidModelFlag validates --model when set. If example is non-empty, it is appended to the hint after ": ".
+func ValidModelFlag(c base.Call, example string) (string, error) {
+	v, ok := c.Flags["--model"]
+	if !ok {
+		return "", nil
+	}
+	if v == "" || session.ValidModel(v) != nil {
+		hint := "pass one model name of letters, digits and . _ : / @ [ ] -, not starting with a dash"
+		if example != "" {
+			hint += ": " + example
+		}
+		return "", base.Usage(hint, "%q is not a model name", v)
+	}
+	return v, nil
+}
+
+// ResolveAgent validates name (with invalidHint when non-empty) and fetches its snapshot from the local node.
+func ResolveAgent(deps base.Deps, trace, name, invalidHint string) (*agent.Snapshot, error) {
+	if invalidHint != "" {
+		if err := agent.ValidName(name); err != nil {
+			return nil, base.Usage(invalidHint, "%q is not an agent name: %v", name, err)
+		}
+	}
+	var res agent.ShowResult
+	if err := link.CallNode(deps, hosts.Local, trace, "agent.show", agent.ShowParams{Name: name}, &res); err != nil {
+		return nil, err
+	}
+	return &res.Snapshot, nil
 }

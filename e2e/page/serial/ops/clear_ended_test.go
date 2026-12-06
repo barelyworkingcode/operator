@@ -20,22 +20,18 @@ func terminal(t *testing.T, op1 *fx.Node, tool, script, prefix string) string {
 	t.Helper()
 	name := fx.Name(t, prefix)
 	t.Cleanup(func() { op1.Op(t, "kill", name) })
-	if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name); r.Exit != 0 {
-		t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name)
 	return name
 }
 
 func TestClearEnded(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		one.Lock()
-		defer one.Unlock()
+		t.Cleanup(one.Unlock)
 		op1 := fx.Load(t).Node(0)
 		quick, long := "clear-ended-quick-"+v.Name, "clear-ended-long-"+v.Name
 		for tool, script := range map[string]string{quick: "exit 0", long: "sleep 600"} {
-			if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "terminal", "--path", "/bin/sh", "--arg", "-c", "--arg", script); r.Exit != 0 {
-				t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.AddTool(t, "local", tool, "--adapter", "terminal", "--path", "/bin/sh", "--arg", "-c", "--arg", script)
 		}
 		a := terminal(t, op1, quick, "", "ce")
 		b := terminal(t, op1, quick, "", "ce")
@@ -44,17 +40,7 @@ func TestClearEnded(t *testing.T) {
 		op1.WaitState(t, b, "exited")
 		op1.WaitState(t, live, "running")
 
-		var d struct{ Hosts []struct{ Name, Kind string } }
-		op1.Op(t, "node", "ls", "--json").JSON(t, &d)
-		local := ""
-		for _, h := range d.Hosts {
-			if h.Kind == "local" {
-				local = h.Name
-			}
-		}
-		if local == "" {
-			t.Fatalf("op node ls lists no local host: %+v", d.Hosts)
-		}
+		local := page.LocalHost(t, op1)
 		row := func(n string) string { return `[data-sid="` + local + "/" + n + `"]` }
 
 		tab := v.Open(t)

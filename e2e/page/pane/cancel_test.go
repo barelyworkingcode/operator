@@ -4,7 +4,6 @@
 package pane
 
 import (
-	"encoding/json"
 	"testing"
 
 	"barelyworkingcode/operator/e2e/fx"
@@ -16,43 +15,34 @@ func TestPaneCancel(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.Hold(t, name)
-
-		var d struct {
-			Hosts []struct{ Name, Kind string }
-		}
-		op1.Op(t, "node", "ls", "--json").JSON(t, &d)
-		local := ""
-		for _, h := range d.Hosts {
-			if h.Kind == "local" {
-				local = h.Name
-			}
-		}
-		if local == "" {
-			t.Fatalf("op node ls lists no local host: %+v", d.Hosts)
+		if !op1.MustPsRow(t, name).CanCancel {
+			t.Fatalf("ps: claude can_cancel false, want true")
 		}
 
-		// The page restores its open panes from localStorage at load: set the key, then reload.
-		tab := v.Open(t)
-		open, _ := json.Marshal([]string{local + "/" + name})
-		key, _ := json.Marshal(string(open))
-		tab.Eval(t, "(localStorage.setItem('op-page-open', "+string(key)+"), true)", new(bool))
-		tab.Reload(t)
-
-		pane := `.pane[data-sid="` + local + "/" + name + `"]`
-		if v.Touch {
-			// The phone shows one pane at a time: a tap on the session's card zooms to it, and that pane has no data-sid.
-			tab.Tap(t, `.card[data-sid="`+local+"/"+name+`"]`)
-			pane = ".pane"
+		tool, agy := fx.Name(t, "agy"), fx.Name(t, "agyc")
+		op1.AddTool(t, "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin)
+		op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", agy)
+		t.Cleanup(func() { op1.Op(t, "kill", agy) })
+		op1.WaitState(t, agy, "idle")
+		atab, apane := v.OpenPane(t, op1, agy)
+		op1.Hold(t, agy)
+		if op1.MustPsRow(t, agy).CanCancel {
+			t.Fatalf("ps: agy can_cancel true, want false")
 		}
+		atab.WaitSel(t, apane+` .mark[data-state="busy"]`)
+		if n := atab.Count(t, apane+` [data-act="cancel"]`); n != 0 {
+			t.Fatalf("agy pane shows %d Cancel buttons, want 0", n)
+		}
+		atab.Close()
+
+		tab, pane := v.OpenPane(t, op1, name)
 		tab.WaitSel(t, pane+` .mark[data-state="busy"]`)
 		// The page has no Cancel in the pane menu: it is the action slot, in the head on the phone and in the bar on the tablet.
 		cancel := pane + ` [data-act="cancel"]`
 		tab.WaitSel(t, cancel)
 		tab.Tap(t, cancel)
 
-		if r := op1.Op(t, "wait", name, "--timeout", "20s"); r.Exit != 0 {
-			t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "wait", name, "--timeout", "20s")
 		row := op1.WaitState(t, name, "idle")
 		if row.Reason != "cancelled" {
 			t.Fatalf("ps: reason %q, want cancelled", row.Reason)

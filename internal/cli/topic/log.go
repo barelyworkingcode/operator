@@ -16,29 +16,26 @@ import (
 const logPage = 1000
 
 // topicLog is op topic log <id|general>. It reads the log a page at a time.
-func topicLog(deps base.Deps, c base.Call) (base.Result, error) {
-	id := c.Args[0]
-	if id != topic.GeneralID {
-		if err := checkID(id); err != nil {
-			return base.Result{}, err
-		}
+func topicLog(deps base.Deps) func(base.Call) (base.Result, error) {
+	return func(c base.Call) (base.Result, error) {
+		id := c.Args[0]
+		return readPages(deps, c, id, "log", "line", logPage,
+			func(after int) ([]topic.Line, int, error) {
+				var all []topic.Line
+				last := after
+				for {
+					var res session.TopicLogResult
+					if err := link.CallLocal(deps, c, "topic.log", session.TopicLogParams{ID: id, After: last, Limit: logPage}, &res); err != nil {
+						return nil, last, err
+					}
+					all, last = append(all, res.Lines...), res.Last
+					if !res.More {
+						return all, last, nil
+					}
+				}
+			},
+			func(ln topic.Line) int { return ln.N }, lineText)
 	}
-	return readPages(deps, c, id, "log", "line", logPage,
-		func(after int) ([]topic.Line, int, error) {
-			var all []topic.Line
-			last := after
-			for {
-				var res session.TopicLogResult
-				if err := link.CallLocal(deps, c, "topic.log", session.TopicLogParams{ID: id, After: last, Limit: logPage}, &res); err != nil {
-					return nil, last, err
-				}
-				all, last = append(all, res.Lines...), res.Last
-				if !res.More {
-					return all, last, nil
-				}
-			}
-		},
-		func(ln topic.Line) int { return ln.N }, lineText)
 }
 
 // readPages reads a topic's log or audit a page at a time from --after, and writes each entry as a JSON

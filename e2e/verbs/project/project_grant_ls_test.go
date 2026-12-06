@@ -22,9 +22,9 @@ func TestProjectGrantLsOK(t *testing.T) {
 	if got := rules(t, op1, name); len(got) != 1 || got[0].MCP != m || !reflect.DeepEqual(got[0].Context, want) {
 		t.Fatalf("project grant ls --json: %+v", got)
 	}
-	r := op1.Op(t, "project", "grant", "ls", name)
-	if r.Exit != 0 || !strings.Contains(r.Stdout, m) || strings.Contains(r.Stdout, "opmcp_") {
-		t.Fatalf("text project grant ls: exit %d", r.Exit)
+	r := op1.MustOp(t, "project", "grant", "ls", name)
+	if !strings.Contains(r.Stdout, m) || strings.Contains(r.Stdout, "opmcp_") {
+		t.Fatalf("text project grant ls: %s", r.Stdout)
 	}
 	var line string
 	for _, l := range strings.Split(r.Stdout, "\n") {

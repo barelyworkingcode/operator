@@ -73,10 +73,7 @@ func tinyWAV() []byte {
 // offer registers the fake provider for iface running script (sh), removes it when the test ends, and confirms it is listed.
 func offer(t *testing.T, n *fx.Node, iface, in, out, script string) {
 	t.Helper()
-	r := n.Op(t, "service", "add", iface, "--in", in, "--out", out, "--concurrency", "4", "--cmd", "/bin/sh", "--arg", "-c", "--arg", script)
-	if r.Exit != 0 {
-		t.Fatalf("service add %s: exit %d: %s%s", iface, r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "service", "add", iface, "--in", in, "--out", out, "--concurrency", "4", "--cmd", "/bin/sh", "--arg", "-c", "--arg", script)
 	t.Cleanup(func() { n.Op(t, "service", "rm", iface) })
 	if ls := n.Op(t, "service", "ls"); !strings.Contains(ls.Stdout, iface) {
 		t.Fatalf("service ls does not list %s: %s", iface, ls.Stdout)
@@ -107,8 +104,8 @@ func TestVoiceMic(t *testing.T) {
 	if err := os.WriteFile(wav, tinyWAV(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r := op1.Op(t, "service", "test", "stt/1", wav); r.Exit != 0 || !strings.Contains(r.Stdout, "heard-by-fake") {
-		t.Fatalf("service test: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	if r := op1.MustOp(t, "service", "test", "stt/1", wav); !strings.Contains(r.Stdout, "heard-by-fake") {
+		t.Fatalf("service test: %s%s", r.Stdout, r.Stderr)
 	}
 	if n := len(logLines(t, log)); n != 1 {
 		t.Fatalf("service saw %d submits from service test, want 1", n)
@@ -130,7 +127,7 @@ func TestVoiceMic(t *testing.T) {
 	})
 	page.Views(t, func(t *testing.T, v *page.View) {
 		// openPaneWith reloads the tab after it saves the open pane, so the init script is in place for that load.
-		tab, pane := openPaneWith(t, v, op1, name, func(t *testing.T) *page.Tab {
+		tab, pane := v.OpenPaneWith(t, op1, name, func(t *testing.T) *page.Tab {
 			tab := v.Open(t)
 			tab.InitScript(t, micScript)
 			return tab
@@ -158,9 +155,7 @@ func TestVoiceSpeaker(t *testing.T) {
 	offer(t, op1, "tts/1", "text/plain", "audio/wav",
 		`cat "$OP_INPUT" >> `+log+`; echo >> `+log+`; cp `+wav+` "$OP_OUTPUT"`)
 	name := op1.Session(t, fx.Message("standin sh printf 'speak-this-reply'"))
-	if r := op1.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 0 {
-		t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "wait", name, "--timeout", "30s")
 	views := len(page.AllViews())
 	t.Cleanup(func() {
 		got := logLines(t, log)
@@ -175,7 +170,7 @@ func TestVoiceSpeaker(t *testing.T) {
 	})
 	page.Views(t, func(t *testing.T, v *page.View) {
 		// openPaneWith reloads the tab after it saves the open pane, so the init script is in place for that load.
-		tab, pane := openPaneWith(t, v, op1, name, func(t *testing.T) *page.Tab {
+		tab, pane := v.OpenPaneWith(t, op1, name, func(t *testing.T) *page.Tab {
 			tab := v.Open(t)
 			tab.InitScript(t, speakerScript)
 			return tab

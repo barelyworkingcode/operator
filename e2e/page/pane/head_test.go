@@ -4,8 +4,6 @@
 package pane
 
 import (
-	"encoding/json"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -13,46 +11,6 @@ import (
 	"barelyworkingcode/operator/e2e/fx"
 	"barelyworkingcode/operator/e2e/page"
 )
-
-// openPane opens the session's pane on op1's page and returns its selector: a saved open pane is restored from localStorage at load; on the
-// phone a tap on the card zooms to the pane, which has no data-sid.
-func openPane(t *testing.T, v *page.View, node *fx.Node, name string) (*page.Tab, string) {
-	t.Helper()
-	return openPaneWith(t, v, node, name, v.Open)
-}
-
-// openPaneWith is openPane with the tab opened by open: v.OpenClocked gives a tab whose clock a test moves.
-func openPaneWith(t *testing.T, v *page.View, node *fx.Node, name string, open func(*testing.T) *page.Tab) (*page.Tab, string) {
-	t.Helper()
-	local := localHost(t, node)
-	tab := open(t)
-	saved, _ := json.Marshal([]string{local + "/" + name})
-	key, _ := json.Marshal(string(saved))
-	tab.Eval(t, "(localStorage.setItem('op-page-open', "+string(key)+"), true)", new(bool))
-	tab.Reload(t)
-	pane := `.pane[data-sid="` + local + "/" + name + `"]`
-	if v.Touch {
-		tab.Tap(t, `.card[data-sid="`+local+"/"+name+`"] .chead`)
-		pane = ".pane"
-	}
-	tab.WaitSel(t, pane+" .mark")
-	return tab, pane
-}
-
-func localHost(t *testing.T, node *fx.Node) string {
-	t.Helper()
-	var d struct {
-		Hosts []struct{ Name, Kind string }
-	}
-	node.Op(t, "node", "ls", "--json").JSON(t, &d)
-	for _, h := range d.Hosts {
-		if h.Kind == "local" {
-			return h.Name
-		}
-	}
-	t.Fatalf("op node ls lists no local host: %+v", d.Hosts)
-	return ""
-}
 
 // paneTitle is the text of the title alone: on the phone the state line sits inside the same element.
 func paneTitle(t *testing.T, tab *page.Tab, pane string) string {
@@ -78,7 +36,7 @@ func psRowOf(t *testing.T, node *fx.Node, name string) psRow {
 			psRow
 		} `json:"sessions"`
 	}
-	node.Op(t, "ps", "local", "--json").JSON(t, &d)
+	node.MustOpJSON(t, &d, "ps", "local", "--json")
 	for _, s := range d.Sessions {
 		if s.Name == name {
 			return s.psRow
@@ -97,22 +55,20 @@ func TestPaneHeadState(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		// Criterion 8.4: a session with a configuration shows <tool> · <config> in its popover; one without shows the tool alone.
 		cname := fx.Name(t, "cw")
-		if r := op1.Op(t, "start", "local", cfgTool, "--dir", t.TempDir(), "--name", cname, "--config", "anthropic"); r.Exit != 0 {
-			t.Fatalf("start with --config: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "start", "local", cfgTool, "--dir", t.TempDir(), "--name", cname, "--config", "anthropic")
 		t.Cleanup(func() { op1.Op(t, "kill", cname) })
 		op1.WaitState(t, cname, "idle")
-		ctab, cpane := openPane(t, v, op1, cname)
+		ctab, cpane := v.OpenPane(t, op1, cname)
 		ctab.Tap(t, cpane+" .mark")
 		ctab.Wait(t, `([s, want]) => { const d = document.querySelector(s); return d && !d.hidden && d.textContent.includes(want); }`,
 			[]any{cpane + " .mark-detail", cfgTool + " · anthropic"})
 		ctab.Close()
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 
-		if got, want := paneTitle(t, tab, pane), name; got != want || psRowOf(t, op1, name).Title != "" {
-			t.Fatalf("title %q, want the name %q (ps title %q)", got, want, psRowOf(t, op1, name).Title)
+		if got, want := paneTitle(t, tab, pane), name; got != want || op1.MustPsRow(t, name, "local").Title != "" {
+			t.Fatalf("title %q, want the name %q (ps title %q)", got, want, op1.MustPsRow(t, name, "local").Title)
 		}
 		mark := pane + " .mark"
 		tab.WaitSel(t, mark+`[data-state="idle"]`)
@@ -122,13 +78,11 @@ func TestPaneHeadState(t *testing.T) {
 		label("idle")
 
 		title := "Head " + name
-		if r := op1.Op(t, "rename", name, title); r.Exit != 0 {
-			t.Fatalf("rename: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		if got := psRowOf(t, op1, name).Title; got != title {
+		op1.MustOp(t, "rename", name, title)
+		if got := op1.MustPsRow(t, name, "local").Title; got != title {
 			t.Fatalf("ps title %q, want %q", got, title)
 		}
-		tab.Wait(t, `(s) => document.querySelector(s).firstChild.textContent === `+fmt.Sprintf("%q", title), pane+" .ptitle")
+		tab.Wait(t, `(s) => document.querySelector(s).firstChild.textContent === `+page.JS(title), pane+" .ptitle")
 
 		op1.Hold(t, name)
 		tab.WaitSel(t, mark+`[data-state="busy"]`)
@@ -146,9 +100,7 @@ func TestPaneHeadState(t *testing.T) {
 			tab.Wait(t, `(s) => /^busy/.test(document.querySelector(s).textContent)`, pane+" .ptitle .pstate")
 		}
 
-		if r := op1.Op(t, "stop", name); r.Exit != 0 {
-			t.Fatalf("stop: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "stop", name)
 		op1.WaitState(t, name, "exited")
 		tab.WaitSel(t, mark+`[data-state="exited"]`)
 		label("exited")
@@ -165,10 +117,10 @@ func TestPaneHeadContext(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t, fx.Flags("--effort", "high"))
 		op1.WaitState(t, name, "idle")
-		if e := psRowOf(t, op1, name).Effort; e != "high" {
+		if e := op1.MustPsRow(t, name, "local").Effort; e != "high" {
 			t.Fatalf("ps effort %q, want high", e)
 		}
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 		mark := pane + " .mark"
 
 		// no turn yet: the empty ring, with no percentage
@@ -177,9 +129,7 @@ func TestPaneHeadContext(t *testing.T) {
 			t.Fatal("the ring has a percentage before any turn")
 		}
 
-		if r := op1.Op(t, "send", name, "standin ctx 50000 25000 0 200000"); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", name, "standin ctx 50000 25000 0 200000")
 		fx.Eventually(t, 30e9, func() bool { r := psRowOf(t, op1, name); return r.Context != nil && r.Context.Percent > 0 })
 		op1.WaitState(t, name, "idle")
 		want := psRowOf(t, op1, name)

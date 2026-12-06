@@ -100,3 +100,34 @@ func (v *View) newTab(t *testing.T, clock bool) *Tab {
 	t.Cleanup(func() { drv.do(map[string]any{"cmd": "close", "tab": tab.id}) })
 	return tab
 }
+
+// LocalHost returns the name of n's local host from `op node ls --json`.
+func LocalHost(t testing.TB, n *fx.Node) string {
+	t.Helper()
+	var d struct {
+		Hosts []struct{ Name, Kind string } `json:"hosts"`
+	}
+	n.MustOpJSON(t, &d, "node", "ls", "--json")
+	for _, h := range d.Hosts {
+		if h.Kind == "local" {
+			return h.Name
+		}
+	}
+	t.Fatalf("op node ls lists no local host: %+v", d.Hosts)
+	return ""
+}
+
+// OpenPane opens a fresh tab on op1's page with node/name restored as the open pane, zooms into it
+// on the phone, waits until its state mark renders, and returns the tab and pane CSS selector.
+func (v *View) OpenPane(t *testing.T, node *fx.Node, name string) (*Tab, string) {
+	t.Helper()
+	return v.OpenPaneWith(t, node, name, v.Open)
+}
+
+// OpenPaneWith is OpenPane using open to create the tab (for example, v.OpenClocked).
+func (v *View) OpenPaneWith(t *testing.T, node *fx.Node, name string, open func(*testing.T) *Tab) (*Tab, string) {
+	t.Helper()
+	id := LocalHost(t, node) + "/" + name
+	tab := open(t)
+	return tab, tab.OpenPane(t, id)
+}

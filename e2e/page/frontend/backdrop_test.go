@@ -153,7 +153,7 @@ func TestBackdropMatrix(t *testing.T) {
 			t.Fatalf("backdrop holiday draws element %q and %d canvases, want one div and no canvas", holiday.Tag, holiday.Canvas)
 		}
 
-		tab.Eval(t, `(localStorage.setItem('op-page-prefs', '{"backdrop":"matrix","tint":1.8}'), true)`, new(bool))
+		tab.SetStorage(t, "op-page-prefs", `{"backdrop":"matrix","tint":1.8}`)
 		tab.Reload(t)
 		if v.IsTablet() {
 			tab.WaitSel(t, `#ws .pane[data-id="p:`+id+`"]`)
@@ -176,23 +176,13 @@ func wantTerminalOpaque(t *testing.T, v *page.View, tab *page.Tab, kind string) 
 	op1 := fx.Load(t).Node(0)
 	tool := "bd-" + v.Name + "-" + strings.ToLower(kind)
 	keysToolMu.Lock()
-	r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
+	op1.AddTool(t, "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
 	keysToolMu.Unlock()
-	if r.Exit != 0 {
-		t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	name := fx.Name(t, "bdterm")
 	t.Cleanup(func() { op1.Op(t, "kill", name) })
-	if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name); r.Exit != 0 {
-		t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	tid := localHost(t, op1) + "/" + name
-	if v.IsTablet() {
-		openPanes(t, tab, tid)
-	} else {
-		openCards(t, tab, tid)
-		tab.Tap(t, `.card[data-sid="`+tid+`"] .chead`)
-	}
+	op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name)
+	tid := page.LocalHost(t, op1) + "/" + name
+	tab.OpenPane(t, tid)
 	tab.WaitSel(t, `.term[data-term="live"]`)
 	var term struct {
 		Op, Bg float64
@@ -287,7 +277,7 @@ func TestBackdropHoliday(t *testing.T) {
 			t.Fatalf("holiday backdrop stays hidden after leaving High contrast")
 		}
 
-		tab.Eval(t, `(localStorage.setItem('op-page-prefs', '{"backdrop":"holiday","tint":0.7}'), true)`, new(bool))
+		tab.SetStorage(t, "op-page-prefs", `{"backdrop":"holiday","tint":0.7}`)
 		tab.Reload(t)
 		if v.IsTablet() {
 			tab.WaitSel(t, `#ws .pane[data-id="p:`+id+`"]`)

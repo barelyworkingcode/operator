@@ -13,6 +13,7 @@ function actionSlot(s,ctx){
   }
   if(ctx.down || s.terminal) return null;
   const working = s.state==="busy" || s.state==="stalled";
+  if(working && s.can_cancel===false) return null;
   if(working && !s.cancel){
     const x=el("button","btn cancel",ctx.narrow?"Cancel":"Cancel turn"); x.dataset.act="cancel";
     x.disabled=!!busyAct[id];
@@ -31,30 +32,17 @@ function actionSlot(s,ctx){
   return null;
 }
 // resumeTap resumes an ended session; the PM of a done topic reopens the topic instead, on this node only
-async function resumeTap(c){
+function resumeTap(c){
   const rec=c.lead_of ? TOP.ls.find(r=>r.id===c.lead_of) : null;
-  if(rec && rec.status==="done"){
-    if(busyAct[c.id]) return;
-    busyAct[c.id]=true; publish("ui:"+c.id);
-    try{
-      await call(LOCAL,"topic.reopen",{id:c.lead_of});
-      topRefresh(); toast("Reopened "+(rec.title||rec.id)+".");
-    }catch(e){ toast((e&&e.message)||"failed"); }
-    finally{ delete busyAct[c.id]; publish("ui:"+c.id); loadPs(c.node); loadTranscript(c.id); }
-    return;
-  }
+  if(rec && rec.status==="done") return act(c,"topic.reopen",{id:c.lead_of},"Reopened "+(rec.title||rec.id)+".",{node:LOCAL,onOk:()=>topRefresh()});
   act(c,"resume",{name:c.name},"Resumed "+c.name+".");
 }
 // The page never waits on the call; the outcome comes back in the ps row.
-async function cancelTap(s){
-  if(busyAct[s.id]) return;
-  busyAct[s.id]=true; publish("ui:"+s.id);
-  try{
-    const r=await call(s.node,"cancel",{name:s.name,wait:false});
+function cancelTap(s){
+  return act(s,"cancel",{name:s.name,wait:false},"",{hint:true,onOk:r=>{
     if(r && r.changed===false) toast("Nothing to cancel: the session is idle.");
     else (cancelSeen[s.id]||(cancelSeen[s.id]={cancel:!!s.cancel,sent:false})).sent=true;
-  }catch(e){ toast(refusalText(e)); }
-  finally{ delete busyAct[s.id]; publish("ui:"+s.id); loadPs(s.node); loadTranscript(s.id); }
+  }});
 }
 // cancelWatch raises the toasts of a cancel this page watches. The pane's sess:<id> handler runs it once per change.
 function cancelWatch(s){
@@ -137,7 +125,7 @@ function menuTap(s0,row){
   if(row.act==="rename"){ closePaneMenu(); startRename(s); return; }
   if(row.act==="view"){
     closePaneMenu();
-    if(termOn.has(s.id)){ termOn.delete(s.id); OpTerminal.drop(s.id); } else termOn.add(s.id);
+    if(termSet(s.id,false)) OpTerminal.drop(s.id); else termSet(s.id,true);
     publish("ui:"+s.id); return;
   }
   if(row.act==="end"){ closePaneMenu(); act(s,"stop",{name:s.name},"Stopped "+s.name+"."); return; }
@@ -169,11 +157,16 @@ function openMenu(p,s,btn){
   document.body.appendChild(m);
   btn.setAttribute("aria-expanded","true"); placeMenu(); requestAnimationFrame(placeMenu);
 }
-// syncMenu hands the open menu of pane p the rows its session has now
+// syncMenu hands the open menu of pane p the rows its session has now. With the same actions it updates the buttons
+// in place, so focus and an armed row stay (the view row flips from a disabled Terminal to Chat this way).
 function syncMenu(p,s){
   if(!hmenu || hmenu.pid!==p.id) return;
   const rows=menuRowsFor(s,!!p.chief), sig=rows.map(r=>r.act).join();
   if(sig!==hmenu.sig){ hmenu.sig=sig; buildMenu(s,!!p.chief,rows); }
+  else {
+    hmenu.rows.forEach((e,i)=>{ e.row=rows[i]; e.b.disabled=!!rows[i].disabled; if(rows[i].disabled) e.b.title=rows[i].disabled; else e.b.removeAttribute("title"); });
+    paintMenu();
+  }
   requestAnimationFrame(placeMenu);
 }
 // ---------- panex: the ⋯ and ✕ buttons of a pane ----------

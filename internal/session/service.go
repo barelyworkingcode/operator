@@ -75,6 +75,7 @@ type StartParams struct {
 	TopicRoute    string        `json:"topic_route,omitempty"` // optional; the topic whose container a container worker joins; a routing key only; an older node ignores it
 
 	TrustDir bool `json:"trust_dir,omitempty"` // optional; an older node ignores it
+	Terminal bool `json:"terminal,omitempty"`  // optional; an older node ignores it
 
 	// BoundProject names the project whose bindings Secrets are: they are used as given and the held
 	// set is neither read nor replaced. A container node, which holds no projects.json, gets its
@@ -344,6 +345,9 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 	if err := checkConfigSecrets(p.ConfigSecrets); err != nil {
 		return nil, err
 	}
+	if p.Terminal && p.Message != "" {
+		return nil, badParams("terminal start takes no first message")
+	}
 	p.Role = NormalizeRole(p.Role)
 	if p.TopicRoute != "" && !topic.ValidID(p.TopicRoute) {
 		return nil, badParams("topic_route %q is not a topic id", p.TopicRoute)
@@ -387,17 +391,10 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 			p.Model = model
 		}
 	}
-	if p.ConfigValues != nil {
-		secrets, err := m.deliveredConfigSecretsFor(p.Tool.Name, p.Tool.Config, cmp.Or(p.project, p.WorkerProject, p.BoundProject), p.ConfigValues)
+	if p.ConfigValues != nil || (p.ConfigSecrets == nil && p.Tool.Config != "") {
+		secrets, err := m.resolveConfigSecrets(caller, p.Tool.Name, p.Tool.Config, cmp.Or(p.project, p.WorkerProject, p.BoundProject), p.ConfigValues, p.ConfigSecrets)
 		if err != nil {
 			return nil, err
-		}
-		p.ConfigSecrets = &secrets
-	}
-	if p.ConfigSecrets == nil && p.Tool.Config != "" {
-		secrets, err := m.configSecretsFor(p.Tool.Name, p.Tool.Config, cmp.Or(p.project, p.WorkerProject, p.BoundProject))
-		if err != nil {
-			return nil, configStoreError(err, caller, p.Tool.Name, p.Tool.Config)
 		}
 		p.ConfigSecrets = &secrets
 	}
@@ -478,14 +475,10 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 		grantProject = p.project
 	}
 	if grantProject != "" && !mode.Contained() && os.Getenv("OP_CONTAINER") != "1" {
-		rules, err := mcp.Grants(filepath.Dir(m.root), grantProject)
+		servers, err := mcp.GrantedMCPs(filepath.Dir(m.root), grantProject)
 		if err != nil {
 			launchMCP = &mcp.LaunchInfo{State: mcp.LaunchSkipped, Note: "cannot read this node's MCP grants"}
-		} else if len(rules) > 0 {
-			servers := make([]string, 0, len(rules))
-			for _, rule := range rules {
-				servers = append(servers, rule.MCP)
-			}
+		} else if len(servers) > 0 {
 			slices.Sort(servers)
 			servers = slices.Compact(servers)
 			launchMCP = &mcp.LaunchInfo{State: mcp.LaunchSkipped, Servers: servers}
@@ -618,6 +611,11 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 			return res, nil
 		}
 		return TerminalStartResult{Name: rec.Name(), SessionID: rec.Meta().SessionID, State: st.State, Reason: st.Reason, Dir: p.Dir}, nil
+	}
+	if p.Terminal {
+		st := rec.Status()
+		res.State, res.Reason, res.Title = st.State, st.Reason, st.Title
+		return res, nil
 	}
 	if p.Message == "" {
 		_, err := rec.UpdateIf(func(s Status) bool { return s.State == Starting },
@@ -866,7 +864,7 @@ func (m *Manager) launch(ctx context.Context, p StartParams, a adapter.Adapter) 
 		}
 	}
 	var run Running
-	if adapter.IsTerminal(a) {
+	if adapter.IsTerminal(a) || p.Terminal {
 		run, err = m.runner.StartTerminal(ctx, rec, a, TerminalSpec{Size: term.Size{Cols: defaultCols, Rows: defaultRows}, Ring: terminalRing}, p.Secrets)
 	} else {
 		run, err = m.runner.Start(ctx, rec, a, false, p.Secrets)
@@ -889,22 +887,36 @@ func (m *Manager) launch(ctx context.Context, p StartParams, a adapter.Adapter) 
 		e.configSecrets = configSecretValues(p.ConfigSecrets)
 	}
 	if tp, ok := run.(Terminal); ok {
-		if err := m.runTerminal(ctx, rec, tp); err != nil {
+		if err := m.runTerminal(ctx, rec, tp, !adapter.IsTerminal(a)); err != nil {
 			return nil, nil, err
 		}
 	}
 	return rec, run, nil
 }
 
-// runTerminal moves a started terminal session to running, then watches for the tool's exit. The state is
-// written first, so a tool that exits at once is not overwritten.
-func (m *Manager) runTerminal(ctx context.Context, rec *Record, tp Terminal) error {
+// runTerminal moves a started terminal session to running (or attached for a dual-view tool), then watches for the tool's exit.
+// The state is written first, so a tool that exits at once is not overwritten.
+func (m *Manager) runTerminal(ctx context.Context, rec *Record, tp Terminal, dualView bool) error {
+	state := StateRunning
+	if dualView {
+		state = Attached
+	}
 	_, err := rec.UpdateIf(func(s Status) bool { return s.State == Starting },
-		Event{Kind: EventState, State: StateRunning, Reason: "ready"},
-		func(s *Status) { s.State, s.Reason = StateRunning, "ready" })
+		Event{Kind: EventState, State: state, Reason: "ready"},
+		func(s *Status) {
+			s.State, s.Reason = state, "ready"
+			if dualView {
+				s.TerminalRan = true
+			}
+		})
 	if err != nil {
 		_ = tp.Stop(context.WithoutCancel(ctx), "stopped")
 		return &protocol.Error{Code: protocol.CodeFailed, Message: err.Error(), Hint: "run: op stop " + rec.Name()}
+	}
+	if dualView {
+		if err := rec.markConversationUsed(); err != nil {
+			m.log(rec.Name(), "session.start", "error", "cannot record the conversation of "+rec.Name(), "", err)
+		}
 	}
 	go m.exitWatch(rec, tp, "")
 	return nil
@@ -930,7 +942,7 @@ func (m *Manager) create(p StartParams, a adapter.Adapter, sessionID string) (*R
 		d := time.Duration(p.IdleMS) * time.Millisecond
 		meta.IdleNotice = &d
 	}
-	meta.Argv, _ = a.Command(adapter.Launch{Path: p.Tool.Path, Dir: p.Dir, SessionID: sessionID, Args: p.Tool.Args, Model: p.Model})
+	meta.Argv, _ = a.Command(adapter.Launch{Path: p.Tool.Path, Dir: p.Dir, SessionID: sessionID, Args: p.Tool.Args, Model: p.Model, Terminal: p.Terminal})
 
 	if p.Name != "" {
 		rec, err := createRecord(m.root, meta, meta.CreatedAt, m.seq)

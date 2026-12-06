@@ -77,7 +77,7 @@ func releaseAdd(deps base.Deps) func(base.Call) (base.Result, error) {
 			absPaths[i] = abs
 			bases[i] = filepath.Base(path)
 		}
-		if err := allowReleaseAdd(deps, c, "op release add "+strings.Join(bases, " "), absPaths); err != nil {
+		if err := link.AskedLocal(deps, c, "owner.allow", map[string]any{"command": "op release add " + strings.Join(bases, " "), "files": absPaths}, &struct{}{}); err != nil {
 			return base.Result{}, err
 		}
 		store := release.New(deps.StateDir)
@@ -99,17 +99,6 @@ func releaseAdd(deps base.Deps) func(base.Call) (base.Result, error) {
 		wakeUpgrade(deps, c)
 		return base.Result{Text: text.String(), Data: releaseList{added}}, nil
 	}
-}
-
-// allowReleaseAdd sends owner.allow with the resolved build paths so a valid standing release grant can verify them.
-func allowReleaseAdd(deps base.Deps, c base.Call, command string, files []string) error {
-	conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	var out struct{}
-	return link.AskedCall(conn, "owner.allow", map[string]any{"command": command, "files": files}, &out)
 }
 
 // wakeUpgrade runs job upgrade now, so this node takes a build for its own platform at once. It is best

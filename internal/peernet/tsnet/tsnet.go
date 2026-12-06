@@ -258,7 +258,7 @@ func (t *tailnet) Peers(ctx context.Context) ([]peernet.Peer, error) {
 		}
 		peers = append(peers, peer)
 	}
-	return peers, nil
+	return filterPeers(peers), nil
 }
 
 func (t *tailnet) Dial(ctx context.Context, addr netip.Addr, port uint16) (net.Conn, error) {

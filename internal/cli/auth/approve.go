@@ -5,9 +5,7 @@ import (
 	"barelyworkingcode/operator/internal/cli/link"
 
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"strings"
 
 	"barelyworkingcode/operator/internal/hosts"
@@ -79,17 +77,9 @@ func approveSub(deps base.Deps) base.Verb {
 					}, nil
 				}
 				info := asked.FlowInfo
-				if !c.JSON {
-					if _, err := io.WriteString(deps.Stdout, fmt.Sprintf("code: %s\nurl: %s\n", info.Code, info.URL)); err != nil {
-						return base.Result{}, base.Failed("check where stdout goes", "write to stdout: %v", err)
-					}
-				}
-				if !noBrowser && (link.IsTerminal(deps.Stdin) || link.StderrIsTerminal()) {
-					openEnrolPage(info.URL)
-				}
-				var st owner.FlowStatus
-				if err := conn.Stream(context.Background(), "login.wait", map[string]string{"flow": info.Flow}, func(json.RawMessage) error { return nil }, &st); err != nil {
-					return base.Result{}, link.NodeCallError(hosts.Local, err)
+				st, err := waitPasskeyCeremony(deps, c, conn, info, false)
+				if err != nil {
+					return base.Result{}, err
 				}
 				data := struct {
 					owner.FlowInfo

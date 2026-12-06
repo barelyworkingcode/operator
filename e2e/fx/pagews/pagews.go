@@ -5,10 +5,7 @@ package pagews
 
 import (
 	"bufio"
-	"crypto/ecdsa"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -24,9 +21,8 @@ import (
 	"time"
 
 	"barelyworkingcode/operator/e2e/fx"
+	"barelyworkingcode/operator/e2e/fx/passkey"
 )
-
-var enc = base64.RawURLEncoding
 
 // Error is the error object of an answer frame.
 type Error struct {
@@ -42,12 +38,6 @@ type Client struct {
 	next   int
 }
 
-type storedKey struct {
-	Key     []byte `json:"key"`
-	CredID  string `json:"credential_id"`
-	Counter uint32 `json:"counter"`
-}
-
 // SignIn runs the page's passkey sign-in on node n, which must serve the page (op node up --page) and hold the
 // passkey `fixture login` enrolled. The sign count in the key file is advanced and saved, so a later fixture
 // login on the same node still passes.
@@ -56,49 +46,16 @@ func SignIn(t testing.TB, n *fx.Node) *Client {
 	port := pagePort(t, n)
 	base := fmt.Sprintf("http://localhost:%d", port)
 	keyFile := filepath.Join(n.Home, ".optest", "passkey.json")
-	raw, err := os.ReadFile(keyFile)
+	st, key, err := passkey.LoadKey(keyFile)
 	if err != nil {
-		t.Fatalf("pagews: read the passkey file of %s: %v", n.Name, err)
-	}
-	var st storedKey
-	if err := json.Unmarshal(raw, &st); err != nil {
-		t.Fatalf("pagews: parse the passkey file of %s: %v", n.Name, err)
-	}
-	key, err := x509.ParseECPrivateKey(st.Key)
-	if err != nil {
-		t.Fatalf("pagews: parse the passkey of %s: %v", n.Name, err)
-	}
-	var opts struct {
-		Mode      string `json:"mode"`
-		Challenge string `json:"challenge"`
-	}
-	if _, err := postJSON(base+"/signin/options", struct{}{}, &opts); err != nil {
-		t.Fatalf("pagews: sign-in options of %s: %v", n.Name, err)
-	}
-	if opts.Mode != "get" || opts.Challenge == "" {
-		t.Fatalf("pagews: %s asked for mode %q with challenge set %v, want get", n.Name, opts.Mode, opts.Challenge != "")
+		t.Fatalf("pagews: load the passkey of %s: %v", n.Name, err)
 	}
 	st.Counter++
-	cd, _ := json.Marshal(map[string]string{"type": "webauthn.get", "challenge": opts.Challenge, "origin": base})
-	rp := sha256.Sum256([]byte("localhost"))
-	ad := append(append([]byte{}, rp[:]...), 0x05) // UP|UV
-	ad = binary.BigEndian.AppendUint32(ad, st.Counter)
-	h := sha256.Sum256(cd)
-	digest := sha256.Sum256(append(append([]byte{}, ad...), h[:]...))
-	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookies, err := postJSON(base+"/signin/finish", map[string]any{
-		"id": st.CredID, "clientDataJSON": enc.EncodeToString(cd), "authenticatorData": enc.EncodeToString(ad),
-		"signature": enc.EncodeToString(sig), "algorithm": -7,
-	}, nil)
+	cookies, err := passkey.LoginCookies(base+"/signin", key, st.CredID, st.Counter)
 	if err != nil {
 		t.Fatalf("pagews: sign-in of %s: %v", n.Name, err)
 	}
-	if out, err := json.Marshal(st); err == nil {
-		_ = os.WriteFile(keyFile, out, 0o600)
-	}
+	_ = passkey.SaveKey(keyFile, st)
 	for _, c := range cookies {
 		if c.Value != "" {
 			return &Client{base: base, cookie: c.Name + "=" + c.Value}
@@ -121,25 +78,6 @@ func pagePort(t testing.TB, n *fx.Node) int {
 		t.Fatalf("pagews: page.json of %s has no port", n.Name)
 	}
 	return pg.Port
-}
-
-func postJSON(u string, body, out any) ([]*http.Cookie, error) {
-	b, _ := json.Marshal(body)
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Post(u, "application/json", strings.NewReader(string(b)))
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("node answered %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
-	}
-	if out != nil {
-		if err := json.Unmarshal(data, out); err != nil {
-			return nil, err
-		}
-	}
-	return resp.Cookies(), nil
 }
 
 // Call sends one request frame {id, node, method, params} on a new socket and waits up to 15 seconds for the answer

@@ -81,3 +81,24 @@ func (m *Store) SetupHint() string {
 	}
 	return ""
 }
+
+// afterExpiry polls the store's clock every 250ms and calls onExpire once it reaches expires,
+// stopping early if done closes or keepGoing returns false.
+func (m *Store) afterExpiry(expires time.Time, done <-chan struct{}, keepGoing func() bool, onExpire func()) {
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+			if !m.clock().Before(expires) {
+				onExpire()
+				return
+			}
+			if keepGoing != nil && !keepGoing() {
+				return
+			}
+		}
+	}
+}

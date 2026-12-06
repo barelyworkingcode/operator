@@ -267,6 +267,7 @@ async function startSess(){
 
 // ---------- actions ----------
 function openPane(id){
+  sideOpen=false;
   if(id===chiefId()){ zoomTo("p:"+id); return; }
   if(!open.includes(id)){ open.push(id); save(); }
   loadTranscript(id);
@@ -277,15 +278,9 @@ function openPane(id){
 // clearable: an ended terminal session on a reachable node; the node enforces the same rule
 function clearable(s){ return !!s && !!s.terminal && !s.gone && isEnded(s) && !isDown(s.node); }
 let clearing=false;
-function dropCleared(s){ open=open.filter(x=>x!==s.id); save(); publish("layout","ui:nodes","sess:"+s.id,"sessions"); delete S[s.id]; delete T[s.id]; if(zoom==="p:"+s.id||!find(tree(),zoom)) zoom="root"; }
-async function clearOne(s){
-  if(busyAct[s.id]) return;
-  busyAct[s.id]=true; publish("ui:"+s.id);
-  try{
-    await call(s.node,"clear",{name:s.name});
-    dropCleared(s); toast("Cleared "+s.id+".");
-  }catch(e){ toast(refusalText(e)); }
-  finally{ delete busyAct[s.id]; publish("ui:"+s.id); loadPs(s.node); }
+function dropCleared(s){ open=open.filter(x=>x!==s.id); save(); publish("layout","ui:nodes","sess:"+s.id,"sessions"); delete S[s.id]; delete T[s.id]; termSet(s.id,false); if(zoom==="p:"+s.id||!find(tree(),zoom)) zoom="root"; }
+function clearOne(s){
+  return act(s,"clear",{name:s.name},"Cleared "+s.id+".",{hint:true,noTx:true,onOk:()=>dropCleared(s)});
 }
 async function clearEnded(){
   if(clearing) return;
@@ -373,14 +368,8 @@ function swipeRow(s,row,isChief){
 document.addEventListener("pointerdown",ev=>{
   if(swiped && !(ev.target.closest && ev.target.closest(".swrap.swiped"))){ swiped=null; publish("ui:nodes"); }
 });
-async function deleteSession(s){
-  if(busyAct[s.id]) return;
-  busyAct[s.id]=true; publish("ui:"+s.id);
-  try{
-    await call(s.node,"kill",{name:s.name});
-    swiped=null; dropCleared(s); toast("Deleted "+s.id+".");
-  }catch(e){ toast(refusalText(e)); }
-  finally{ delete busyAct[s.id]; publish("ui:"+s.id); loadPs(s.node); }
+function deleteSession(s){
+  return act(s,"kill",{name:s.name},"Deleted "+s.id+".",{hint:true,noTx:true,onOk:()=>{ swiped=null; dropCleared(s); }});
 }
 // ---------- swap: swapping panes by drag ----------
 let swallowClick=false;
@@ -493,12 +482,14 @@ function refusedLines(list){
   });
 }
 // refusedPart draws what the node last said, or null when it said nothing; the Nodes pane replaces the part when its text changes.
+// A refusal expected by design (refusalKind) is left out: op node refusals and the log keep it.
 // The Nodes pane's timer asks again when the copy is old (startRefusedTimer); the answer reaches the pane through "refused".
 function refusedPart(){
-  if(!REFUSED || !REFUSED.length) return null;
+  const shown=(REFUSED||[]).filter(r=>refusalKind(r)!=="expected");
+  if(!shown.length) return null;
   const box=el("div","refused"); box.dataset.part="refused";
   box.appendChild(el("div","rlabel","Refused"));
-  refusedLines(REFUSED).forEach(g=>{
+  refusedLines(shown).forEach(g=>{
     box.appendChild(el("div","rline",`<span class="rtext">${esc(g.text)}</span><span class="rwhen">${esc(agoShort(g.at))}</span>`));
   });
   return box;
@@ -525,21 +516,19 @@ async function askPost(path, body){
   if(!r.ok) throw new Error(j.error||"the node refused ("+r.status+")");
   return j;
 }
-// plain builds an element whose text is set by textContent: a session or command never becomes markup.
-function plain(tag,cls,text){ const e=document.createElement(tag); if(cls) e.className=cls; e.textContent=text; return e; }
-// asksBody draws one card per pending ask of this node into b.
+// asksBody draws one card per pending ask of this node into b (mk sets textContent, never markup).
 function asksBody(b){
   ASKS.forEach(a=>{
     const card=el("div","ask"); card.dataset.part="ask"; card.dataset.askId=a.id;
-    card.appendChild(plain("div","alabel","Asks to run"));
-    card.appendChild(plain("div","asession",a.session));
-    if(a.topic) card.appendChild(plain("div","atopic","Topic: "+(topicTitle(a.topic)||a.topic)));
-    card.appendChild(plain("div","acmd",a.command));
-    card.appendChild(plain("div","aeffect",a.effect));
+    card.appendChild(mk("div","alabel","Asks to run"));
+    card.appendChild(mk("div","asession",a.session));
+    if(a.topic) card.appendChild(mk("div","atopic","Topic: "+(topicTitle(a.topic)||a.topic)));
+    card.appendChild(mk("div","acmd",a.command));
+    card.appendChild(mk("div","aeffect",a.effect));
     const row=el("div","abtns");
-    const allow=plain("button","aallow","Allow"), deny=plain("button","adeny","Deny");
+    const allow=mk("button","aallow","Allow"), deny=mk("button","adeny","Deny");
     allow.dataset.act="allow"; deny.dataset.act="deny";
-    const fallback=()=>{ allow.replaceWith(plain("span","acli","op owner approve "+a.id)); };
+    const fallback=()=>{ allow.replaceWith(mk("span","acli","op owner approve "+a.id)); };
     if(askPasskey[a.id]===false || !window.PublicKeyCredential) fallback();
     else if(askPasskey[a.id]===undefined){
       askPasskey[a.id]=null;
@@ -592,15 +581,15 @@ setInterval(()=>{ if(!asksBusy && !document.hidden) loadAsks(); }, ASKS_MS);
 // ---------- needsyou: the Needs you strip at the top of the Status pane ----------
 // The strip lists only what the owner can act on, one action line each: an owner ask, a session's question, a parked
 // session (last line starts PARKED) and an open refusal. A refusal is expected by design when its caller is a worker or a
-// chief; it is handled when the node stamped handled_at. Both are only counted, in the FYI line.
+// chief, and the page leaves it out. A refusal is handled when the node stamped handled_at; it is only counted, in the FYI line.
 function refusalKind(r){
   if(/^(worker|chief)(\s|$)/.test(r.caller||"")) return "expected";
   return r.handled_at ? "handled" : "open";
 }
 function liveRefusals(){ return (REFUSED||[]).filter(r=>r.outcome!=="would_refuse"); }
 function fyiCounts(){
-  const c={expected:0,handled:0};
-  liveRefusals().forEach(r=>{ const k=refusalKind(r); if(k!=="open") c[k]++; });
+  const c={handled:0};
+  liveRefusals().forEach(r=>{ if(refusalKind(r)==="handled") c.handled++; });
   return c;
 }
 // Dismissals live in the browser's localStorage key op-page-needs-dismissed: {"<key>":{"s":"<stamp>","at":<ms>}}, the newest 100.
@@ -609,15 +598,14 @@ const DISMISS_KEY="op-page-needs-dismissed";
 let dismissedMem=null;
 function dismissedGet(){
   if(dismissedMem) return dismissedMem;
-  try{ const v=JSON.parse(localStorage.getItem(DISMISS_KEY)); if(v && typeof v==="object") return v; }catch(e){}
-  return {};
+  const v=lsGet(DISMISS_KEY); return v && typeof v==="object" ? v : {};
 }
 function dismissedSet(key,stamp){
   const d=dismissedGet(); d[key]={s:stamp,at:Date.now()};
   const keep=Object.entries(d).sort((a,b)=>b[1].at-a[1].at).slice(0,100), out={};
   keep.forEach(([k,v])=>out[k]=v);
   dismissedMem=out;
-  try{ localStorage.setItem(DISMISS_KEY,JSON.stringify(out)); dismissedMem=null; }catch(e){}
+  if(lsSet(DISMISS_KEY,out)) dismissedMem=null;
 }
 // a refusal stamp is "<newest at>|<count>": the line returns when the newest at is later or the count is higher
 function dismissedNow(i){
@@ -674,13 +662,13 @@ function patchNeedsYou(b,after){
   }
   const c=fyiCounts();
   let fyi=b.querySelector(":scope > .nyfyi");
-  if(c.expected+c.handled===0){ if(fyi) fyi.remove(); return; }
+  if(c.handled===0){ if(fyi) fyi.remove(); return; }
   if(!fyi){
     fyi=el("button","nyfyi"); fyi.dataset.part="fyi";
     fyi.addEventListener("click",()=>zoomTo("p:nodes"));
   }
-  fyi.dataset.expected=String(c.expected); fyi.dataset.handled=String(c.handled);
-  setText(fyi,"FYI: "+c.expected+" refusals by design, "+c.handled+" handled");
+  fyi.dataset.handled=String(c.handled);
+  setText(fyi,"FYI: "+c.handled+" refusals handled");
   const anchor=box||after;
   if(fyi.previousSibling!==anchor) anchor.after(fyi);
 }

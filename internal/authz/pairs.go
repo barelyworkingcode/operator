@@ -1,13 +1,12 @@
 package authz
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"barelyworkingcode/operator/internal/atomicfile"
@@ -35,14 +34,6 @@ type Pair struct {
 
 // PeerOrigin is the origin of a message that came over the tailnet from device.
 func PeerOrigin(device string) string { return "tailnet:" + device }
-
-func newPairID() (string, error) {
-	var id [8]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return "", fmt.Errorf("make a pair id: %w", err)
-	}
-	return hex.EncodeToString(id[:]), nil
-}
 
 // Keeper is the optional SessionView extension that says whether a session still exists in a form
 // that can be resumed: killed and unresumable sessions are not kept. Without it, a session is kept.
@@ -73,17 +64,9 @@ func (m *Manager) readPairs() ([]Pair, error) {
 }
 
 func (m *Manager) writePairs(ps []Pair) error {
-	b, err := json.MarshalIndent(struct {
+	return atomicfile.WriteJSONIndent(filepath.Join(m.stateDir, "authz", pairsFile), struct {
 		Pairs []Pair `json:"pairs"`
-	}{ps}, "", "  ")
-	if err != nil {
-		return err
-	}
-	dir := filepath.Join(m.stateDir, "authz")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create %s: %w", dir, err)
-	}
-	return atomicfile.Write(filepath.Join(dir, pairsFile), b, 0o600)
+	}{ps}, 0o600)
 }
 
 func (p Pair) joins(a, b string) bool {
@@ -114,7 +97,7 @@ func (m *Manager) AddPair(a, b Party) (p Pair, created bool, err error) {
 			return old, false, nil
 		}
 	}
-	id, err := newPairID()
+	id, err := randHex(8, "make a pair id")
 	if err != nil {
 		return Pair{}, false, err
 	}
@@ -131,16 +114,12 @@ func (m *Manager) RemovePair(a, b string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	kept := ps[:0:0]
-	for _, p := range ps {
-		if !p.joins(a, b) {
-			kept = append(kept, p)
-		}
-	}
-	if len(kept) == len(ps) {
+	before := len(ps)
+	ps = slices.DeleteFunc(ps, func(p Pair) bool { return p.joins(a, b) })
+	if len(ps) == before {
 		return false, nil
 	}
-	return true, m.writePairs(kept)
+	return true, m.writePairs(ps)
 }
 
 // PrunePairs drops every pair that has a session that is gone or cannot be resumed, and returns them.
@@ -197,18 +176,25 @@ func (m *Manager) pairGate(c protocol.Caller, target string) (Decision, bool) {
 	return d, d.Outcome != Allow
 }
 
+func findRemotePairIndex(ps []Pair, guid, origin, name string) int {
+	return slices.IndexFunc(ps, func(p Pair) bool {
+		return (p.A.GUID == guid && p.B.Node == origin && p.B.Name == name) ||
+			(p.B.GUID == guid && p.A.Node == origin && p.A.Name == name)
+	})
+}
+
 // AddRemotePair records that the session name on the node with origin may send to the local session.
 func (m *Manager) AddRemotePair(local Party, origin, name string) (p Pair, created bool, err error) {
-	if p, ok := m.FindRemotePair(local.GUID, origin, name); ok {
-		return p, false, nil
-	}
 	m.pairMu.Lock()
 	defer m.pairMu.Unlock()
 	ps, err := m.readPairs()
 	if err != nil {
 		return Pair{}, false, err
 	}
-	id, err := newPairID()
+	if i := findRemotePairIndex(ps, local.GUID, origin, name); i >= 0 {
+		return ps[i], false, nil
+	}
+	id, err := randHex(8, "make a pair id")
 	if err != nil {
 		return Pair{}, false, err
 	}
@@ -219,23 +205,17 @@ func (m *Manager) AddRemotePair(local Party, origin, name string) (p Pair, creat
 
 // RemoveRemotePair drops that record and reports whether there was one.
 func (m *Manager) RemoveRemotePair(guid, origin, name string) (bool, error) {
-	p, ok := m.FindRemotePair(guid, origin, name)
-	if !ok {
-		return false, nil
-	}
 	m.pairMu.Lock()
 	defer m.pairMu.Unlock()
 	ps, err := m.readPairs()
 	if err != nil {
 		return false, err
 	}
-	kept := ps[:0:0]
-	for _, q := range ps {
-		if q.ID != p.ID {
-			kept = append(kept, q)
-		}
+	i := findRemotePairIndex(ps, guid, origin, name)
+	if i < 0 {
+		return false, nil
 	}
-	return true, m.writePairs(kept)
+	return true, m.writePairs(slices.Delete(ps, i, i+1))
 }
 
 // FindRemotePair is the record that lets the session name on the node with origin send to the local session guid.
@@ -243,10 +223,8 @@ func (m *Manager) FindRemotePair(guid, origin, name string) (Pair, bool) {
 	m.pairMu.Lock()
 	defer m.pairMu.Unlock()
 	ps, _ := m.readPairs()
-	for _, p := range ps {
-		if (p.A.GUID == guid && p.B.Node == origin && p.B.Name == name) || (p.B.GUID == guid && p.A.Node == origin && p.A.Name == name) {
-			return p, true
-		}
+	if i := findRemotePairIndex(ps, guid, origin, name); i >= 0 {
+		return ps[i], true
 	}
 	return Pair{}, false
 }

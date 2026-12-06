@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -95,10 +96,10 @@ func build(ctx context.Context, run string, next, cover bool) (string, error) {
 		root = filepath.Join(h, ".cache", "optest")
 	}
 	dir := filepath.Join(root, run, "bin")
-	return dir, buildInto(ctx, dir, next, cover, false)
+	return dir, buildInto(ctx, dir, next, cover, false, false)
 }
 
-func buildInto(ctx context.Context, dir string, next, cover, realEngine bool) error {
+func buildInto(ctx context.Context, dir string, next, cover, realEngine, optestTag bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -114,24 +115,65 @@ func buildInto(ctx context.Context, dir string, next, cover, realEngine bool) er
 	}
 	_, poolErr := os.Stat("/etc/op-vm/pool.conf")
 	vmtest := realEngine && os.IsNotExist(poolErr)
+	var tags []string
+	if vmtest {
+		tags = append(tags, "vmtest")
+	}
+	if optestTag {
+		tags = append(tags, "optest")
+	}
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	work := make(chan [3]string, len(targets))
 	for _, t := range targets {
-		a := []string{"build"}
-		if vmtest && strings.HasPrefix(t[0], "op") {
-			a = append(a, "-tags", "vmtest")
-		}
-		if cover && strings.HasPrefix(t[0], "op") {
-			// Only the op binaries are measured, not the stand-in, the fixture or the tests.
-			a = append(a, "-cover", "-coverpkg=./...")
-		}
-		if t[2] != "" {
-			a = append(a, "-ldflags", t[2])
-		}
-		c := exec.CommandContext(ctx, "go", append(a, "-o", filepath.Join(dir, t[0]), t[1])...)
-		c.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
-		c.Stdout, c.Stderr = os.Stderr, os.Stderr
-		if err := c.Run(); err != nil {
-			return fmt.Errorf("go build %s: %w", t[1], err)
-		}
+		work <- t
+	}
+	close(work)
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+	for range min(len(targets), 4) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range work {
+				if pctx.Err() != nil {
+					return
+				}
+				a := []string{"build"}
+				if len(tags) > 0 && strings.HasPrefix(t[0], "op") {
+					a = append(a, "-tags", strings.Join(tags, ","))
+				}
+				if cover && strings.HasPrefix(t[0], "op") {
+					// Only the op binaries are measured, not the stand-in, the fixture or the tests.
+					a = append(a, "-cover", "-coverpkg=./...")
+				}
+				if t[2] != "" {
+					a = append(a, "-ldflags", t[2])
+				}
+				c := exec.CommandContext(pctx, "go", append(a, "-o", filepath.Join(dir, t[0]), t[1])...)
+				c.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
+				c.Stdout, c.Stderr = os.Stderr, os.Stderr
+				if err := c.Run(); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("go build %s: %w", t[1], err)
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// The install journey and the node upgrade tests run scripts/node-setup.sh from the bin folder.
 	b, err := os.ReadFile("scripts/node-setup.sh")

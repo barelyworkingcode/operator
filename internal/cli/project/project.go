@@ -13,7 +13,6 @@ import (
 	"barelyworkingcode/operator/internal/mcp"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/project"
-	"barelyworkingcode/operator/internal/secret"
 	"barelyworkingcode/operator/internal/session"
 )
 
@@ -146,16 +145,12 @@ func nameError(err error) error {
 
 // parseBinding reads <secret>=env:<VAR>. A project delivers secrets in the environment only.
 func parseBinding(arg string) (project.Binding, error) {
-	name, rest, ok := strings.Cut(arg, "=")
-	env, isEnv := strings.CutPrefix(rest, "env:")
-	if !ok || !isEnv || env == "" {
-		return project.Binding{}, base.Usage("write --secret <secret>=env:<VAR>", "a binding is <secret>=env:<VAR>: a project delivers secrets in the environment only")
-	}
-	if err := secret.ValidName(name); err != nil {
-		return project.Binding{}, base.Usage("a secret name uses a-z, 0-9 and -", "%v", err)
-	}
-	if err := secret.ValidEnvName(env); err != nil {
-		return project.Binding{}, base.Usage("a variable name uses letters, digits and _", "%v", err)
+	name, env, err := vault.ParseEnvBinding(arg,
+		"write --secret <secret>=env:<VAR>",
+		"a binding is <secret>=env:<VAR>: a project delivers secrets in the environment only",
+		"a variable name uses letters, digits and _")
+	if err != nil {
+		return project.Binding{}, err
 	}
 	return project.Binding{Secret: name, Env: env}, nil
 }
@@ -349,14 +344,11 @@ func set(deps base.Deps) func(base.Call) (base.Result, error) {
 				changesContainer = true
 			}
 		}
-		_, hasURL := c.Flags["--git-url"]
-		_, hasBranch := c.Flags["--git-branch"]
-		_, hasWorkerTemplate := c.Flags["--worker-template"]
 		rawHosts, hasHosts := c.Flags["--hosts"]
 		nodeVal, hasNode := c.Flags["--node"]
 		scopeVal, hasScope := c.Flags["--scope"]
 		nodesVal, hasNodes := c.Flags["--nodes"]
-		if !hasURL && !hasBranch && !hasDir && !hasTool && !hasConfig && !hasWorkers && !hasWorkerTemplate && !hasHosts && !hasNode && !hasScope && !hasNodes && len(add) == 0 && len(drop) == 0 && !changesContainer {
+		if len(c.Flags) == 0 {
 			return base.Result{}, base.Usage("pass --scope, --nodes, --dir, --git-url, --git-branch, --tool, --config, --node, --secret, --no-secret, --workers, --worker-template, --hosts or a container flag", "nothing to change in project %q", name)
 		}
 		var list session.ProjectLsResult

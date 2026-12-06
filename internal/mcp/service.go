@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"barelyworkingcode/operator/internal/chiefpin"
+	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/secret"
 	"barelyworkingcode/operator/internal/serve"
@@ -21,6 +23,7 @@ type PutParams struct {
 	URL          string   `json:"url,omitempty"`
 	Secret       string   `json:"secret,omitempty"`
 	SecretHeader string   `json:"secret_header,omitempty"`
+	Node         string   `json:"node,omitempty"`
 }
 
 type PutResult struct {
@@ -51,8 +54,12 @@ type Service struct {
 	// grant and rotate fail closed.
 	ProjectExists  func(name string) bool
 	SessionProject func(protocol.Caller) string
+	// Dial reaches a peer node by name; ProjectReaches says whether the chief sends a project to a tailnet device.
+	Dial           func(ctx context.Context, node string) (*client.Conn, error)
+	ProjectReaches func(project, node string) bool
 
 	mu           sync.Mutex // one registry change at a time
+	recMu        sync.Mutex // one reconcile at a time
 	closeProject func(project string)
 	lis          *listener // nil on a node with no tailnet support
 	via          *viaClient
@@ -68,13 +75,7 @@ func (s *Service) closeConns(project string) {
 func NewService(stateDir string, store secret.Store, log telemetry.Logger) *Service {
 	s := &Service{stateDir: stateDir, store: store, log: log, via: newViaClient()}
 	s.sup = NewSupervisor(store, s.logLine)
-	if f, err := Load(stateDir); err != nil {
-		s.logLine("error", "mcp load", err)
-	} else {
-		for _, e := range f.MCPs {
-			s.sup.Start(e)
-		}
-	}
+	s.Reconcile()
 	return s
 }
 
@@ -96,6 +97,7 @@ func (s *Service) Register(srv *serve.Server) {
 	srv.Handle("grant.ls", s.grantLs)
 	srv.Handle("credential.rotate", s.credentialRotate)
 	s.registerVia(srv)
+	s.registerRemote(srv)
 }
 
 func (s *Service) Close(context.Context) error {
@@ -122,12 +124,15 @@ func registryErr(err error) error {
 	return &protocol.Error{Code: protocol.CodeFailed, Message: err.Error(), Hint: "check the disk and the permissions of the node's state folder"}
 }
 
-func (s *Service) put(_ context.Context, req serve.Request) (any, error) {
+func (s *Service) put(ctx context.Context, req serve.Request) (any, error) {
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
 	var p PutParams
 	if err := json.Unmarshal(req.Params, &p); err != nil {
 		return nil, &protocol.Error{Code: protocol.CodeBadParams, Message: "mcp.put takes a name and either a command or a URL with an optional secret binding", Hint: "run: op help mcp add"}
 	}
-	e := Entry{Name: p.Name, Command: p.Command, URL: p.URL, Secret: p.Secret, SecretHeader: p.SecretHeader}
+	e := Entry{Name: p.Name, Command: p.Command, URL: p.URL, Secret: p.Secret, SecretHeader: p.SecretHeader, Node: p.Node}
 	if err := Validate(e); err != nil {
 		return nil, registryErr(err)
 	}
@@ -142,11 +147,18 @@ func (s *Service) put(_ context.Context, req serve.Request) (any, error) {
 	if err != nil {
 		return nil, registryErr(err)
 	}
-	s.sup.Start(e)
+	s.logLine("info", "mcp "+e.Name+" added", nil)
+	// The chief serves every MCP of its registry on its listener, a remote one included.
 	if s.lis != nil {
 		s.lis.arm()
 	}
-	s.logLine("info", "mcp "+e.Name+" added", nil)
+	if e.Node != "" {
+		chiefpin.Changed()
+		st := e.status(StateDown)
+		st.Error = "starting on " + e.Node
+		return PutResult{MCP: st}, nil
+	}
+	s.sup.Start(e)
 	st, _ := s.sup.Status(e.Name)
 	return PutResult{MCP: st}, nil
 }
@@ -176,6 +188,9 @@ func (s *Service) rm(_ context.Context, req serve.Request) (any, error) {
 	if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
 		return nil, badParams(`mcp.rm params are {"name": "<name>"}`)
 	}
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Grants go first: a failure here leaves the MCP registered and the rules in place, and a rule that
@@ -195,12 +210,23 @@ func (s *Service) rm(_ context.Context, req serve.Request) (any, error) {
 		return nil, registryErr(err)
 	}
 	s.sup.Stop(p.Name)
+	chiefpin.Changed()
 	s.logLine("info", "mcp "+p.Name+" removed", nil)
 	return RmResult{Removed: true}, nil
 }
 
-func (s *Service) ls(_ context.Context, req serve.Request) (any, error) {
-	f, err := Load(s.stateDir)
+func (s *Service) ls(ctx context.Context, req serve.Request) (any, error) {
+	// A pinned node lists what it runs for the chief; the chief or a standalone node lists its whole registry.
+	_, pinned := s.pinnedChief()
+	var listed []Entry
+	var err error
+	if pinned {
+		listed, err = s.entries()
+	} else {
+		var f File
+		f, err = Load(s.stateDir)
+		listed = f.MCPs
+	}
 	if err != nil {
 		return nil, registryErr(err)
 	}
@@ -208,7 +234,11 @@ func (s *Service) ls(_ context.Context, req serve.Request) (any, error) {
 	if s.lis != nil {
 		out.Listener = s.lis.status()
 	}
-	for _, e := range f.MCPs {
+	for _, e := range listed {
+		if e.Node != "" && !pinned {
+			out.MCPs = append(out.MCPs, s.remoteStatus(ctx, e))
+			continue
+		}
 		st, ok := s.sup.Status(e.Name)
 		if !ok {
 			st = e.status(StateDown)

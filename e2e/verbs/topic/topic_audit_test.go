@@ -17,10 +17,7 @@ func TestTopicAuditOK(t *testing.T) {
 	rec := newTopic(t, op1, fx.Name(t, "topic"))
 	const secret = "audit-secret-text"
 	w := op1.Session(t, fx.Flags("--topic", rec.ID), fx.Message(secret))
-	r := op1.Op(t, "topic", "audit", rec.ID, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic audit: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	r := op1.MustOp(t, "topic", "audit", rec.ID, "--json")
 	if strings.Contains(r.Stdout, secret) {
 		t.Fatalf("audit holds message text: %s", r.Stdout)
 	}

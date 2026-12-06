@@ -18,9 +18,6 @@ const auditPage = 100
 func audit(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
 		id := c.Args[0]
-		if err := checkID(id); err != nil {
-			return base.Result{}, err
-		}
 		return readPages(deps, c, id, "audit", "row", auditPage,
 			func(after int) ([]topic.AuditRow, int, error) {
 				var res session.TopicAuditResult

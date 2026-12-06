@@ -4,8 +4,7 @@ package session
 
 import (
 	"context"
-	"os"
-	"time"
+	"os/exec"
 
 	"barelyworkingcode/operator/internal/adapter"
 	osproc "barelyworkingcode/operator/internal/proc"
@@ -14,44 +13,16 @@ import (
 // harnessGroup is the handle a platform keeps for the harness's group; a Unix group is only an id.
 type harnessGroup struct{}
 
-func (r inProcess) Start(ctx context.Context, rec *Record, a adapter.Adapter, resume bool, secrets []Secret) (Running, error) {
-	a = freshAdapter(a)
-	launch, tokenValue := launchOf(rec, os.Environ(), resume, secrets, r.logger)
-	cmd, tokenR, tokenW, err := commandOf(a, rec, launch)
-	if err != nil {
-		return nil, err
-	}
+func checkPlatformLaunch(adapter.Launch) error { return nil }
+
+func startProcCmd(cmd *exec.Cmd) (harnessGroup, error) {
 	osproc.SetGroup(cmd)
+	return harnessGroup{}, cmd.Start()
+}
 
-	stdin, pr, childEnds, err := attachStreams(cmd, rec)
-	if err != nil {
-		closeAll(tokenR, tokenW)
-		return nil, err
-	}
-	err = cmd.Start()
-	closeAll(childEnds...)
-	if err != nil {
-		pr.Close()
-		closeAll(tokenR, tokenW)
-		return nil, err
-	}
-	feedToken(tokenR, tokenW, tokenValue)
-
-	p := &proc{
-		rec: rec, a: a, logger: r.logger, cmd: cmd, stdin: stdin, pgid: cmd.Process.Pid,
-		exited: make(chan struct{}), pumpDone: make(chan struct{}), done: make(chan struct{}),
-	}
-	if err := p.record(); err != nil {
-		p.signalGroup(osproc.Kill)
-		_ = cmd.Wait()
-		pr.Close()
-		return nil, err
-	}
-	go p.reap()
-	go p.pump(pr)
-	p.open(launch)
-	go p.finish()
-	return p, nil
+func (p *proc) cleanupStart() {
+	p.signalGroup(osproc.Kill)
+	_ = p.cmd.Wait()
 }
 
 // signalGroup reaches the harness and everything it started. The group id stays taken
@@ -70,13 +41,7 @@ func (p *proc) terminate(ctx context.Context) {
 	case <-p.exited:
 	default:
 		p.signalGroup(osproc.Term)
-		grace := time.NewTimer(stopGrace)
-		select {
-		case <-p.exited:
-		case <-grace.C:
-		case <-ctx.Done():
-		}
-		grace.Stop()
+		waitGrace(ctx, p.exited)
 	}
 	p.signalGroup(osproc.Kill)
 }

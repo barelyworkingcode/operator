@@ -23,9 +23,7 @@ func TestNodeSyncOK(t *testing.T) {
 	opn := f.StartNode(t, "opn", fx.NoJoin(), fx.NoTool())
 	net := filepath.Join(fx.Root(), "net-"+fx.Name(t, "sn"))
 	join := func(n *fx.Node) {
-		if r := n.Op(t, "node", "join", "--loop", net, "--name", n.Name); r.Exit != 0 {
-			t.Fatalf("join %s: exit %d: %s%s", n.Name, r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, "node", "join", "--loop", net, "--name", n.Name)
 	}
 	join(opc)
 	syncedAt := func() time.Time {
@@ -40,16 +38,12 @@ func TestNodeSyncOK(t *testing.T) {
 		}
 		return d.Chief.SyncedAt
 	}
-	if r := opc.Op(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(opc.Home, "chief")); r.Exit != 0 {
-		t.Fatalf("chief set: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := opc.Op(t, "start", "chief"); r.Exit != 0 {
-		t.Fatalf("start chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	opc.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(opc.Home, "chief"))
+	opc.MustOp(t, "start", "chief")
 	// Local templates never stop chief-following; opn joins with leftover templates and still pulls.
 	state := filepath.Join(opn.Home, ".op")
 	for k, v := range map[string]string{"page-key": "keep-val", "stale-sec": "drop-val"} {
-		opn.OpStdin(t, v+"\n", "secret", "add", k)
+		opn.MustOpStdin(t, v+"\n", "secret", "add", k)
 	}
 	secretsBody, _ := os.ReadFile(filepath.Join(state, "secrets.json"))
 	os.Remove(filepath.Join(state, "secrets.json"))
@@ -72,19 +66,18 @@ func TestNodeSyncOK(t *testing.T) {
 	}
 
 	before := syncedAt()
-	r := opc.Op(t, "node", "sync", opn.Name)
-	if r.Exit != 0 || !strings.Contains(r.Stdout, opn.Name+" sent:") {
-		t.Fatalf("op node sync %s: exit %d: %s%s", opn.Name, r.Exit, r.Stdout, r.Stderr)
+	if r := opc.MustOp(t, "node", "sync", opn.Name); !strings.Contains(r.Stdout, opn.Name+" sent:") {
+		t.Fatalf("op node sync %s: %s%s", opn.Name, r.Stdout, r.Stderr)
 	}
 	fx.Eventually(t, 30*time.Second, func() bool { return syncedAt().After(before) })
 
 	type syncNode struct{ Node, State, Detail string }
 	syncJSON := func(args ...string) syncNode {
 		t.Helper()
-		r := opc.Op(t, append([]string{"node", "sync"}, append(args, "--json")...)...)
 		var doc struct{ Nodes []syncNode }
-		if r.Exit != 0 || json.Unmarshal([]byte(r.Stdout), &doc) != nil || len(doc.Nodes) != 1 {
-			t.Fatalf("op node sync %v: exit %d: %s%s", args, r.Exit, r.Stdout, r.Stderr)
+		r := opc.MustOpJSON(t, &doc, append([]string{"node", "sync"}, append(args, "--json")...)...)
+		if len(doc.Nodes) != 1 {
+			t.Fatalf("op node sync %v: %s%s", args, r.Stdout, r.Stderr)
 		}
 		return doc.Nodes[0]
 	}
@@ -118,9 +111,27 @@ func TestNodeSyncOK(t *testing.T) {
 		t.Fatalf("op node sync --json: %+v", got)
 	}
 	fx.Eventually(t, 30*time.Second, func() bool { return syncedAt().After(before) })
-	if r := opn.Op(t, "node", "jobs", "run", "sync"); r.Exit != 0 {
-		t.Fatalf("node jobs run sync: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	opn.MustOp(t, "node", "jobs", "run", "sync")
+
+	// evidence: op node set returned before the follower's async follow-up pull sent updated facts to the chief.
+	opc.MustOp(t, "node", "add", opn.Name)
+	opc.MustOp(t, "node", "set", opn.Name, "--isolation", "container", "--offers", "container=docker")
+	var afterSet struct {
+		Hosts []struct {
+			Name  string
+			Facts *struct{ Engine string }
+		}
 	}
+	r := opc.MustOpJSON(t, &afterSet, "node", "ls", "--json")
+	if !slices.ContainsFunc(afterSet.Hosts, func(h struct {
+		Name  string
+		Facts *struct{ Engine string }
+	}) bool {
+		return h.Name == opn.Name && h.Facts != nil && h.Facts.Engine == "docker"
+	}) {
+		t.Fatalf("op node ls immediately after node set missing %s facts.engine=docker: %s", opn.Name, r.Stdout)
+	}
+	opc.MustOp(t, "node", "rm", opn.Name)
 
 	// Planting leftover local config on a synced peer backs it up once, drops/strips it, and keeps facts clean.
 	planted := map[string]string{

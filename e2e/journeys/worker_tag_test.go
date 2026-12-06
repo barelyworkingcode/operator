@@ -20,15 +20,9 @@ func TestJourneyWorkerTag(t *testing.T) {
 	f := fx.Load(t)
 	op1 := f.Node(0)
 	w1 := f.StartNode(t, "opwt", fx.NoJoin(), fx.ContainerNode(t))
-	ok := func(t *testing.T, what string, r fx.Result) {
-		t.Helper()
-		if r.Exit != 0 {
-			t.Fatalf("%s: exit %d: %s%s", what, r.Exit, r.Stdout, r.Stderr)
-		}
-	}
 
 	t.Run("1 joins tagged", func(t *testing.T) {
-		ok(t, "node join", w1.Op(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", w1.Name, "--tag", "tag:op-worker"))
+		w1.MustOp(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", w1.Name, "--tag", "tag:op-worker")
 		fx.Eventually(t, 15*time.Second, func() bool {
 			r := op1.Op(t, "node", "ls", "--json")
 			var d struct {
@@ -66,7 +60,7 @@ func TestJourneyWorkerTag(t *testing.T) {
 	t.Run("3 reaches the chief", func(t *testing.T) {
 		sess := w1.Session(t)
 		token := fx.Name(t, "wttok")
-		ok(t, "send chief", w1.AsWorker(t, sess, "send", "chief", token))
+		w1.MustAsWorker(t, sess, "send", "chief", token)
 		fx.Eventually(t, 15*time.Second, func() bool {
 			p := op1.Op(t, "peek", "chief", "-n", "200")
 			return p.Exit == 0 && strings.Contains(p.Stdout, token)
@@ -74,22 +68,20 @@ func TestJourneyWorkerTag(t *testing.T) {
 	})
 
 	t.Run("4 its topic reply and audit reach the lead's node", func(t *testing.T) {
-		r := op1.Op(t, "topic", "new", fx.Name(t, "jtwt"), "--json")
-		ok(t, "topic new", r)
 		var topic struct {
 			ID   string `json:"id"`
 			Lead string `json:"lead"`
 		}
-		r.JSON(t, &topic)
+		op1.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "jtwt"), "--json")
 		worker := fx.Name(t, "wtw")
 		target := w1.Name + "/" + worker
 		t.Cleanup(func() {
 			w1.Op(t, "kill", worker)
 			op1.Op(t, "topic", "done", topic.ID)
 		})
-		ok(t, "start", op1.AsWorker(t, topic.Lead, "start", w1.Name, "claude", "--topic", topic.ID, "--dir", t.TempDir(), "--name", worker))
-		ok(t, "send", op1.AsWorker(t, topic.Lead, "send", target, "hello"))
-		ok(t, "wait", op1.AsWorker(t, topic.Lead, "wait", target, "--timeout", "30s"))
+		op1.MustAsWorker(t, topic.Lead, "start", w1.Name, "claude", "--topic", topic.ID, "--dir", t.TempDir(), "--name", worker)
+		op1.MustAsWorker(t, topic.Lead, "send", target, "hello")
+		op1.MustAsWorker(t, topic.Lead, "wait", target, "--timeout", "30s")
 		fx.Eventually(t, 15*time.Second, func() bool {
 			l := op1.Op(t, "topic", "log", topic.ID, "--json")
 			if l.Exit != 0 {
@@ -106,7 +98,7 @@ func TestJourneyWorkerTag(t *testing.T) {
 			}
 			return false
 		})
-		ok(t, "stop", w1.Op(t, "stop", worker))
+		w1.MustOp(t, "stop", worker)
 		fx.Eventually(t, 15*time.Second, func() bool {
 			a := op1.Op(t, "topic", "audit", topic.ID, "--json")
 			if a.Exit != 0 {
@@ -127,7 +119,7 @@ func TestJourneyWorkerTag(t *testing.T) {
 
 	t.Run("5 a tag:op host is worker at op1 and chief at its container", func(t *testing.T) {
 		opht := f.StartNode(t, "opht", fx.NoJoin(), fx.NoTool())
-		ok(t, "node join opht", opht.Op(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", opht.Name, "--tag", "tag:op"))
+		opht.MustOp(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", opht.Name, "--tag", "tag:op")
 		res := op1.LoopHello(t, opht, `{"role":"chief","chief_node":true}`)
 		caller, _ := res["caller"].(map[string]any)
 		tags, _ := caller["tags"].([]any)
@@ -138,6 +130,26 @@ func TestJourneyWorkerTag(t *testing.T) {
 		caller, _ = res["caller"].(map[string]any)
 		if caller["role"] != "chief" || caller["lead"] != true {
 			t.Fatalf("w1 hello from tag:op: caller = %v, want role=chief lead=true", caller)
+		}
+	})
+
+	t.Run("6 a tag:op-human or unknown-tag device is never chief, lead or host node", func(t *testing.T) {
+		for _, tag := range []string{"tag:op-human", "tag:other"} {
+			n := f.StartNode(t, "opxt", fx.NoJoin(), fx.NoTool())
+			n.MustOp(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", n.Name, "--tag", tag)
+			res := w1.LoopHello(t, n, `{"role":"chief","lead":true,"chief_node":true}`)
+			caller, _ := res["caller"].(map[string]any)
+			if caller["role"] != "worker" || caller["lead"] == true {
+				t.Fatalf("w1 hello from %s: caller = %v, want role=worker without lead", tag, caller)
+			}
+			for _, c := range []struct{ method, params string }{
+				{"config.pull", `{}`}, {"credential.get", `{"names":["codex-auth"]}`}, {"login.begin", `{"kind":"peer"}`},
+			} {
+				r, err := op1.LoopCallParams(t, n, c.method, c.params)
+				if e, _ := r["error"].(map[string]any); err != nil || e["code"] != "forbidden" || r["result"] != nil {
+					t.Fatalf("%s from %s: %v %v, want forbidden", c.method, tag, r, err)
+				}
+			}
 		}
 	})
 }

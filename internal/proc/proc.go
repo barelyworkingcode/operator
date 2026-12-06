@@ -2,7 +2,11 @@
 // process group the node did not start (DESIGN section 5).
 package proc
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"time"
+)
 
 var (
 	// ErrNoPeerPID is a platform that does not report the pid at the far end of a socket.
@@ -17,4 +21,22 @@ var (
 type Identity struct {
 	Start   string // compared for equality only
 	Cmdline string // the arguments joined by one space
+}
+
+// WaitGone polls gone every step until it returns true, limit elapses, or ctx is cancelled.
+func WaitGone(ctx context.Context, limit, step time.Duration, gone func() bool) bool {
+	deadline := time.NewTimer(limit)
+	defer deadline.Stop()
+	tick := time.NewTicker(step)
+	defer tick.Stop()
+	for !gone() {
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			return gone()
+		case <-ctx.Done():
+			return gone()
+		}
+	}
+	return true
 }

@@ -2,11 +2,7 @@ package engine
 
 import (
 	"context"
-	"fmt"
-	"math"
-	"strconv"
 	"strings"
-	"unicode"
 
 	"barelyworkingcode/operator/internal/container"
 )
@@ -31,7 +27,7 @@ func (r *Engine) SystemDiskHeld(ctx context.Context) (container.DiskHeld, error)
 			Size string `json:"Size"`
 		} `json:"Volumes"`
 	}
-	if err := r.decode("system df", out, &raw); err != nil {
+	if err := r.Decode("system df", out, &raw); err != nil {
 		return container.DiskHeld{}, err
 	}
 	held := container.DiskHeld{Containers: map[string]int64{}, Volumes: map[string]int64{}, Images: map[string]int64{}}
@@ -70,31 +66,16 @@ func canonicalName(names string) string {
 }
 
 func (r *Engine) size(text string) (int64, error) {
-	n, err := parseSize(text)
-	if err != nil {
-		return 0, &Error{prog: r.Prog, Op: "system df", Msg: err.Error()}
-	}
-	if n < 0 {
-		return 0, &Error{prog: r.Prog, Op: "system df", Msg: "the engine could not measure " + strings.TrimSpace(text)}
-	}
-	return n, nil
-}
-
-var sizeUnits = map[string]float64{"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12, "PB": 1e15}
-
-// parseSize reads the first token of a size docker prints in decimal units ("1.234GB", "0B",
-// "12.5MB (virtual 1.3GB)"); "N/A" and an empty text are 0.
-func parseSize(text string) (int64, error) {
 	f := strings.Fields(text)
 	if len(f) == 0 || f[0] == "N/A" {
 		return 0, nil
 	}
-	tok := f[0]
-	i := len(strings.TrimRightFunc(tok, unicode.IsLetter))
-	num, err := strconv.ParseFloat(tok[:i], 64)
-	unit, ok := sizeUnits[strings.ToUpper(tok[i:])]
-	if err != nil || !ok {
-		return 0, fmt.Errorf("cannot read the size %q", tok)
+	n, err := parseBytes(f[0])
+	if err != nil {
+		return 0, r.Err("system df", err.Error(), nil)
 	}
-	return int64(math.Round(num * unit)), nil
+	if n < 0 {
+		return 0, r.Err("system df", "the engine could not measure "+strings.TrimSpace(text), nil)
+	}
+	return n, nil
 }

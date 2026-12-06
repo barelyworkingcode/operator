@@ -14,13 +14,7 @@ func TestStatsOK(t *testing.T) {
 	t.Parallel()
 	op1 := fx.Load(t).Node(0)
 	name := op1.Session(t, fx.Message("standin usage 11 22 33 44"))
-	if r := op1.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 0 {
-		t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r := op1.Op(t, "stats", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("stats: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "wait", name, "--timeout", "30s")
 	var doc struct {
 		Turns []struct {
 			Turn  int `json:"turn"`
@@ -30,7 +24,7 @@ func TestStatsOK(t *testing.T) {
 			} `json:"usage"`
 		} `json:"turns"`
 	}
-	r.JSON(t, &doc)
+	r := op1.MustOpJSON(t, &doc, "stats", name, "--json")
 	if len(doc.Turns) != 1 || doc.Turns[0].Usage.In != 11 || doc.Turns[0].Usage.Out != 22 {
 		t.Fatalf("stats: %s", r.Stdout)
 	}

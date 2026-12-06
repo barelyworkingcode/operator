@@ -31,16 +31,9 @@ var (
 const argsFileEnv = "STANDIN_ARGS_FILE"
 
 func recordArgs(args []string) {
-	path := os.Getenv(argsFileEnv)
-	if path == "" {
-		return
+	if path := os.Getenv(argsFileEnv); path != "" {
+		appendLine(path, strings.Join(args, " "))
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.WriteString(strings.Join(args, " ") + "\n")
 }
 
 func main() {
@@ -198,64 +191,77 @@ func parseArgs(args []string) (id string, bypass bool, err error) {
 	return id, bypass, nil
 }
 
-// readInput turns each user line into a message. With --replay-user-messages
-// the line is written back at once, so a message that arrives during a turn is
-// echoed when it arrives.
-func readInput(in io.Reader, args []string, msgs chan<- string) {
-	replay := false
-	for _, a := range args {
-		replay = replay || a == "--replay-user-messages"
-	}
+// eachLine reads non-blank lines from in and calls fn for each until EOF or error.
+func eachLine(in io.Reader, fn func([]byte)) {
 	r := bufio.NewReader(in)
 	for {
 		line, err := r.ReadBytes('\n')
 		if len(strings.TrimSpace(string(line))) > 0 {
-			var m struct {
-				Type    string `json:"type"`
-				Message struct {
-					Content json.RawMessage `json:"content"`
-				} `json:"message"`
-				Request struct {
-					Subtype string `json:"subtype"`
-				} `json:"request"`
-				RequestID string `json:"request_id"`
-			}
-			if json.Unmarshal(line, &m) == nil && m.Type == "control_request" && m.Request.Subtype == "interrupt" {
-				interrupt(line, func() {
-					emit(map[string]any{"type": "control_response", "response": map[string]any{
-						"subtype": "success", "request_id": m.RequestID, "response": map[string]any{"still_queued": []any{}},
-					}})
-				})
-			}
-			if json.Unmarshal(line, &m) == nil && m.Type == "user" {
-				if replay {
-					write(append([]byte(strings.TrimRight(string(line), "\r\n")), '\n'))
-				}
-				raw := contentText(m.Message.Content)
-				text := unwrap(raw)
-				if isSlash(raw) {
-					// A bare line, outside the node's envelope, is a command.
-					text = slashMark + raw
-				}
-				noteIgnore(text)
-				turnRunning.Store(true)
-				msgs <- text
-				for _, c := range commands(text) {
-					if c.name == "deaf" {
-						// Stop reading stdin for good, so a writer on the
-						// other end fills the pipe and blocks.
-						// Sleep, not select{}: a runtime with every goroutine
-						// asleep aborts with a deadlock once the turn ends.
-						time.Sleep(24 * time.Hour)
-					}
-				}
-			}
+			fn(line)
 		}
 		if err != nil {
-			close(msgs)
 			return
 		}
 	}
+}
+
+func parseInts(s string, count int) []int {
+	f := strings.Fields(s)
+	out := make([]int, count)
+	for i := 0; i < count && i < len(f); i++ {
+		out[i], _ = strconv.Atoi(f[i])
+	}
+	return out
+}
+
+// readInput turns each user line into a message. With --replay-user-messages
+// the line is written back at once, so a message that arrives during a turn is
+// echoed when it arrives.
+func readInput(in io.Reader, args []string, msgs chan<- string) {
+	replay := slices.Contains(args, "--replay-user-messages")
+	eachLine(in, func(line []byte) {
+		var m struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+			Request struct {
+				Subtype string `json:"subtype"`
+			} `json:"request"`
+			RequestID string `json:"request_id"`
+		}
+		if json.Unmarshal(line, &m) == nil && m.Type == "control_request" && m.Request.Subtype == "interrupt" {
+			interrupt(line, func() {
+				emit(map[string]any{"type": "control_response", "response": map[string]any{
+					"subtype": "success", "request_id": m.RequestID, "response": map[string]any{"still_queued": []any{}},
+				}})
+			})
+		}
+		if json.Unmarshal(line, &m) == nil && m.Type == "user" {
+			if replay {
+				write(append([]byte(strings.TrimRight(string(line), "\r\n")), '\n'))
+			}
+			raw := contentText(m.Message.Content)
+			text := unwrap(raw)
+			if isSlash(raw) {
+				// A bare line, outside the node's envelope, is a command.
+				text = slashMark + raw
+			}
+			noteIgnore(text)
+			turnRunning.Store(true)
+			msgs <- text
+			for _, c := range commands(text) {
+				if c.name == "deaf" {
+					// Stop reading stdin for good, so a writer on the
+					// other end fills the pipe and blocks.
+					// Sleep, not select{}: a runtime with every goroutine
+					// asleep aborts with a deadlock once the turn ends.
+					time.Sleep(24 * time.Hour)
+				}
+			}
+		}
+	})
+	close(msgs)
 }
 
 func contentText(raw json.RawMessage) string {
@@ -469,29 +475,15 @@ func (h *harness) turn(text string) {
 			reply = recallReply(earlier)
 		case "usage":
 			// usage <input> <output> <cache read> <cache create>
-			f := strings.Fields(c.arg)
-			n := func(i int) int {
-				v := 0
-				if i < len(f) {
-					v, _ = strconv.Atoi(f[i])
-				}
-				return v
-			}
+			v := parseInts(c.arg, 4)
 			h.usage = map[string]any{
-				"input_tokens": n(0), "output_tokens": n(1),
-				"cache_read_input_tokens": n(2), "cache_creation_input_tokens": n(3),
+				"input_tokens": v[0], "output_tokens": v[1],
+				"cache_read_input_tokens": v[2], "cache_creation_input_tokens": v[3],
 			}
 		case "ctx":
 			// ctx <input> <cache read> <cache create> <window>
-			f := strings.Fields(c.arg)
-			n := func(i int) int {
-				v := 0
-				if i < len(f) {
-					v, _ = strconv.Atoi(f[i])
-				}
-				return v
-			}
-			h.ctx = &ctxFill{n(0), n(1), n(2), n(3)}
+			v := parseInts(c.arg, 4)
+			h.ctx = &ctxFill{v[0], v[1], v[2], v[3]}
 		case "raw-result":
 			h.rawResult = c.arg
 		case "journal":

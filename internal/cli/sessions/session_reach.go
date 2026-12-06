@@ -25,8 +25,8 @@ func ReachSession(deps base.Deps, t link.SessionTarget, trace string, attempt fu
 	if _, joined, lerr := mesh.LoadConfig(deps.StateDir); lerr != nil || !joined {
 		return t, err
 	}
-	found, ferr := meshCall[mesh.FindResult](deps, trace, "mesh.find", mesh.FindParams{Name: t.Name})
-	if ferr != nil {
+	var found mesh.FindResult
+	if ferr := link.CallLocal(deps, base.Call{Trace: trace}, "mesh.find", mesh.FindParams{Name: t.Name}, &found); ferr != nil {
 		return t, base.Failed("run: op node ls", "%s, and the mesh did not answer: %s", err.Error(), ferr.Error())
 	}
 	switch len(found.Nodes) {

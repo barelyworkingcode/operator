@@ -23,29 +23,25 @@ func TestAnswerQuestion(t *testing.T) {
 			op1 := fx.Load(t).Node(0)
 			name := op1.Session(t)
 			op1.WaitState(t, name, "idle")
-			if r := op1.Op(t, "send", name, "standin sh "+fx.Bin("op")+" ask which-way --rec north"); r.Exit != 0 {
-				t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustOp(t, "send", name, "standin sh "+fx.Bin("op")+" ask which-way --rec north")
 			if r := op1.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 8 {
 				t.Fatalf("wait: exit %d, want 8: %s%s", r.Exit, r.Stdout, r.Stderr)
 			}
-			if r := op1.AsWorker(t, name, "ask", "which-road-"+name+"?", "--rec", "south", "--no-forward"); r.Exit != 0 {
-				t.Fatalf("second ask: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustAsWorker(t, name, "ask", "which-road-"+name+"?", "--rec", "south", "--no-forward")
 			type qdoc struct {
 				Questions []struct {
 					ID, State, Recommendation, Answer string
 				}
 			}
 			var before qdoc
-			op1.Op(t, "questions", name, "--json").JSON(t, &before)
+			op1.MustOpJSON(t, &before, "questions", name, "--json")
 			if len(before.Questions) != 2 || before.Questions[0].State != "pending" || before.Questions[0].Recommendation != "north" || before.Questions[1].Recommendation != "south" {
 				t.Fatalf("questions before: %+v", before.Questions)
 			}
 			q1, q2 := before.Questions[0].ID, before.Questions[1].ID
 			state := func(id string) string {
 				var d qdoc
-				op1.Op(t, "questions", name, "--json").JSON(t, &d)
+				op1.MustOpJSON(t, &d, "questions", name, "--json")
 				for _, q := range d.Questions {
 					if q.ID == id {
 						return q.State
@@ -55,7 +51,7 @@ func TestAnswerQuestion(t *testing.T) {
 			}
 			item := func(pane, id string) string { return pane + ` .qbar .qitem[data-qid="` + id + `"]` }
 
-			tab, pane := openPane(t, &v, op1, name)
+			tab, pane := v.OpenPane(t, op1, name)
 			tab.WaitSel(t, pane+` .qbar .qcount[data-count="2"]`)
 			tab.WaitSel(t, item(pane, q1)+".open")
 			if n := tab.Count(t, item(pane, q2)+".open"); n != 0 {
@@ -70,7 +66,7 @@ func TestAnswerQuestion(t *testing.T) {
 			tab.Tap(t, item(pane, q2)+" .btn.primary")
 			fx.Eventually(t, 30*time.Second, func() bool { return state(q2) == "answered" })
 			var after qdoc
-			op1.Op(t, "questions", name, "--json").JSON(t, &after)
+			op1.MustOpJSON(t, &after, "questions", name, "--json")
 			if after.Questions[1].Answer != "Go with your recommendation." {
 				t.Fatalf("answer text: %+v", after.Questions)
 			}
@@ -80,13 +76,11 @@ func TestAnswerQuestion(t *testing.T) {
 			tab.Wait(t, "(s) => !document.querySelector(s)", pane+" .qbar")
 
 			// a third ask, with no --no-forward, is noticed to the chief: its bar borrows the item and an answer there closes it
-			if r := op1.AsWorker(t, name, "ask", "which-lane-"+name+"?", "--rec", "east"); r.Exit != 0 {
-				t.Fatalf("third ask: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustAsWorker(t, name, "ask", "which-lane-"+name+"?", "--rec", "east")
 			var third qdoc
-			op1.Op(t, "questions", name, "--json").JSON(t, &third)
+			op1.MustOpJSON(t, &third, "questions", name, "--json")
 			q3 := third.Questions[len(third.Questions)-1].ID
-			ctab, cpane := openPane(t, &v, op1, "chief")
+			ctab, cpane := v.OpenPane(t, op1, "chief")
 			borrowed := item(cpane, q3)
 			tab.WaitSel(t, item(pane, q3))
 			ctab.WaitSel(t, borrowed+".open .qfrom")
@@ -95,9 +89,7 @@ func TestAnswerQuestion(t *testing.T) {
 			ctab.Wait(t, "(s) => !document.querySelector(s)", borrowed)
 			tab.Wait(t, "(s) => !document.querySelector(s)", item(pane, q3))
 			tab.Wait(t, `([q, n]) => ![...document.querySelectorAll(".needsyou .nyrow")].some(r => r.dataset.qid === q && r.textContent.includes(n))`, []any{q3, name})
-			if r := op1.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 0 {
-				t.Fatalf("wait after answer: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustOp(t, "wait", name, "--timeout", "30s")
 		})
 	}
 }
@@ -108,7 +100,7 @@ func TestStopResume(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 
 		tab.Tap(t, menuRow(t, tab, pane, "end"))
 		op1.WaitState(t, name, "exited")
@@ -122,22 +114,17 @@ func TestStopResume(t *testing.T) {
 		tab.Close()
 
 		tool := fx.Name(t, "agy")
-		if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin); r.Exit != 0 {
-			t.Fatalf("tool add agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", tool) })
+		op1.AddTool(t, "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin)
 		startAgy := func(prefix string) string {
 			s := fx.Name(t, prefix)
-			if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", s); r.Exit != 0 {
-				t.Fatalf("start %s: exit %d: %s%s", s, r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", s)
 			t.Cleanup(func() { op1.Op(t, "kill", s) })
 			op1.WaitState(t, s, "idle")
 			return s
 		}
 
 		agyIdle := startAgy("agyi")
-		itab, ipane := openPane(t, v, op1, agyIdle)
+		itab, ipane := v.OpenPane(t, op1, agyIdle)
 		itab.Tap(t, menuRow(t, itab, ipane, "end"))
 		if row := op1.WaitState(t, agyIdle, "exited"); row.Reason != "stopped" {
 			t.Fatalf("idle agy stop reason %q, want stopped", row.Reason)
@@ -153,7 +140,7 @@ func TestStopResume(t *testing.T) {
 				Turns int
 			}
 		}
-		op1.Op(t, "ps", "local", "--json").JSON(t, &psDoc)
+		op1.MustOpJSON(t, &psDoc, "ps", "local", "--json")
 		for _, s := range psDoc.Sessions {
 			if s.Name == agyIdle && s.Turns != 0 {
 				t.Fatalf("idle agy stop bumped turns to %d, want 0", s.Turns)
@@ -162,11 +149,9 @@ func TestStopResume(t *testing.T) {
 
 		agyBusy := startAgy("agyb")
 		op1.Hold(t, agyBusy)
-		if r := op1.Op(t, "stop", agyBusy); r.Exit != 0 {
-			t.Fatalf("stop busy agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "stop", agyBusy)
 		op1.WaitState(t, agyBusy, "exited")
-		btab, bpane := openPane(t, v, op1, agyBusy)
+		btab, bpane := v.OpenPane(t, op1, agyBusy)
 		btab.Wait(t, `(s) => [...document.querySelectorAll(s)].some(e => e.textContent.includes("interrupted"))`, bpane+" .tool.fail")
 		if n := btab.Count(t, bpane+" .entry.marker"); n != 0 {
 			t.Fatalf("busy agy stop rendered %d .entry.marker entries, want 0", n)

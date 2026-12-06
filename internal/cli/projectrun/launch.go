@@ -16,6 +16,8 @@ import (
 	"barelyworkingcode/operator/internal/cli/hostenv"
 	"barelyworkingcode/operator/internal/cli/hostjoin"
 	"barelyworkingcode/operator/internal/cli/link"
+	"barelyworkingcode/operator/internal/cli/sessions"
+	tmplcli "barelyworkingcode/operator/internal/cli/template"
 	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/container"
@@ -23,9 +25,7 @@ import (
 	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/projecthost"
 	"barelyworkingcode/operator/internal/protocol"
-	"barelyworkingcode/operator/internal/secret"
 	"barelyworkingcode/operator/internal/session"
-	"barelyworkingcode/operator/internal/software"
 	"barelyworkingcode/operator/internal/telemetry"
 	"barelyworkingcode/operator/internal/template"
 	"barelyworkingcode/operator/internal/workers"
@@ -153,7 +153,7 @@ func Launch(deps base.Deps, trace string, plan ProjectPlan, o Options) (started 
 	if err := refuseTerminalSecrets(p, r.adapter); err != nil {
 		return Started{}, err
 	}
-	if r.secrets, err = readBindings(deps, p); err != nil {
+	if r.secrets, err = vault.ProjectSecrets(deps, p, false); err != nil {
 		return Started{}, err
 	}
 	if err := r.readConfiguration(); err != nil {
@@ -240,55 +240,15 @@ func (r *launchRun) existingRow() (hosts.Host, bool) {
 	return hosts.Host{}, false
 }
 
-// readBindings reads every bound secret from the store of this machine. A missing one names the
-// secret and the project and stops the launch. Values stay in memory.
-func readBindings(deps base.Deps, p project.Project) ([]session.Secret, error) {
-	if len(p.Bindings) == 0 {
-		return nil, nil
-	}
-	if deps.Secrets == nil {
-		return nil, base.Failed("run: op secret ls", "this machine has no secret store")
-	}
-	out := make([]session.Secret, 0, len(p.Bindings))
-	for _, b := range p.Bindings {
-		v, err := deps.Secrets.Get(b.Secret)
-		switch {
-		case errors.Is(err, secret.ErrNotFound):
-			return nil, &base.Error{
-				Message: fmt.Sprintf("secret %q, bound to project %q, is not stored", b.Secret, p.Name),
-				Hint:    "run: op secret add " + b.Secret, Code: base.CodeNotFound,
-			}
-		case err != nil:
-			return nil, vault.SecretFailure(err)
-		}
-		out = append(out, session.Secret{Name: b.Secret, Deliver: session.DeliverEnv, Env: b.Env, Value: v})
-	}
-	return out, nil
-}
-
 func (r *launchRun) readConfiguration() error {
 	p := r.plan.Project
-	file, err := hostenv.HostLoad(r.deps)
+	rec, err := sessions.HostToolOrBlank(r.deps, hosts.Local, p.Tool)
 	if err != nil {
 		return err
 	}
-	rec := hosts.Tool{Name: p.Tool}
-	if local, ok := file.Find(hosts.Local); ok {
-		for _, tool := range local.Tools {
-			if tool.Name == p.Tool {
-				rec = tool
-				break
-			}
-		}
-	}
-	rec = p.ToolWith(rec)
-	r.config, err = rec.Config(p.Config)
+	r.config, r.configSecrets, err = sessions.ResolveToolConfigSecrets(r.deps, hosts.Local, p.Tool, p.ToolWith(rec), "", p.Config)
 	if err != nil {
-		return &base.Error{Code: base.CodeNotFound, Message: fmt.Sprintf("tool %s has no configuration %s on local", p.Tool, p.Config), Hint: "op tool ls local"}
-	}
-	r.configSecrets, err = session.ResolveConfigSecrets(r.deps.Secrets, p.Tool, r.config, hosts.Local)
-	if err != nil {
-		return link.NodeCallError(hosts.Local, err)
+		return err
 	}
 	for _, c := range r.configSecrets {
 		for _, b := range r.secrets {
@@ -327,34 +287,14 @@ func (r *launchRun) prepareTemplate() error {
 		}
 	}
 	if err != nil {
-		return templateError(name, err)
+		return tmplcli.ShowError(name, err)
 	}
-	arch, err := r.rt.Arch(r.ctx)
+	img, err := tmplcli.EnsureBuilt(r.ctx, r.deps, r.rt, t, "launch", nil)
 	if err != nil {
-		return hostenv.HostRuntimeError(r.rt, err)
+		return err
 	}
-	cf, err := template.Containerfile(r.deps.StateDir, t, arch)
-	if err != nil {
-		return templateError(name, err)
-	}
-	r.tmpl, r.rev = t, template.Revision(t, cf)
-	r.image = template.Image(t.Name, r.rev)
-	built, err := r.rt.ImageExists(r.ctx, r.image)
-	if err != nil {
-		return hostenv.HostRuntimeError(r.rt, err)
-	}
-	if built {
-		return nil
-	}
-	return BuildImage(r.ctx, r.deps, r.rt, t, arch, r.image, "launch", func(err error) error { return templateError(t.Name, err) })
-}
-
-func templateError(name string, err error) *base.Error {
-	var fe *software.FileError
-	if errors.As(err, &fe) {
-		return base.Failed("fix "+fe.Path+", then run the command again", "%v", err)
-	}
-	return base.Failed("run: op template show "+name, "%v", err)
+	r.tmpl, r.rev, r.image = t, img.Rev, img.Image
+	return nil
 }
 
 // prepareHost reuses the project's own host or makes it. The host row is written under the launch

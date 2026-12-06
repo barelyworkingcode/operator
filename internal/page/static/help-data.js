@@ -19,7 +19,7 @@ const HELP = [
     {term: "Gutter keys", text: "Focus a gutter: arrow keys move it 16 px, Shift+arrow 64 px. {tap} a gutter to reset that split.", only: "wide", cite:"page-panes.js|dir*(ev.shiftKey ? 64 : 16)"},
     {term: "Message box edge", text: "Drag the handle on the top edge to make the box taller; {tap} it to reset.", only: "wide", cite:"page-images.js|boxStore(0)"},
     {term: "Enter", text: "sends the message. Shift+Enter starts a new line.", cite:"page-panes.js|ev.key===\"Enter\" && !ev.shiftKey"},
-    {term: "/word", text: "A message that starts with / goes to the tool as typed; the tool decides whether it is a command. Type / in a Claude session to list its commands. Agy and Codex refuse it: attach to run their commands. Rename, Cancel and End are the buttons, or op slash.", cite:"page-slash.js|Typing / as the first character"},
+    {term: "/word", text: "A message that starts with / goes to the tool as typed; the tool decides whether it is a command. Type / in a Claude session to list its commands. Agy takes it too, except the commands agy answers itself (/model, /usage …), which it refuses with the hint agy -p. Codex refuses it: attach to run its commands. Rename, Cancel and End are the buttons, or op slash.", cite:"page-slash.js|Typing / as the first character"},
     {term: "Swipe", text: "left or right on a session to go to the next or previous one. A swipe that starts in a text box, code or a table scrolls instead.", only: "phone", cite:"page.js|Math.abs(dx)>60"},
     {term: "‹ Sessions", text: "(top left) returns to the overview.", only: "phone", cite:"page.js|\"‹ Sessions\""},
     {term: "‹ ›", text: "The pager steps between sessions and shows the place, such as \"2 / 5\".", only: "phone", cite:"page.js|pgn"},
@@ -34,9 +34,9 @@ const HELP = [
   ]},
 // ---------- help-threads: the Threads tab ----------
   {id: "threads", label: "Topics", rows: [
-    {term: "Topics", text: "Tap a topic in Nodes to open its PM in the normal worker window. + New topic starts one PM for plain chat with its own context. Main and worker windows, the PM's included, show their own transcripts. A topic with no PM has no page view. A closed topic opens its PM read-only, or its newest ended session when the PM is gone from the page. Aggregate topic history remains available through the CLI log.", cite:"page-tree.js|function openTopic(id)"},
+    {term: "Topics", text: "Tap a topic title in Nodes to open its PM in the normal worker window; tap the row to unfold its member sessions and actions. + starts one PM for plain chat with its own context. Main and worker windows, the PM's included, show their own transcripts. A topic with no PM has no page view. A closed topic opens its PM read-only, or its newest ended session when the PM is gone from the page. Aggregate topic history remains available through the CLI log.", cite:"page-tree.js|function openTopic(id)"},
     {term: "Numbers", text: "A topic row in Nodes shows the chief's unread count for the topic; tapping the topic clears it.", cite:"page-tree.js|function topicUnread(id)"},
-    {term: "Needs you", text: "Nodes lists open topics with a member question under Needs you in both grouping modes. Tap one to open its pane.", cite:"page-tree.js|function patchNeedsSection(b,groups)"},
+    {term: "Needs you", text: "Nodes lists open topics with a member question under Needs you in By node, and ranks them first with an Answer button in By topic.", cite:"page-tree.js|function patchNeedsSection(b,groups)"},
     {term: "Closed topics", text: "Closed topics sit in the Closed group of the Nodes list. Tap a row to read its PM, or its newest ended session, read-only; Resume in the pane reopens the topic.", cite:"page-tree.js|function topicTree"},
     {term: "Goals", text: "Tap Goals in Nodes to read the chief's active goals (id, full text and age). The view is read-only; manage goals with op goal.", cite:"page-tree.js|function patchGoalsView(b)"},
   ]},
@@ -97,7 +97,7 @@ const HELP = [
 // ---------- help-terminal: the Terminal tab ----------
   {id: "terminal", label: "Terminal", rows: [
     {term: "Chat | Terminal", text: "A chat session has a Chat | Terminal toggle (on a phone, a row of the ⋯ menu). Terminal moves the session into its tool's terminal; Chat moves it back.", cite:"page-panes.js|termtoggle: the Chat | Terminal toggle"},
-    {term: "Per pane", text: "The choice is per pane and forgotten on reload.", cite:"page-panes.js|termtoggle"},
+    {term: "Per pane", text: "The choice is per session and kept in this browser across reloads (localStorage key op-page-term); Chat or closing the pane clears it.", cite:"page-panes.js|termtoggle"},
     {term: "Off", text: "Terminal is off while the session is gone, unreachable or ended; hover (on a phone, the menu row) says why.", cite:"page-panes.js|termtoggle"},
     {term: "Terminal tools", text: "A terminal tool's session shows only the Terminal view, with no message box.", cite:"page-panes.js|\"chat tchat\""},
     {term: "Input", text: "Tap inside the terminal to focus it and type directly; tap outside to unfocus.", cite:"terminal.js|setState(v, \"live\")"},
@@ -124,10 +124,10 @@ const HELP = [
     {term: "Folded rows", text: "A run of tool calls folds into one row; tap it to expand, tap a call for its input and output. Subagent calls show as collapsed panels with type, summary, call count and live status; tap to expand their output and nested calls. Messages from other sessions, summaries and reminders fold the same way.", cite:"page-panes.js|toolfold: runs of tool calls"},
     {term: "</>", text: "on your own message shows the whole block with its tags.", cite:"page-panes.js|&lt;/&gt;"},
     {term: "Question bar", text: "A session's pending questions sit in a bar pinned above its log, with a count. The oldest is open: the question and, if given, \"Recommends: …\". Use the recommendation answers \"Go with your recommendation.\" Answer differently… opens a box for your own answer. Dismiss closes the question with no answer. Tap another line to open it instead.", cite:"page-core.js|Go with your recommendation."},
-    {term: "Needs you strip", text: "The strip in Status lists only what you can act on, one action line each: owner asks, each pending question, parked sessions and refusals from callers that are not workers or chiefs. Tap a session line to open it; × on a question dismisses it for real, telling the asker; on other lines it hides the line until it happens again. A faint FYI line counts refusals by design and handled ones; tap it for the Nodes list.", cite:"page-actions.js|needsyou: the Needs you strip"},
+    {term: "Needs you strip", text: "The strip in Status lists only what you can act on, one action line each: owner asks, each pending question, parked sessions and refusals from callers that are not workers or chiefs. Tap a session line to open it; × on a question dismisses it for real, telling the asker; on other lines it hides the line until it happens again. Refusals of workers and chiefs are left off the page: the role table working, nothing for you to do (op node refusals lists them). A faint FYI line counts refusals already handled; tap it for the Nodes list.", cite:"page-actions.js|needsyou: the Needs you strip"},
     {term: "Ask card", text: "An ask card shows the chief's command with Allow (a passkey tap) and Deny.", cite:"page-actions.js|Allow"},
     {term: "+ on a node", text: "opens a popup: tap a project and Start, or pick a tool, its configuration and a folder; New project… adds one on this node.", cite:"page-actions.js|new-session: the new session form"},
-    {term: "Usage", text: "Usage under Nodes shows the quota windows of each tool that reports them. Refused under Nodes lists calls the node refused and how long ago.", cite:"page.js|usageBody"},
+    {term: "Usage", text: "Usage under Nodes shows the quota windows of each tool that reports them. Refused under Nodes lists calls the node refused and how long ago, except those of workers and chiefs (op node refusals lists them).", cite:"page.js|usageBody"},
     {term: "#s=node/session", text: "A link ending #s=node/session opens that session's pane.", cite:"page.js|#s="},
     {term: "Signed out", text: "\"Signed out\" at the top means run op page link --open on the node to sign in again.", cite:"page-core.js|Signed out"},
   ]},

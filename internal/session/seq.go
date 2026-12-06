@@ -1,7 +1,6 @@
 package session
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -203,28 +202,15 @@ func lastWholeLine(f *os.File) (line []byte, ok bool, err error) {
 
 // highestSeq reads every line of f and gives the highest seq among those that parse.
 func highestSeq(f *os.File) (int, error) {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return 0, err
-	}
-	br := bufio.NewReaderSize(f, 64<<10)
 	highest := 0
-	for {
-		line, err := br.ReadBytes('\n')
-		if err != nil {
-			return highest, nonEOF(err) // a last line with no newline is dropped
-		}
+	_, err := eachReaderLine(f, 0, func(_ int64, line []byte) error {
 		var ev struct {
 			Seq int `json:"seq"`
 		}
 		if json.Unmarshal(line, &ev) == nil {
 			highest = max(highest, ev.Seq)
 		}
-	}
-}
-
-func nonEOF(err error) error {
-	if errors.Is(err, io.EOF) {
 		return nil
-	}
-	return err
+	})
+	return highest, err
 }

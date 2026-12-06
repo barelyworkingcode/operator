@@ -18,16 +18,10 @@ func composePane(t *testing.T, v *page.View, say []string) (*page.Tab, string, s
 	name := op1.Session(t)
 	op1.WaitState(t, name, "idle")
 	if len(say) > 0 {
-		journalSay(t, op1, name, say)
+		journalSay(t, op1, name, say, "")
 	}
-	id := localHost(t, op1) + "/" + name
-	tab := v.Open(t)
-	openSessions(t, v, tab, id)
-	pane := `.pane[data-sid="` + id + `"]`
-	if v.Touch {
-		tab.Tap(t, `.card[data-sid="`+id+`"] .chead`)
-		pane = ".pane"
-	}
+	id := page.LocalHost(t, op1) + "/" + name
+	tab, pane := v.OpenPane(t, op1, name)
 	tab.WaitSel(t, pane+" .compose textarea")
 	tab.Settled(t)
 	return tab, pane, id
@@ -114,17 +108,13 @@ func TestComposeIcons(t *testing.T) {
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
 		tag := fx.Name(t, "copy")
-		journalSay(t, op1, name, []string{tag + " first reply", tag + " last reply"})
-		id := localHost(t, op1) + "/" + name
+		journalSay(t, op1, name, []string{tag + " first reply", tag + " last reply"}, "")
 
-		tab := v.Open(t)
-		tab.InitScript(t, clipSink)
-		openSessions(t, v, tab, id)
-		pane := `.pane[data-sid="` + id + `"]`
-		if v.Touch {
-			tab.Tap(t, `.card[data-sid="`+id+`"] .chead`)
-			pane = ".pane"
-		}
+		tab, pane := v.OpenPaneWith(t, op1, name, func(t *testing.T) *page.Tab {
+			tab := v.Open(t)
+			tab.InitScript(t, clipSink)
+			return tab
+		})
 		tab.WaitText(t, pane+" .log", "echo: standin journal")
 		tab.Settled(t)
 		btn := pane + " .log .replycopy"

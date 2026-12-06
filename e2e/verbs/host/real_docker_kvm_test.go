@@ -23,31 +23,17 @@ func TestRealDockerOK(t *testing.T) {
 	host := fx.Name(t, "optest-"+f.Run)
 	t.Cleanup(func() { n.Op(t, "template", "destroy", tmpl) })
 	t.Cleanup(func() { n.Op(t, "container", "rm", host, "--destroy", "--yes") })
-	if r := n.Op(t, "template", "create", tmpl); r.Exit != 0 {
-		t.Fatalf("template create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	n.MustOp(t, "template", "create", tmpl)
+	n.MustOp(t, "template", "build", tmpl)
+	n.MustOp(t, "container", "add", "container", host, "--template", tmpl)
+	n.MustOp(t, "container", "up", host)
+	if r := n.MustOp(t, "container", "shell", host, "--", "id", "-u"); strings.TrimSpace(r.Stdout) != "1000" {
+		t.Fatalf("container shell id -u: stdout %q, want 1000: %s", r.Stdout, r.Stderr)
 	}
-	if r := n.Op(t, "template", "build", tmpl); r.Exit != 0 {
-		t.Fatalf("template build: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "container", "add", "container", host, "--template", tmpl); r.Exit != 0 {
-		t.Fatalf("container add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "container", "up", host); r.Exit != 0 {
-		t.Fatalf("container up: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "container", "shell", host, "--", "id", "-u"); r.Exit != 0 || strings.TrimSpace(r.Stdout) != "1000" {
-		t.Fatalf("container shell id -u: exit %d, stdout %q, want 1000: %s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "container", "down", host); r.Exit != 0 {
-		t.Fatalf("container down: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "container", "rm", host, "--destroy", "--yes"); r.Exit != 0 {
-		t.Fatalf("container rm: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "container", "down", host)
+	n.MustOp(t, "container", "rm", host, "--destroy", "--yes")
 	if err := exec.Command("docker", "inspect", host).Run(); err == nil {
 		t.Fatalf("container %s still exists after rm --destroy", host)
 	}
-	if r := n.Op(t, "template", "destroy", tmpl); r.Exit != 0 {
-		t.Fatalf("template destroy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "template", "destroy", tmpl)
 }

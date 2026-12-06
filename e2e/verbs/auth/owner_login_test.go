@@ -1,10 +1,11 @@
 package auth
 
 // verb: owner login
-// owns: internal/cli/auth/login.go, internal/owner/login.go, internal/owner/loginweb.go, internal/owner/webauthn.go, internal/credstore/
+// owns: internal/cli/auth/login.go, internal/owner/login.go, internal/owner/loginweb.go, internal/owner/webauthn.go
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,10 +74,10 @@ func flow(t *testing.T, n *fx.Node, ceremony func(url string) error, flags ...st
 	return exit, out.String()
 }
 
-// bareNode is a fourth node that holds no passkey: StartNode enrols one, so its file is removed (the node reads it at each call).
+// bareNode is a fourth node, joined to no chief, that holds no passkey: StartNode enrols one, so its file is removed (the node reads it at each call).
 func bareNode(t *testing.T, name string) *fx.Node {
 	t.Helper()
-	n := fx.Load(t).StartNode(t, name)
+	n := fx.Load(t).StartNode(t, name, fx.NoJoin())
 	if err := os.Remove(filepath.Join(n.Home, ".op", "authz", "passkeys.json")); err != nil {
 		t.Fatal(err)
 	}
@@ -112,11 +113,7 @@ func TestOwnerLoginOK(t *testing.T) {
 	var st struct {
 		LoggedIn bool `json:"logged_in"`
 	}
-	r := held.Op(t, "owner", "status", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("status: exit %d: %s", r.Exit, r.Stderr)
-	}
-	r.JSON(t, &st)
+	held.MustOpJSON(t, &st, "owner", "status", "--json")
 	if !st.LoggedIn {
 		t.Fatal("status: logged_in is false after a login")
 	}
@@ -131,6 +128,30 @@ func TestOwnerLoginOK(t *testing.T) {
 		r.JSON(t, &st)
 		if r.Exit != 0 || st.LoggedIn {
 			t.Fatalf("worker owner status: exit %d logged_in=%v", r.Exit, st.LoggedIn)
+		}
+	})
+
+	// A node pinned to the chief runs no passkey ceremony and asks no login, whatever passkeys.json it still holds.
+	t.Run("pinned", func(t *testing.T) {
+		f := fx.Load(t)
+		p := f.StartNode(t, "pinned")
+		fx.Eventually(t, 30*time.Second, func() bool { // pinned once the first pull lands
+			var d struct {
+				Chief struct {
+					SyncedAt time.Time `json:"synced_at"`
+				}
+			}
+			return json.Unmarshal([]byte(p.OpNoLogin(t, "node", "top", "--json").Stdout), &d) == nil && !d.Chief.SyncedAt.IsZero()
+		})
+		stale := `{"passkeys":[{"id":"x","rp_id":"localhost","public_key":"x"}]}`
+		if err := os.WriteFile(filepath.Join(p.Home, ".op", "authz", "passkeys.json"), []byte(stale), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r := p.OpNoLogin(t, "owner", "login", "--no-browser"); r.Exit != 13 || !strings.Contains(r.Stderr, f.Node(0).Name) || strings.Contains(r.Stdout, "url:") {
+			t.Fatalf("owner login on a pinned node: exit %d, out=%q err=%q", r.Exit, r.Stdout, r.Stderr)
+		}
+		if r := p.OpNoLogin(t, "node", "leave"); r.Exit != 0 {
+			t.Fatalf("node leave with no login on a pinned node: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}
 	})
 }

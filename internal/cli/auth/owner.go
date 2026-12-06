@@ -1,12 +1,10 @@
 package auth
 
 import (
-	"context"
 	"fmt"
 
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/link"
-	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/owner"
 )
 
@@ -32,14 +30,9 @@ func statusSub(deps base.Deps) base.Verb {
 		Summary: "report whether this caller holds a login and when it ends",
 		Usage:   "op owner status [--json]",
 		Handler: func(c base.Call) (base.Result, error) {
-			conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
-			if err != nil {
-				return base.Result{}, err
-			}
-			defer conn.Close()
 			var st owner.LoginStatus
-			if err := conn.Call(context.Background(), "login.status", struct{}{}, &st); err != nil {
-				return base.Result{}, link.NodeCallError(hosts.Local, err)
+			if err := link.CallLocal(deps, c, "login.status", struct{}{}, &st); err != nil {
+				return base.Result{}, err
 			}
 			text := "not logged in\n"
 			if st.LoggedIn {

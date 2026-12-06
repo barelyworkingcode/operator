@@ -4,7 +4,6 @@ import (
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/link"
 
-	"context"
 	"net/url"
 )
 
@@ -33,15 +32,10 @@ func passkeyRecovery(deps base.Deps) func(base.Call) (base.Result, error) {
 		if _, ok := c.Flags["--new"]; !ok {
 			return base.Result{}, base.Usage("run: op owner recovery --new", "say --new to make a new recovery code")
 		}
-		conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
-		if err != nil {
-			return base.Result{}, err
-		}
-		defer conn.Close()
 		var out struct {
 			RecoveryCode string `json:"recovery_code"`
 		}
-		if err := link.AskedCall(conn, "passkey.recovery", struct{}{}, &out); err != nil {
+		if err := link.AskedLocal(deps, c, "passkey.recovery", struct{}{}, &out); err != nil {
 			return base.Result{}, err
 		}
 		return base.Result{Text: recoveryText(out.RecoveryCode), Data: out}, nil
@@ -56,14 +50,9 @@ type deviceLink struct {
 
 func passkeyAdd(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
-		conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
-		if err != nil {
-			return base.Result{}, err
-		}
-		defer conn.Close()
 		var out deviceLink
 		params := map[string]string{"base": c.Flags["--base"]}
-		if err := link.AskedCall(conn, "passkey.add", params, &out); err != nil {
+		if err := link.AskedLocal(deps, c, "passkey.add", params, &out); err != nil {
 			return base.Result{}, err
 		}
 		return base.Result{Text: deviceLinkText(out), Data: out}, nil

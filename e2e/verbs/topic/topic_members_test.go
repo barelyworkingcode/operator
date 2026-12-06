@@ -28,10 +28,7 @@ func TestTopicMembersOK(t *testing.T) {
 		{w, []string{w, peer}},
 		{pm, []string{pm, w}},
 	} {
-		r := op1.AsWorker(t, c.caller, "topic", "members", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("topic members as %s: exit %d: %s%s", c.caller, r.Exit, r.Stdout, r.Stderr)
-		}
+		r := op1.MustAsWorker(t, c.caller, "topic", "members", "--json")
 		var doc struct {
 			Members []struct {
 				Target string `json:"target"`

@@ -35,20 +35,14 @@ func newTemplate(t *testing.T) string {
 	n := f.Node(0)
 	name := fx.Name(t, "optest-"+f.Run)
 	t.Cleanup(func() { n.Op(t, "template", "destroy", name) })
-	if r := n.Op(t, "template", "create", name); r.Exit != 0 {
-		t.Fatalf("template create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "template", "create", name)
 	return name
 }
 
 func showTemplate(t *testing.T, name string) tmplDoc {
 	t.Helper()
-	r := fx.Load(t).Node(0).Op(t, "template", "show", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("template show: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d tmplDoc
-	r.JSON(t, &d)
+	fx.Load(t).Node(0).MustOpJSON(t, &d, "template", "show", name, "--json")
 	return d
 }
 

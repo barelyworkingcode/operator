@@ -47,6 +47,11 @@ func (m *Manager) topicReap(ctx context.Context, req serve.Request) (any, error)
 	if _, err := coordinatorOf(req.Caller); err != nil {
 		return nil, err
 	}
+	if req.Caller.HostNode() {
+		if err := m.reapBoundTo(req.Caller, p.ID); err != nil {
+			return nil, err
+		}
+	}
 	res := TopicReapResult{ID: p.ID, Removed: []string{}, Warnings: []string{}}
 	if m.topicReaper == nil {
 		return res, nil
@@ -266,4 +271,33 @@ func (m *Manager) reapPending(ctx context.Context, id, node string) bool {
 	}
 	var perr *protocol.Error
 	return errors.As(err, &perr) && perr.Code == protocol.CodeNotFound
+}
+
+// reapBoundTo refuses a host node's reap unless a record on this node names the topic and every such record was
+// bound by that host node: it may reap only the topics it coordinates here.
+func (m *Manager) reapBoundTo(c protocol.Caller, id string) error {
+	node, err := coordinatorOf(c)
+	if err != nil {
+		return err
+	}
+	recs, err := m.List()
+	if err != nil {
+		return topicFailed(err)
+	}
+	found := false
+	for _, r := range recs {
+		meta := r.Meta()
+		if meta.Topic != id && meta.LastTopic != id {
+			continue
+		}
+		if meta.TopicReplyNode != node {
+			found = false
+			break
+		}
+		found = true
+	}
+	if !found {
+		return &protocol.Error{Code: protocol.CodeForbidden, Message: "only the node that coordinates this topic may do this"}
+	}
+	return nil
 }

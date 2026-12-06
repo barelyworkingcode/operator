@@ -8,25 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"barelyworkingcode/operator/e2e/fx"
 	"barelyworkingcode/operator/e2e/page"
 )
-
-// peekLines is the session's transcript as op peek --json gives it.
-func peekLines(t *testing.T, node *fx.Node, name string) []string {
-	t.Helper()
-	r := node.Op(t, "peek", name, "-n", "1000", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("peek: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	var doc struct{ Lines []string }
-	r.JSON(t, &doc)
-	return doc.Lines
-}
 
 func hasLine(lines []string, want string) bool {
 	for _, l := range lines {
@@ -79,26 +66,10 @@ func TestTranscriptFolds(t *testing.T) {
 			t.Fatal(err)
 		}
 		mkFifo := func(label string) (string, func()) {
-			dir := t.TempDir()
-			_ = os.Chmod(dir, 0o777)
-			p := filepath.Join(dir, label)
-			if err := syscall.Mkfifo(p, 0o666); err != nil {
-				t.Fatalf("mkfifo: %v", err)
-			}
-			done := false
-			t.Cleanup(func() {
-				if !done {
-					if f, err := os.OpenFile(p, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-						f.Close()
-					}
-				}
-			})
+			p := fx.MkFIFO(t, "", label)
 			return p, func() {
-				if !done {
-					done = true
-					if f, err := os.OpenFile(p, os.O_WRONLY, 0); err == nil {
-						f.Close()
-					}
+				if f, err := os.OpenFile(p, os.O_WRONLY, 0); err == nil {
+					f.Close()
 				}
 			}
 		}
@@ -112,11 +83,9 @@ func TestTranscriptFolds(t *testing.T) {
 		sfifo, releaseStream := mkFifo("claude-stream")
 		kfifo, releaseCommit := mkFifo("claude-commit")
 		cfifo, releaseClaude := mkFifo("claude-hold")
-		if r := op1.Op(t, "send", name, "standin journal "+spath+"\nstandin hold "+sfifo+"\nstandin journal "+cpath+"\nstandin hold "+kfifo+"\nstandin journal "+path+"\nstandin hold "+cfifo); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", name, "standin journal "+spath+"\nstandin hold "+sfifo+"\nstandin journal "+cpath+"\nstandin hold "+kfifo+"\nstandin journal "+path+"\nstandin hold "+cfifo)
 		op1.WaitState(t, name, "busy")
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 		checkClaudeOrder := func() {
 			tab.Wait(t, `(a) => { const els=[...document.querySelectorAll(a.s)], i1=els.findIndex(e=>e.matches(".msg.agent")&&e.textContent.includes(a.p1)), ifold=els.findIndex((e,i)=>i>i1&&e.matches(".foldrow")&&e.textContent.includes(a.fold)), i2=els.findIndex((e,i)=>i>ifold&&e.matches(".msg.agent")&&e.textContent.includes(a.p2)); return i1>=0&&ifold>i1&&i2>ifold }`,
 				map[string]string{"s": pane + " .log .msg.agent, " + pane + " .log .toolfold > .foldrow", "p1": "claude prose one", "fold": "2 tool calls · Bash, Read", "p2": "claude prose two"})
@@ -133,10 +102,14 @@ func TestTranscriptFolds(t *testing.T) {
 		releaseClaude()
 		var lines []string
 		fx.Eventually(t, 30*time.Second, func() bool {
-			lines = peekLines(t, op1, name)
+			lines = op1.PeekLines(t, name, "-n", "1000")
 			return hasLine(lines, "> skill line b")
 		})
 		op1.WaitState(t, name, "idle")
+		// the page has drawn the end of the turn (both status idle and the final echo reply): a pinned log that still reflows can move the row under a tap
+		sk := pane + " .skillwrap"
+		tab.WaitText(t, sk+" .skillrow", "skill · fold-skill")
+		tab.Wait(t, `(s) => { const l=document.querySelector(s); return !!l && !l.textContent.includes("working") && l.textContent.includes("echo: standin journal") }`, pane+" .log")
 
 		// the tool run: collapsed, then listed
 		fold := pane + " .toolfold"
@@ -167,8 +140,6 @@ func TestTranscriptFolds(t *testing.T) {
 		}
 
 		// the skill: one folded row, the text as sent behind a tap
-		sk := pane + " .skillwrap"
-		tab.WaitText(t, sk+" .skillrow", "skill · fold-skill")
 		if got := tab.Text(t, sk+" .skilltext"); got != "" {
 			t.Fatalf("the skill text shows before a tap: %q", got)
 		}
@@ -205,7 +176,7 @@ func TestTranscriptFolds(t *testing.T) {
 		} {
 			tab.Wait(t, `(a) => [...document.querySelectorAll(a.s+" .foldrow")].some(r => r.textContent.includes(a.t))`,
 				map[string]string{"s": in, "t": w.row})
-			tab.Eval(t, `(() => { const f=[...document.querySelectorAll(`+jsq(in)+`)].find(x => x.querySelector(".foldrow").textContent.includes(`+jsq(w.row)+`)); f.querySelector(".foldrow").click(); return true })()`, new(bool))
+			tab.Eval(t, `(() => { const f=[...document.querySelectorAll(`+page.JS(in)+`)].find(x => x.querySelector(".foldrow").textContent.includes(`+page.JS(w.row)+`)); f.querySelector(".foldrow").click(); return true })()`, new(bool))
 			tab.Wait(t, `(a) => [...document.querySelectorAll(a.s)].some(f => f.querySelector(".foldrow").textContent.includes(a.t) && f.querySelector(".feedbody .who") && f.querySelector(".feedbody .who").textContent.startsWith(a.w) && f.querySelector(".feedbody").textContent.includes(a.b))`,
 				map[string]string{"s": in, "t": w.row, "w": w.who, "b": w.body})
 		}
@@ -213,21 +184,16 @@ func TestTranscriptFolds(t *testing.T) {
 		checkClaudeOrder()
 		tab.Wait(t, `(s) => { const w=document.querySelector(s); return !!w && w.textContent.startsWith("you") }`, pane+" .msg.op .who")
 		tab.Close()
-		ftab, fpane := openPane(t, v, op1, name)
+		ftab, fpane := v.OpenPane(t, op1, name)
 		ftab.Wait(t, proseOnce, fpane+" .log")
 		ftab.Close()
 
 		tool, agyName := fx.Name(t, "agy"), fx.Name(t, "agys")
-		if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin); r.Exit != 0 {
-			t.Fatalf("tool add agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", tool) })
-		if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", agyName); r.Exit != 0 {
-			t.Fatalf("start agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.AddTool(t, "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin)
+		op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", agyName)
 		t.Cleanup(func() { op1.Op(t, "kill", agyName) })
 		op1.WaitState(t, agyName, "idle")
-		atab, apane := openPane(t, v, op1, agyName)
+		atab, apane := v.OpenPane(t, op1, agyName)
 		agyDir := t.TempDir()
 		writeAgyJ := func(label string, lines ...string) string {
 			p := filepath.Join(agyDir, label)
@@ -252,9 +218,7 @@ func TestTranscriptFolds(t *testing.T) {
 		af1, relA1 := mkFifo("agy-f1")
 		af2, relA2 := mkFifo("agy-f2")
 		af3, relA3 := mkFifo("agy-f3")
-		if r := op1.Op(t, "send", agyName, fmt.Sprintf("agy final\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s", aj1, af1, aj2, af2, aj3, af3)); r.Exit != 0 {
-			t.Fatalf("send agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", agyName, fmt.Sprintf("agy final\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s", aj1, af1, aj2, af2, aj3, af3))
 		op1.WaitState(t, agyName, "busy")
 
 		// Live streaming before DONE: first text_delta renders in .msg.agent.streaming while working; second updates the same DOM node in place.
@@ -262,18 +226,18 @@ func TestTranscriptFolds(t *testing.T) {
 		atab.Wait(t, `(a) => { const log=document.querySelector(a.log), st=document.querySelector(a.st); return !!log && log.textContent.includes("working") && !!st && st.textContent.includes(a.want) }`,
 			map[string]string{"log": apane + " .log", "st": streamSel, "want": "agy prose"})
 		var streamMarked bool
-		atab.Eval(t, `(() => { document.querySelector(`+jsq(streamSel)+`)._mark = "stream"; return true })()`, &streamMarked)
+		atab.Eval(t, `(() => { document.querySelector(`+page.JS(streamSel)+`)._mark = "stream"; return true })()`, &streamMarked)
 		relA1()
 		atab.Wait(t, `(a) => { const log=document.querySelector(a.log), st=document.querySelector(a.st); return !!log && log.textContent.includes("working") && !!st && st.textContent.includes(a.want) }`,
 			map[string]string{"log": apane + " .log", "st": streamSel, "want": "agy prose one"})
 		var streamIntact bool
-		atab.Eval(t, `(() => { const st=document.querySelector(`+jsq(streamSel)+`); return !!st && st._mark === "stream" && st.isConnected })()`, &streamIntact)
+		atab.Eval(t, `(() => { const st=document.querySelector(`+page.JS(streamSel)+`); return !!st && st._mark === "stream" && st.isConnected })()`, &streamIntact)
 		if !streamIntact {
 			t.Fatal("streaming agy DOM node was replaced on text_delta update")
 		}
 
 		// Mid-stream reload (after: 0) shows the buffered in-flight text while still busy.
-		rtab, rpane := openPane(t, v, op1, agyName)
+		rtab, rpane := v.OpenPane(t, op1, agyName)
 		rtab.Wait(t, `(a) => { const log=document.querySelector(a.log), st=document.querySelector(a.st); return !!log && log.textContent.includes("working") && !!st && st.textContent.includes(a.want) }`,
 			map[string]string{"log": rpane + " .log", "st": rpane + " .log .msg.agent.streaming", "want": "agy prose one"})
 		rtab.Close()
@@ -284,7 +248,7 @@ func TestTranscriptFolds(t *testing.T) {
 		atab.Wait(t, `(a) => { const log=document.querySelector(a.log); if(!log||!log.textContent.includes("working")) return false; if(document.querySelectorAll(a.st).length!==0) return false; const els=[...document.querySelectorAll(a.s)], i1=els.findIndex(e=>e.matches(".msg.agent")&&e.textContent.includes(a.p1)), i2=els.findIndex((e,i)=>i>i1&&e.matches(".foldrow")&&e.textContent.includes(a.fold)), i3=els.findIndex((e,i)=>i>i2&&e.matches(".msg.agent")&&e.textContent.includes(a.p2)), i4=els.findIndex((e,i)=>i>i3&&!e.matches(".msg.agent")&&e.textContent.includes(a.t3)); return i1>=0&&i2>i1&&i3>i2&&i4>i3 }`,
 			map[string]string{"log": apane + " .log", "st": streamSel, "s": agySel, "p1": "agy prose one", "fold": "2 tool calls · bash", "p2": "agy prose two", "t3": "bash"})
 		var proseOneCount int
-		atab.Eval(t, `[...document.querySelectorAll(`+jsq(apane+" .log .msg.agent")+`)].filter(e => e.textContent.includes("agy prose one")).length`, &proseOneCount)
+		atab.Eval(t, `[...document.querySelectorAll(`+page.JS(apane+" .log .msg.agent")+`)].filter(e => e.textContent.includes("agy prose one")).length`, &proseOneCount)
 		if proseOneCount != 1 {
 			t.Fatalf("committed agy prose one rendered %d times, want 1", proseOneCount)
 		}
@@ -295,7 +259,7 @@ func TestTranscriptFolds(t *testing.T) {
 		atab.Wait(t, `(a) => { if(document.querySelectorAll(a.st).length!==0) return false; const els=[...document.querySelectorAll(a.s)], i1=els.findIndex(e=>e.matches(".msg.agent")&&e.textContent.includes(a.p1)), i2=els.findIndex((e,i)=>i>i1&&e.matches(".foldrow")&&e.textContent.includes(a.fold)), i3=els.findIndex((e,i)=>i>i2&&e.matches(".msg.agent")&&e.textContent.includes(a.p2)), i4=els.findIndex((e,i)=>i>i3&&!e.matches(".msg.agent")&&e.textContent.includes(a.t3)), i5=els.findIndex((e,i)=>i>i4&&e.matches(".msg.agent")&&e.textContent.includes(a.fin)); return i1>=0&&i2>i1&&i3>i2&&i4>i3&&i5>i4 }`,
 			map[string]string{"st": streamSel, "s": agySel, "p1": "agy prose one", "fold": "2 tool calls · bash", "p2": "agy prose two", "t3": "bash", "fin": "echo: agy final"})
 		var finCount int
-		atab.Eval(t, `[...document.querySelectorAll(`+jsq(apane+" .log .msg.agent")+`)].filter(e => e.textContent.includes("echo: agy final")).length`, &finCount)
+		atab.Eval(t, `[...document.querySelectorAll(`+page.JS(apane+" .log .msg.agent")+`)].filter(e => e.textContent.includes("echo: agy final")).length`, &finCount)
 		if finCount != 1 {
 			t.Fatalf("final agy prose rendered %d times, want 1", finCount)
 		}
@@ -348,12 +312,10 @@ func testSubagentPanels(t *testing.T, v *page.View, op1 *fx.Node, mkFifo func(st
 	sf1, rel1 := mkFifo("sub-f1")
 	sf2, rel2 := mkFifo("sub-f2")
 	sf3, rel3 := mkFifo("sub-f3")
-	if r := op1.Op(t, "send", sub, fmt.Sprintf("standin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s", j1, sf1, j2, sf2, j3, sf3)); r.Exit != 0 {
-		t.Fatalf("send subagent: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "send", sub, fmt.Sprintf("standin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s", j1, sf1, j2, sf2, j3, sf3))
 	op1.WaitState(t, sub, "busy")
 
-	stab, spane := openPane(t, v, op1, sub)
+	stab, spane := v.OpenPane(t, op1, sub)
 	exp, rev := spane+` .log .subagent[data-pid="tu-exp"]`, spane+` .log .subagent[data-pid="tu-rev"]`
 	stab.Wait(t, `(a) => {
 		const chk = (s, type, desc, cnt) => {
@@ -373,7 +335,7 @@ func testSubagentPanels(t *testing.T, v *page.View, op1 *fx.Node, mkFifo func(st
 		return e?.querySelector(":scope > .subhead")?.getAttribute("aria-expanded")==="true" && !!m && !m.hasAttribute("data-role") && f?.textContent.includes("2 tool calls · Read, Grep") && n?.textContent.includes("Plan") && !!more && !e.querySelector(".subbody").textContent.includes("explore tail marker");
 	}`, exp)
 	var marked bool
-	stab.Eval(t, `(() => { document.querySelector(`+jsq(exp)+`)._mark = "sub"; return true })()`, &marked)
+	stab.Eval(t, `(() => { document.querySelector(`+page.JS(exp)+`)._mark = "sub"; return true })()`, &marked)
 	stab.Tap(t, exp+" .subbody .toolfold > .foldrow")
 	stab.Wait(t, `(s) => document.querySelectorAll(s).length === 2`, exp+" .subbody .toolfold .callline")
 	stab.Tap(t, exp+" .subbody .toolfold .callwrap:nth-of-type(1) .callline")
@@ -398,7 +360,7 @@ func testSubagentPanels(t *testing.T, v *page.View, op1 *fx.Node, mkFifo func(st
 	rel2()
 	stab.Wait(t, `(a) => window._subDone >= 1 && !!document.querySelector(a.exp+" > .subhead .subrun")?.hidden && !document.querySelector(a.rev+" > .subhead .subrun")?.hidden && !!document.querySelector(a.live+" > .callresult")?.textContent.includes("live agent out")`, map[string]string{"exp": exp, "rev": rev, "live": spane + ` .log .subagent[data-pid="tu-live"]`})
 	var intact bool
-	stab.Eval(t, `(() => { WebSocket.prototype.send = window._wsOrig; const e = document.querySelector(`+jsq(exp)+`); return !!e && e._mark === "sub" && e.isConnected })()`, &intact)
+	stab.Eval(t, `(() => { WebSocket.prototype.send = window._wsOrig; const e = document.querySelector(`+page.JS(exp)+`); return !!e && e._mark === "sub" && e.isConnected })()`, &intact)
 	if !intact {
 		t.Fatal("subagent panel DOM node was replaced on live update/completion")
 	}
@@ -408,12 +370,10 @@ func testSubagentPanels(t *testing.T, v *page.View, op1 *fx.Node, mkFifo func(st
 	rel3()
 	op1.WaitState(t, sub, "idle")
 	for _, cmd := range [][]string{{"stop", sub, "exited"}, {"resume", sub, "idle"}} {
-		if r := op1.Op(t, cmd[0], cmd[1]); r.Exit != 0 {
-			t.Fatalf("%s: exit %d: %s%s", cmd[0], r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, cmd[0], cmd[1])
 		op1.WaitState(t, sub, cmd[2])
 	}
-	rtab, rpane := openPane(t, v, op1, sub)
+	rtab, rpane := v.OpenPane(t, op1, sub)
 	rexp, rrev := rpane+` .log .subagent[data-pid="tu-exp"]`, rpane+` .log .subagent[data-pid="tu-rev"]`
 	rtab.Wait(t, `(s) => {
 		const e = document.querySelector(s), h = e?.querySelector(":scope > .subhead"), b = e?.querySelector(":scope > .subbody");
@@ -429,18 +389,12 @@ func testSubagentPanels(t *testing.T, v *page.View, op1 *fx.Node, mkFifo func(st
 	rtab.Wait(t, `(s) => !!document.querySelector(s+" .subbody")?.textContent.includes("rev child 1") && !document.querySelector(s+" .subbody .earlier")`, rrev)
 
 	stale := writeJ("sub4", `{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"stale partial"}}}`)
-	if r := op1.Op(t, "send", sub, "standin journal "+stale+"\nstandin crash"); r.Exit != 0 {
-		t.Fatalf("send crash: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "send", sub, "standin journal "+stale+"\nstandin crash")
 	op1.WaitState(t, sub, "dead")
-	if r := op1.Op(t, "resume", sub); r.Exit != 0 {
-		t.Fatalf("resume: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "resume", sub)
 	op1.WaitState(t, sub, "idle")
 	nf, relN := mkFifo("sub-f4")
-	if r := op1.Op(t, "send", sub, "after resume\nstandin hold "+nf); r.Exit != 0 {
-		t.Fatalf("send after resume: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "send", sub, "after resume\nstandin hold "+nf)
 	rtab.Wait(t, `(s) => { const l=document.querySelector(s); return !!l && l.textContent.includes("working") && [...l.querySelectorAll(".msg.op")].some(m => m.textContent.includes("after resume")) && !l.textContent.includes("stale partial") }`, rpane+" .log")
 	relN()
 	op1.WaitState(t, sub, "idle")
@@ -453,12 +407,10 @@ func TestShowEarlier(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		if r := op1.Op(t, "send", name, "standin lines 230"); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", name, "standin lines 230")
 		replies := func() int {
 			n := 0
-			for _, l := range peekLines(t, op1, name) {
+			for _, l := range op1.PeekLines(t, name, "-n", "1000") {
 				if !strings.HasPrefix(l, "> ") {
 					n++
 				}
@@ -469,7 +421,7 @@ func TestShowEarlier(t *testing.T) {
 		op1.WaitState(t, name, "idle")
 		total := replies()
 
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 		more := pane + " .log .earlier"
 		agent := pane + " .log .msg.agent"
 		tab.WaitSel(t, more)
@@ -491,25 +443,21 @@ func TestPatchInPlace(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		if r := op1.Op(t, "send", name, "patch-first"); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", name, "patch-first")
 		fx.Eventually(t, 30*time.Second, func() bool { return peekCount(t, op1, name, "patch-first") == 1 })
 		op1.WaitState(t, name, "idle")
 
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 		first := pane + " .log .msg.op"
 		tab.WaitText(t, first, "patch-first")
 		var ok bool
-		tab.Eval(t, `(() => { const l=document.querySelector(`+jsq(pane+" .log")+`), m=document.querySelector(`+jsq(first)+`);
+		tab.Eval(t, `(() => { const l=document.querySelector(`+page.JS(pane+" .log")+`), m=document.querySelector(`+page.JS(first)+`);
 			l._mark="log"; m._mark="entry"; return true })()`, &ok)
 
-		if r := op1.Op(t, "send", name, "patch-second"); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", name, "patch-second")
 		tab.Wait(t, `(a) => [...document.querySelectorAll(a.s)].some(m => m.textContent.includes(a.t))`,
 			map[string]string{"s": pane + " .log .msg.op", "t": "patch-second"})
-		tab.Eval(t, `(() => { const l=document.querySelector(`+jsq(pane+" .log")+`), m=document.querySelector(`+jsq(first)+`);
+		tab.Eval(t, `(() => { const l=document.querySelector(`+page.JS(pane+" .log")+`), m=document.querySelector(`+page.JS(first)+`);
 			return !!l && !!m && l._mark==="log" && m._mark==="entry" && m.isConnected })()`, &ok)
 		if !ok {
 			t.Fatal("the log or its first entry was redrawn when a turn arrived")

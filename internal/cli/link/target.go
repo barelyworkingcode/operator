@@ -5,11 +5,14 @@ import (
 	"barelyworkingcode/operator/internal/cli/hostenv"
 
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
+	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mesh"
@@ -18,6 +21,7 @@ import (
 	"barelyworkingcode/operator/internal/session"
 	"barelyworkingcode/operator/internal/state"
 	"barelyworkingcode/operator/internal/telemetry"
+	"barelyworkingcode/operator/internal/transport"
 )
 
 // SessionTarget names a session by the host that runs it.
@@ -78,6 +82,7 @@ func ConnectHost(ctx context.Context, deps base.Deps, host, trace string) (*clie
 // ConnectHostVia makes the name-peer step optional for non-node hosts.
 // Container hosts with bound secrets use their direct carrier; node hosts always use the tailnet.
 func ConnectHostVia(ctx context.Context, deps base.Deps, host, trace string, peerFirst bool) (*client.Conn, error) {
+	host = NodeHost(deps, host)
 	if host == hosts.Local {
 		return ConnectLocal(ctx, deps, trace)
 	}
@@ -206,6 +211,18 @@ func ConnectPeer(ctx context.Context, deps base.Deps, host, trace string) (*clie
 	return conn, nil
 }
 
+// ConnectPeerNamed reaches a tailnet peer and fails if no peer answers to name.
+func ConnectPeerNamed(ctx context.Context, deps base.Deps, name, trace string) (*client.Conn, error) {
+	conn, err := ConnectPeer(ctx, deps, name, trace)
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil {
+		return nil, base.Failed("run: op node ls", "cannot reach %s on the tailnet: no peer named %s", name, name)
+	}
+	return conn, nil
+}
+
 // peerAttempt dials the tailnet peer named name. A hard error is a problem of this machine's own
 // node, which no other transport mends; a miss is the peer not answering.
 func peerAttempt(ctx context.Context, deps base.Deps, name, trace string) (*client.Conn, *peerMiss, error) {
@@ -223,7 +240,11 @@ func peerAttempt(ctx context.Context, deps base.Deps, name, trace string) (*clie
 	if err != nil {
 		return nil, nil, err
 	}
-	conn, err := client.ConnectAs(ctx, client.Through(local, name, session, trace), trace, session)
+	via, cred, err := peerRoute(ctx, deps, local, name, session, trace)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn, err := client.ConnectHello(ctx, via, trace, protocol.Hello{Session: session, Credential: cred})
 	if err == nil {
 		return conn, nil, nil
 	}
@@ -372,4 +393,99 @@ func callNode(ctx context.Context, deps base.Deps, host, trace, method string, p
 		return callErr
 	}
 	return nil
+}
+
+// The owner's relay: a pinned node's terminal reaches a peer through the chief with the owner's passkey tap. The
+// token lives in this process's memory only, so one tap serves every call of one op command.
+var relay struct {
+	mu  sync.Mutex
+	on  bool
+	tok string
+}
+
+// UseOwnerRelay marks this op process: its calls to a peer from a pinned node's terminal go through the chief
+// and take the owner's tap.
+func UseOwnerRelay(deps base.Deps) {
+	relay.mu.Lock()
+	relay.on = true
+	relay.mu.Unlock()
+}
+
+// relayChief is the chief to relay through, or "" when this call does not relay: the process did not ask, this node
+// is not pinned to another chief, a session runs the call, or no terminal holds it.
+func relayChief(deps base.Deps, session string) string {
+	relay.mu.Lock()
+	on := relay.on
+	relay.mu.Unlock()
+	if !on || session != "" || !(IsTerminal(deps.Stdin) || StderrIsTerminal()) {
+		return ""
+	}
+	cfg, joined, err := mesh.LoadConfig(deps.StateDir)
+	if err != nil || !joined {
+		return ""
+	}
+	b, err := chiefpin.Current(deps.StateDir)
+	if err != nil || b == nil || b.Chief == "" || b.Chief == cfg.Name {
+		return ""
+	}
+	return b.Chief
+}
+
+// peerRoute is the transport to the peer and the credential its final hello carries. A relayed call reaches the
+// chief with the owner's login, and a peer other than the chief through the chief's forward.
+func peerRoute(ctx context.Context, deps base.Deps, local transport.Transport, peer, session, trace string) (transport.Transport, string, error) {
+	chief := relayChief(deps, session)
+	if chief == "" {
+		return client.Through(local, peer, session, trace), "", nil
+	}
+	tok, err := relayToken(ctx, deps, local, chief, trace)
+	if err != nil {
+		return nil, "", err
+	}
+	if tok == "" {
+		return client.Through(local, peer, session, trace), "", nil
+	}
+	via := client.Through(local, chief, "", trace)
+	if peer == chief {
+		return via, tok, nil
+	}
+	return client.ThroughCred(via, peer, tok, trace), "", nil
+}
+
+// relayToken takes the owner's tap on the chief once: it prints the code and url and waits for the passkey. It is
+// "" and turns the relay off when the chief does not rate this device a host node: the chief mints a peer login
+// only for one, and believes the stamp of an untagged or tag:op-chief device with no relay.
+func relayToken(ctx context.Context, deps base.Deps, local transport.Transport, chief, trace string) (string, error) {
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	if relay.tok != "" {
+		return relay.tok, nil
+	}
+	conn, err := client.ConnectAs(ctx, client.Through(local, chief, "", trace), trace, "")
+	if err != nil {
+		return "", base.Failed("run: op node ls", "cannot reach the chief %s for the owner's login: %v", chief, err)
+	}
+	defer conn.Close()
+	if !conn.Hello.Caller.HostNode() {
+		relay.on = false
+		return "", nil
+	}
+	var info struct {
+		Flow, Code, URL string
+	}
+	if err := conn.Call(ctx, "login.begin", map[string]string{"kind": "peer"}, &info); err != nil {
+		return "", NodeCallError(chief, err)
+	}
+	fmt.Fprintf(deps.Stdout, "code: %s\nurl: %s\n", info.Code, info.URL)
+	var st struct {
+		State, Token, Error string
+	}
+	if err := conn.Stream(ctx, "login.wait", map[string]string{"flow": info.Flow}, func(json.RawMessage) error { return nil }, &st); err != nil {
+		return "", NodeCallError(chief, err)
+	}
+	if st.State != "logged_in" || st.Token == "" {
+		return "", base.Failed("run: op start again and tap the passkey on the chief", "the owner's login on %s did not finish: %s %s", chief, st.State, st.Error)
+	}
+	relay.tok = st.Token
+	return st.Token, nil
 }

@@ -202,9 +202,7 @@ func (c *Conn) call(ctx context.Context, trace, method string, params, result an
 				return answer(f, method, result)
 			default:
 			}
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			return c.readErr
+			return c.lastReadErr()
 		case <-ctx.Done():
 			drop(c, c.pending, req.ID)
 			_ = c.out.Write(protocol.Frame{ID: req.ID, Type: protocol.TypeCancel})
@@ -291,6 +289,12 @@ func drop[T any](c *Conn, table map[string]T, id string) {
 	c.mu.Lock()
 	delete(table, id)
 	c.mu.Unlock()
+}
+
+func (c *Conn) lastReadErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readErr
 }
 
 // Close ends the connection and waits for the host side to exit.

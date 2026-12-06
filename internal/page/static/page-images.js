@@ -104,8 +104,8 @@ const SEND_ICON='<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="tr
 // The box height is one pixel value for every session, in the browser's localStorage key op-page-box.
 // No value means the default; a pane under 640px keeps sizing by its content and shows no handle.
 const BOX_KEY="op-page-box", BOX_MIN=34, BOX_FRAC=0.6;
-function boxStored(){ try{ const v=parseFloat(localStorage.getItem(BOX_KEY)); return v>0 ? v : 0; }catch(e){ return 0; } }
-function boxStore(h){ try{ if(h) localStorage.setItem(BOX_KEY,String(Math.round(h))); else localStorage.removeItem(BOX_KEY); }catch(e){} }
+function boxStored(){ const v=Number(lsGet(BOX_KEY,0)); return v>0 ? v : 0; }
+function boxStore(h){ lsSet(BOX_KEY,h?Math.round(h):null); }
 function boxClamp(ta,h){
   const pn=ta.closest(".pane"), cap=pn ? Math.floor(pn.clientHeight*BOX_FRAC) : 0;
   return Math.max(BOX_MIN, cap ? Math.min(h,cap) : h);
@@ -121,18 +121,7 @@ function boxGrip(ta){
     if(ev.button || isNarrow()) return;
     ev.preventDefault();
     const y0=ev.clientY, h0=ta.getBoundingClientRect().height;
-    g.setPointerCapture(ev.pointerId);
-    gutterHeld=g;
-    let done=false;
-    const move=e=>{ const h=boxClamp(ta,h0+(y0-e.clientY)); boxStore(h); ws.querySelectorAll("form.compose[data-sid] textarea").forEach(t=>boxApply(t,h)); };
-    const up=()=>{
-      if(done) return;
-      done=true;
-      ["pointermove","pointerup","pointercancel","lostpointercapture"].forEach(n=>g.removeEventListener(n,n==="pointermove" ? move : up));
-      if(gutterHeld===g) gutterHeld=null;
-      flushDeferred();
-    };
-    g.addEventListener("pointermove",move); g.addEventListener("pointerup",up); g.addEventListener("pointercancel",up); g.addEventListener("lostpointercapture",up);
+    captureDrag(g,ev.pointerId,e=>{ const h=boxClamp(ta,h0+(y0-e.clientY)); boxStore(h); ws.querySelectorAll("form.compose[data-sid] textarea").forEach(t=>boxApply(t,h)); });
   });
   return g;
 }
@@ -163,13 +152,35 @@ function thumbEl(it,sid){
   return d;
 }
 
+function lruSet(map,key,val,cap){
+  map.delete(key); map.set(key,val);
+  while(map.size>cap) map.delete(map.keys().next().value);
+}
+function makeQueue(limit,run,onDone){
+  const want=new Set(), list=[];
+  let active=0;
+  function pump(){
+    while(active<limit && list.length){
+      const q=list.shift(); active++;
+      run(q).finally(()=>{ want.delete(q.key); active--; onDone(q); pump(); });
+    }
+  }
+  return {
+    has:k=>want.has(k),
+    add(q){ if(!want.has(q.key)){ want.add(q.key); list.push(q); pump(); } }
+  };
+}
+
 // ---------- images: images in the transcript ----------
 // The node's `image` method answers one stored image at a time; the page keeps the last 32 answers.
 const IMG_KEEP=32, IMG_PARALLEL=2;
 const imgCache=new Map();   // "pane id/image id" -> {state:"ready",type,data} | {state:"error"}
-const imgWant=new Set();    // keys queued or in flight
-const imgQueue=[];
-let imgActive=0;
+const imgQ=makeQueue(IMG_PARALLEL,q=>call(q.node,"image",{name:q.name,id:q.id}).then(r=>{
+  const ok=r && IMG_TYPES.has(r.type) && typeof r.data==="string" && r.data.length%4===0 && AS_B64.test(r.data);
+  keepImage(q.key, ok ? {state:"ready",type:r.type,data:r.data} : {state:"error"});
+}).catch(e=>{
+  if(!(e && e.code==="closed")) keepImage(q.key,{state:"error"});
+}),q=>paintEntryImgs(q.key));
 function entryImages(list,s){
   const box=el("div","imgs");
   list.forEach(x=>{
@@ -195,25 +206,9 @@ function paintEntryImg(im){
   } else im.dataset.state="loading";
 }
 function wantImage(s,id){
-  const key=s.id+"/"+id;
-  if(imgWant.has(key)) return;
-  imgWant.add(key); imgQueue.push({key,node:s.node,name:s.name,id}); pumpImages();
+  imgQ.add({key:s.id+"/"+id,node:s.node,name:s.name,id});
 }
-function pumpImages(){
-  while(imgActive<IMG_PARALLEL && imgQueue.length){
-    const q=imgQueue.shift(); imgActive++;
-    call(q.node,"image",{name:q.name,id:q.id}).then(r=>{
-      const ok=r && IMG_TYPES.has(r.type) && typeof r.data==="string" && r.data.length%4===0 && /^[A-Za-z0-9+/]+={0,2}$/.test(r.data);
-      keepImage(q.key, ok ? {state:"ready",type:r.type,data:r.data} : {state:"error"});
-    }).catch(e=>{
-      if(!(e && e.code==="closed")) keepImage(q.key,{state:"error"});
-    }).finally(()=>{ imgWant.delete(q.key); imgActive--; paintEntryImgs(q.key); pumpImages(); });
-  }
-}
-function keepImage(key,rec){
-  imgCache.delete(key); imgCache.set(key,rec);
-  while(imgCache.size>IMG_KEEP) imgCache.delete(imgCache.keys().next().value);
-}
+function keepImage(key,rec){ lruSet(imgCache,key,rec,IMG_KEEP); }
 function paintEntryImgs(key){
   document.querySelectorAll("img.entry-img").forEach(im=>{ if(im.dataset.sid+"/"+im.dataset.id===key) paintEntryImg(im); });
 }
@@ -227,12 +222,16 @@ const AS_STATES=new Set(["ok","missing","too_large","refused","forbidden"]);
 const AS_IMG_EXT=/\.(png|jpe?g|gif|webp)$/i;
 const assetOk=new Map();      // "pane id/asset id" -> record of an ok answer; the last AS_KEEP
 const assetBad=new Map();     // the last answer that was not ok, shown until the next ask; never stops an ask
-const assetWant=new Set();    // keys queued or in flight
-const assetQueue=[];
 const assetDl=new Set();      // keys with a download in flight
 const assetCycle={};          // pane id -> counts each transcript load and ps event; a non-ok record is asked again once per count
 const assetBlocked={};        // pane id -> true after a forbidden answer, until reload
-let assetActive=0, assetZoom=null;
+let assetZoom=null;
+const assetQ=makeQueue(AS_PARALLEL,q=>call(q.node,"asset",{name:q.name,id:q.id}).then(r=>{
+  assetStore(q.key,q.cycle,r);
+}).catch(e=>{
+  if(e && e.code==="forbidden"){ assetBlocked[q.sid]=true; assetStore(q.key,q.cycle,{state:"forbidden"}); }
+  else assetStore(q.key,q.cycle,null);
+}),q=>assetRepaint(q.sid,q.id));
 const assetObs=typeof IntersectionObserver==="function" ? new IntersectionObserver(entries=>{
   entries.forEach(e=>{
     assetObs.unobserve(e.target);
@@ -272,13 +271,8 @@ function assetStore(key,cycle,r,wasDownload){
   }
   rec.cycle=cycle;
   assetOk.delete(key); assetBad.delete(key);
-  if(rec.state==="ok"){
-    assetOk.set(key,rec);
-    while(assetOk.size>AS_KEEP) assetOk.delete(assetOk.keys().next().value);
-  } else {
-    assetBad.set(key,rec);
-    while(assetBad.size>AS_BAD_KEEP) assetBad.delete(assetBad.keys().next().value);
-  }
+  if(rec.state==="ok") lruSet(assetOk,key,rec,AS_KEEP);
+  else lruSet(assetBad,key,rec,AS_BAD_KEEP);
   return rec;
 }
 function assetsBox(list,s){
@@ -353,22 +347,11 @@ function assetSeen(n){
   if(!s || !id || s.terminal) return;
   const key=sid+"/"+id, rec=assetRec(key);
   if(rec && (rec.state==="ok" || rec.cycle>=(assetCycle[sid]||0))) return;
-  if(assetWant.has(key)) return;
+  if(assetQ.has(key)) return;
   if(isDown(s.node)){ assetStore(key,assetCycle[sid]||0,null); assetRepaint(sid,id); return; }
   if(assetBlocked[sid]){ assetStore(key,assetCycle[sid]||0,{state:"forbidden"}); assetRepaint(sid,id); return; }
   if(!rec) n.dataset.state="loading";
-  assetWant.add(key); assetQueue.push({key,sid,id,node:s.node,name:s.name,cycle:assetCycle[sid]||0}); pumpAssets();
-}
-function pumpAssets(){
-  while(assetActive<AS_PARALLEL && assetQueue.length){
-    const q=assetQueue.shift(); assetActive++;
-    call(q.node,"asset",{name:q.name,id:q.id}).then(r=>{
-      assetStore(q.key,q.cycle,r);
-    }).catch(e=>{
-      if(e && e.code==="forbidden"){ assetBlocked[q.sid]=true; assetStore(q.key,q.cycle,{state:"forbidden"}); }
-      else assetStore(q.key,q.cycle,null);
-    }).finally(()=>{ assetWant.delete(q.key); assetActive--; assetRepaint(q.sid,q.id); pumpAssets(); });
-  }
+  assetQ.add({key,sid,id,node:s.node,name:s.name,cycle:assetCycle[sid]||0});
 }
 // assetAgain notes a transcript load or a ps event of one pane and offers every not-ok asset on screen to the observer again
 function assetAgain(sid){

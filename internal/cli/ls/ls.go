@@ -38,22 +38,24 @@ type lsUsage struct {
 }
 
 type Host struct {
-	Name      string          `json:"name"`
-	Kind      string          `json:"kind"`
-	NodeKind  string          `json:"node_kind"`
-	State     string          `json:"state"`
-	Template  string          `json:"template,omitempty"`
-	Runtime   string          `json:"runtime,omitempty"`
-	Isolation string          `json:"isolation,omitempty"`
-	Lifetime  string          `json:"lifetime,omitempty"`
-	Project   string          `json:"project,omitempty"`
-	Usage     *lsUsage        `json:"usage,omitempty"`
-	DiskBytes *int64          `json:"disk_bytes,omitempty"`
-	Slots     *protocol.Slots `json:"slots,omitempty"`
-	Mesh      any             `json:"mesh,omitempty"`
-	Duplicate bool            `json:"duplicate,omitempty"`
-	Devices   []string        `json:"devices,omitempty"`
-	Tailnet   *Tailnet        `json:"tailnet,omitempty"`
+	Name           string          `json:"name"`
+	Kind           string          `json:"kind"`
+	NodeKind       string          `json:"node_kind"`
+	State          string          `json:"state"`
+	Template       string          `json:"template,omitempty"`
+	Runtime        string          `json:"runtime,omitempty"`
+	Isolation      string          `json:"isolation,omitempty"`
+	Lifetime       string          `json:"lifetime,omitempty"`
+	Project        string          `json:"project,omitempty"`
+	Usage          *lsUsage        `json:"usage,omitempty"`
+	DiskBytes      *int64          `json:"disk_bytes,omitempty"`
+	DiskFreeBytes  *int64          `json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes *int64          `json:"disk_total_bytes,omitempty"`
+	Slots          *protocol.Slots `json:"slots,omitempty"`
+	Mesh           any             `json:"mesh,omitempty"`
+	Duplicate      bool            `json:"duplicate,omitempty"`
+	Devices        []string        `json:"devices,omitempty"`
+	Tailnet        *Tailnet        `json:"tailnet,omitempty"`
 	// Facts is what the peer reported in its last pull; only a node that pulls from this chief has them.
 	Facts             *protocol.NodeFacts `json:"facts,omitempty"`
 	OpVersion         string              `json:"op_version,omitempty"`
@@ -488,6 +490,9 @@ func lsText(doc Doc) string {
 		if h.DiskBytes != nil {
 			line += "\tdisk " + formatBytes(*h.DiskBytes)
 		}
+		if s := freeDiskText(h.DiskFreeBytes, h.DiskTotalBytes); s != "" {
+			line += "\tfree " + s
+		}
 		fmt.Fprintln(w, line)
 		if h.Facts != nil {
 			fmt.Fprintln(w, factsText(h.Facts))
@@ -512,7 +517,7 @@ func nodeNotes(h Host) string {
 	}
 	if h.WaitingForChief != "" {
 		if at, err := time.Parse(time.RFC3339, h.WaitingForChief); err == nil {
-			notes += "  waiting for chief pull since chief start " + SinceText(time.Since(at)) + " ago"
+			notes += "  waiting for chief pull since chief start " + sessions.Age(time.Since(at)) + " ago"
 		}
 	}
 	return notes
@@ -538,11 +543,7 @@ func lastSeenText(h Host) string {
 	if seen == nil {
 		return ""
 	}
-	return " (last seen " + SinceText(time.Since(*seen)) + " ago)"
-}
-
-func SinceText(d time.Duration) string {
-	return sessions.Age(d)
+	return " (last seen " + sessions.Age(time.Since(*seen)) + " ago)"
 }
 
 func formatBytes(n int64) string {
@@ -569,7 +570,7 @@ func applyPeer(h *Host, p mesh.PeerInfo, facts map[string]*protocol.NodeFacts, i
 	}
 	if h.Facts != nil {
 		if at, err := time.Parse(time.RFC3339, h.Facts.ReportedAt); err == nil && time.Since(at) > within {
-			h.NotFollowingChief = "last config pull " + SinceText(time.Since(at)) + " ago"
+			h.NotFollowingChief = "last config pull " + sessions.Age(time.Since(at)) + " ago"
 		}
 		return
 	}
@@ -579,7 +580,7 @@ func applyPeer(h *Host, p mesh.PeerInfo, facts map[string]*protocol.NodeFacts, i
 	case time.Since(started) <= within:
 		h.WaitingForChief = started.UTC().Format(time.RFC3339)
 	default:
-		h.NotFollowingChief = "no config pull in " + SinceText(within) + " since chief start"
+		h.NotFollowingChief = "no config pull in " + sessions.Age(within) + " since chief start"
 	}
 }
 
@@ -604,8 +605,11 @@ func chiefStart(ctx context.Context, conn *client.Conn) time.Time {
 	return st.StartedAt
 }
 
-// peerFacts asks the local node what its pulling peers reported.
+// peerFacts asks the local node what its pulling peers reported. A caller the role table refuses does not ask.
 func peerFacts(ctx context.Context, conn *client.Conn) (map[string]*protocol.NodeFacts, bool) {
+	if !authz.Allows(conn.Hello.Caller, "config.facts") {
+		return nil, false
+	}
 	var res struct {
 		Nodes []struct {
 			Node string `json:"node"`
@@ -643,21 +647,37 @@ func factsText(f *protocol.NodeFacts) string {
 	if f.DiskBytes != nil {
 		line += "; disk: " + formatBytes(*f.DiskBytes)
 	}
+	if s := freeDiskText(f.DiskFreeBytes, f.DiskTotalBytes); s != "" {
+		line += "; free: " + s
+	}
 	return line
 }
 
-// addDisk sets what this node's op objects hold in the default runtime on the local row; a runtime that
-// cannot measure leaves the row as it was.
+func freeDiskText(free, total *int64) string {
+	if free == nil || total == nil {
+		return ""
+	}
+	s := formatBytes(*free) + "/" + formatBytes(*total)
+	if *total > 0 && *free*10 < *total {
+		s += " LOW DISK"
+	}
+	return s
+}
+
+// addDisk sets what this node's op objects hold in the default runtime and the state mount's free/total bytes
+// on the local row; a measurement that fails leaves its fields absent.
 func addDisk(ctx context.Context, deps base.Deps, rt container.Runtime, doc *Doc) {
 	i := slices.IndexFunc(doc.Hosts, func(h Host) bool { return h.Kind == hosts.KindLocal })
 	if i < 0 {
 		return
 	}
-	id, err := authz.NodeID(deps.StateDir)
-	if err != nil {
-		return
+	if id, err := authz.NodeID(deps.StateDir); err == nil {
+		if n, ok, err := sweep.Disk(ctx, rt, id); err == nil && ok {
+			doc.Hosts[i].DiskBytes = &n
+		}
 	}
-	if n, ok, err := sweep.Disk(ctx, rt, id); err == nil && ok {
-		doc.Hosts[i].DiskBytes = &n
+	if free, total, ok := sweep.DiskFree(deps.StateDir); ok {
+		doc.Hosts[i].DiskFreeBytes = &free
+		doc.Hosts[i].DiskTotalBytes = &total
 	}
 }

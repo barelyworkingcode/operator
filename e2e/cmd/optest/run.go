@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +24,17 @@ import (
 
 var fullPackages = []string{"./e2e/verbs/...", "./e2e/journeys/...", "./e2e/channel/...", "./e2e/page/...", "./internal/..."}
 
+// tailnetPackages is the --full set on --net tailscale: op's own tailnet integration points. Every other test runs on loopnet.
+var tailnetPackages = []string{"./e2e/wire"}
+
+// fullSet is the package patterns of --full on netw.
+func fullSet(netw string) []string {
+	if netw == "tailscale" {
+		return tailnetPackages
+	}
+	return fullPackages
+}
+
 const boxPath = "PATH=/opt/optest:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 // cmdRun builds, brings one box and one fixture up, runs each selected package's test binary in it,
@@ -32,7 +44,7 @@ func cmdRun(args []string) (int, error) {
 	pkgs := fs.String("pkg", "", "comma-separated packages, such as ./e2e/smoke")
 	inPlace := fs.Bool("in-place", false, "run CLI and wire packages inside this op container")
 	kvm := fs.Bool("kvm", false, "run on this Linux KVM host, outside a container, only the tests of files built -tags kvm")
-	full := fs.Bool("full", false, "packages under e2e/verbs, e2e/journeys, e2e/channel, e2e/page and internal")
+	full := fs.Bool("full", false, "packages under e2e/verbs, e2e/journeys, e2e/channel, e2e/page and internal (on --net tailscale: ./e2e/wire)")
 	re := fs.String("run", "", "test name regexp")
 	pl := fs.String("place", "", "docker|apple")
 	netw := fs.String("net", "loop", "loop|tailscale (dev tailnet: ~/.config/op/dev-tailnet in box mode, with TS_DEV_TAILNET as an in-place fallback)")
@@ -65,7 +77,7 @@ func cmdRun(args []string) (int, error) {
 	switch {
 	case *full:
 		fmt.Println("full run")
-		list, err := expandPkgs(fullPackages, true)
+		list, err := expandPkgs(fullSet(*netw), true)
 		if err != nil {
 			return 0, err
 		}
@@ -169,30 +181,19 @@ func cmdRun(args []string) (int, error) {
 		}
 		t = time.Now()
 		main, last := testPhases(jobs, names, "/opt/optest/tests", fs.Args())
-		var mu sync.Mutex
+		var counts testCounts
 		exec1 := func(a []string) error {
-			pr, pw := io.Pipe()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				_ = scanTests(pr, func(l string) {
-					mu.Lock()
-					countTest(l, &pass, &fail, &skip)
-					mu.Unlock()
-				})
-			}()
-			code, err := box.Exec(ctx, a, env, nil, pw, os.Stderr)
-			pw.Close()
-			<-done
+			var code int
+			err := execPhase(&counts, func(w io.Writer) error {
+				var execErr error
+				code, execErr = box.Exec(ctx, a, env, nil, w, os.Stderr)
+				return execErr
+			})
 			if err != nil {
 				return err
 			}
 			if code != 0 {
-				mu.Lock()
-				if fail == 0 {
-					fail++ // the binary failed without a failing test: a panic or a build of no tests
-				}
-				mu.Unlock()
+				counts.bumpFail()
 			}
 			return nil
 		}
@@ -210,6 +211,7 @@ func cmdRun(args []string) (int, error) {
 		if err := runPhases(jobs, boxPageWidth, main, last, exec1, settle); err != nil {
 			return err
 		}
+		pass, fail, skip = counts.pass, counts.fail, counts.skip
 		testsS = secs(t)
 		return nil
 	})
@@ -395,25 +397,60 @@ func compileTests(ctx context.Context, tests string, jobs []job) ([]string, erro
 	if err := os.MkdirAll(tests, 0o755); err != nil {
 		return nil, err
 	}
-	var names []string
-	for i, j := range jobs {
-		pkg := j.pkg
-		name := fmt.Sprintf("%d.test", i)
-		args := []string{"test", "-c", "-o", filepath.Join(tests, name)}
-		if j.tags != "" {
-			args = append(args, "-tags", j.tags)
-		}
-		c := exec.CommandContext(ctx, "go", append(args, pkg)...)
-		c.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
-		c.Stdout, c.Stderr = os.Stderr, os.Stderr
-		if err := c.Run(); err != nil {
-			return nil, fmt.Errorf("go test -c %s: %w", pkg, err)
-		}
-		if _, err := os.Stat(filepath.Join(tests, name)); err != nil {
-			fmt.Printf("optest: %s has no test files, skipped\n", pkg)
-			name = ""
-		}
-		names = append(names, name)
+	names := make([]string, len(jobs))
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	work := make(chan int, len(jobs))
+	for i := range jobs {
+		work <- i
+	}
+	close(work)
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+	for range min(len(jobs), 6) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range work {
+				if pctx.Err() != nil {
+					return
+				}
+				j := jobs[i]
+				pkg := j.pkg
+				name := fmt.Sprintf("%d.test", i)
+				args := []string{"test", "-c", "-o", filepath.Join(tests, name)}
+				if j.tags != "" {
+					args = append(args, "-tags", j.tags)
+				}
+				c := exec.CommandContext(pctx, "go", append(args, pkg)...)
+				c.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
+				c.Stdout, c.Stderr = os.Stderr, os.Stderr
+				if err := c.Run(); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("go test -c %s: %w", pkg, err)
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				if _, err := os.Stat(filepath.Join(tests, name)); err != nil {
+					fmt.Printf("optest: %s has no test files, skipped\n", pkg)
+					name = ""
+				}
+				names[i] = name
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return names, nil
 }
@@ -459,6 +496,39 @@ func scanTests(r io.Reader, line func(string)) error {
 		line(sc.Text())
 	}
 	return sc.Err()
+}
+
+type testCounts struct {
+	mu               sync.Mutex
+	pass, fail, skip int
+}
+
+func (c *testCounts) count(line string) {
+	c.mu.Lock()
+	countTest(line, &c.pass, &c.fail, &c.skip)
+	c.mu.Unlock()
+}
+
+func (c *testCounts) bumpFail() {
+	c.mu.Lock()
+	if c.fail == 0 {
+		c.fail++ // the binary failed without a failing test: a panic or a build of no tests
+	}
+	c.mu.Unlock()
+}
+
+// execPhase streams stdout from run through scanTests, updating counts, and returns any error
+// from run or the scanner.
+func execPhase(counts *testCounts, run func(stdout io.Writer) error) error {
+	pr, pw := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		defer pr.Close()
+		done <- scanTests(pr, counts.count)
+	}()
+	runErr := run(pw)
+	_ = pw.Close()
+	return errors.Join(runErr, <-done)
 }
 
 func countTest(line string, pass, fail, skip *int) {

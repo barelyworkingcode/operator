@@ -310,27 +310,14 @@ func templateCreate(deps base.Deps) func(base.Call) (base.Result, error) {
 }
 
 func templateAdd(deps base.Deps) func(base.Call) (base.Result, error) {
-	return func(c base.Call) (base.Result, error) {
-		if err := NeedState(deps); err != nil {
-			return base.Result{}, err
-		}
-		t, err := template.Load(deps.StateDir, c.Args[0])
-		if err != nil {
-			return base.Result{}, Error(deps, "add", err)
-		}
+	return editTemplateSoftware(deps, "add", func(t *template.Template, names []string) error {
 		have := map[string]bool{}
 		for _, s := range t.Software {
 			have[s] = true
 		}
-		names := c.Args[1:]
-		for _, n := range names {
-			if err := software.ValidName(n); err != nil {
-				return base.Result{}, Error(deps, "add", err)
-			}
-		}
 		for _, n := range names {
 			if have[n] {
-				return base.Result{}, &base.Error{
+				return &base.Error{
 					Message: fmt.Sprintf("template %q already lists %q: %v", t.Name, n, template.ErrExists),
 					Hint:    "run: op template show " + t.Name, Code: base.CodeExists,
 				}
@@ -338,35 +325,16 @@ func templateAdd(deps base.Deps) func(base.Call) (base.Result, error) {
 			have[n] = true
 		}
 		t.Software = append(t.Software, names...)
-		if err := template.Save(deps.StateDir, t); err != nil {
-			return base.Result{}, Error(deps, "add", err)
-		}
-		return docResult(deps, "add", t)
-	}
+		return nil
+	})
 }
 
 func templateRm(deps base.Deps) func(base.Call) (base.Result, error) {
-	return func(c base.Call) (base.Result, error) {
-		if err := NeedState(deps); err != nil {
-			return base.Result{}, err
-		}
-		t, err := template.Load(deps.StateDir, c.Args[0])
-		if err != nil {
-			return base.Result{}, Error(deps, "rm", err)
-		}
-		for _, n := range c.Args[1:] {
-			if err := software.ValidName(n); err != nil {
-				return base.Result{}, Error(deps, "rm", err)
-			}
-		}
+	return editTemplateSoftware(deps, "rm", func(t *template.Template, names []string) error {
 		drop := map[string]bool{}
-		for _, n := range c.Args[1:] {
-			found := false
-			for _, s := range t.Software {
-				found = found || s == n
-			}
-			if !found {
-				return base.Result{}, &base.Error{
+		for _, n := range names {
+			if !slices.Contains(t.Software, n) {
+				return &base.Error{
 					Message: fmt.Sprintf("template %q does not list %q: %v", t.Name, n, template.ErrNotFound),
 					Hint:    "run: op template show " + t.Name, Code: base.CodeNotFound,
 				}
@@ -380,10 +348,32 @@ func templateRm(deps base.Deps) func(base.Call) (base.Result, error) {
 			}
 		}
 		t.Software = kept
-		if err := template.Save(deps.StateDir, t); err != nil {
-			return base.Result{}, Error(deps, "rm", err)
+		return nil
+	})
+}
+
+func editTemplateSoftware(deps base.Deps, sub string, edit func(*template.Template, []string) error) func(base.Call) (base.Result, error) {
+	return func(c base.Call) (base.Result, error) {
+		if err := NeedState(deps); err != nil {
+			return base.Result{}, err
 		}
-		return docResult(deps, "rm", t)
+		t, err := template.Load(deps.StateDir, c.Args[0])
+		if err != nil {
+			return base.Result{}, Error(deps, sub, err)
+		}
+		names := c.Args[1:]
+		for _, n := range names {
+			if err := software.ValidName(n); err != nil {
+				return base.Result{}, Error(deps, sub, err)
+			}
+		}
+		if err := edit(&t, names); err != nil {
+			return base.Result{}, err
+		}
+		if err := template.Save(deps.StateDir, t); err != nil {
+			return base.Result{}, Error(deps, sub, err)
+		}
+		return docResult(deps, sub, t)
 	}
 }
 
@@ -433,25 +423,30 @@ func templateShow(deps base.Deps) func(base.Call) (base.Result, error) {
 	}
 }
 
-// templateImages lists the images of a template in rt's store: none when the runtime is not there.
-func templateImages(ctx context.Context, rt container.Runtime, name string) ([]string, error) {
-	images := []string{}
-	if err := rt.Check(ctx); err != nil {
-		if errors.Is(err, container.ErrUnavailable) {
-			return images, nil
-		}
-		return nil, err
-	}
+// templateImageRefs returns the image references in rt's store belonging to template name.
+func templateImageRefs(ctx context.Context, rt container.Runtime, name string) ([]string, error) {
 	refs, err := rt.ImageRefs(ctx)
 	if err != nil {
 		return nil, base.Failed("run: "+rt.Advice(container.AdviceListImages, ""), "cannot list images: %v", err)
 	}
+	images := []string{}
 	for _, ref := range refs {
 		if strings.HasPrefix(ref, template.ImagePrefix(name)) {
 			images = append(images, ref)
 		}
 	}
 	return images, nil
+}
+
+// templateImages lists the images of a template in rt's store: none when the runtime is not there.
+func templateImages(ctx context.Context, rt container.Runtime, name string) ([]string, error) {
+	if err := rt.Check(ctx); err != nil {
+		if errors.Is(err, container.ErrUnavailable) {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	return templateImageRefs(ctx, rt, name)
 }
 
 // imageBuilt is false when rt is not there: no runtime holds no image.
@@ -486,6 +481,87 @@ type buildDocument struct {
 
 type buildFunc func(context.Context, container.Runtime, string, template.Template, string, io.Writer, func() time.Time) (template.Built, error)
 
+// ShowError maps a template or software error to an exit code and a "run: op template show <name>" hint.
+func ShowError(name string, err error) *base.Error {
+	var fe *software.FileError
+	if errors.As(err, &fe) {
+		return base.Failed("fix "+fe.Path+", then run the command again", "%v", err)
+	}
+	return base.Failed("run: op template show "+name, "%v", err)
+}
+
+// ResolvedImage is a template's target image for a container runtime and whether it already exists.
+type ResolvedImage struct {
+	Arch, Rev, Image string
+	Built            bool
+}
+
+// ResolveImage computes t's revision and image name for rt and checks whether it exists in rt's store.
+// mapErr formats errors from template.Containerfile; nil uses ShowError.
+func ResolveImage(ctx context.Context, deps base.Deps, rt container.Runtime, t template.Template, mapErr func(error) error) (ResolvedImage, error) {
+	arch, err := rt.Arch(ctx)
+	if err != nil {
+		return ResolvedImage{}, hostenv.HostRuntimeError(rt, err)
+	}
+	cf, err := template.Containerfile(deps.StateDir, t, arch)
+	if err != nil {
+		if mapErr != nil {
+			return ResolvedImage{}, mapErr(err)
+		}
+		return ResolvedImage{}, ShowError(t.Name, err)
+	}
+	rev := template.Revision(t, cf)
+	image := template.Image(t.Name, rev)
+	built, err := rt.ImageExists(ctx, image)
+	if err != nil {
+		return ResolvedImage{}, hostenv.HostRuntimeError(rt, err)
+	}
+	return ResolvedImage{Arch: arch, Rev: rev, Image: image, Built: built}, nil
+}
+
+// EnsureBuilt resolves t's image for rt and builds it once if absent, printing one line on stderr
+// naming first ("start" or "launch"). mapErr maps template errors; nil uses ShowError.
+func EnsureBuilt(ctx context.Context, deps base.Deps, rt container.Runtime, t template.Template, first string, mapErr func(error) error) (ResolvedImage, error) {
+	img, err := ResolveImage(ctx, deps, rt, t, mapErr)
+	if err != nil || img.Built {
+		return img, err
+	}
+	opPath, err := findLinuxOp(deps, img.Arch)
+	if err != nil {
+		return ResolvedImage{}, err
+	}
+	fmt.Fprintf(os.Stderr, "building image %s for template %s (first %s of this template; log: %s)\n",
+		img.Image, t.Name, first, template.BuildLogPath(deps.StateDir, t.Name))
+	_, err = template.Build(ctx, rt, deps.StateDir, t, opPath, nil, time.Now)
+	var be *template.BuildError
+	switch {
+	case errors.Is(err, container.ErrUnavailable):
+		return ResolvedImage{}, hostenv.HostRuntimeError(rt, err)
+	case errors.As(err, &be):
+		return ResolvedImage{}, base.Failed("read "+be.Log+", fix the software that failed, then run: op template build "+t.Name, "%v", err)
+	case err != nil:
+		if mapErr != nil {
+			return ResolvedImage{}, mapErr(err)
+		}
+		return ResolvedImage{}, ShowError(t.Name, err)
+	}
+	PruneOld(ctx, deps, rt, t.Name)
+	img.Built = true
+	return img, nil
+}
+
+func findLinuxOp(deps base.Deps, arch string) (string, error) {
+	self, err := hostenv.RunningOp(deps)
+	if err != nil {
+		return "", err
+	}
+	opPath, err := install.FindForImage(self, transport.Platform{OS: "linux", Arch: arch})
+	if err != nil {
+		return "", base.Failed("run: scripts/build.sh", "the image needs a Linux op: %v", err)
+	}
+	return opPath, nil
+}
+
 // buildImage checks rt, finds the Linux op the image carries and runs build. Its errors are not yet
 // words a person acts on: buildError maps a *template.BuildError and the runtime's own errors.
 func buildImage(deps base.Deps, rt container.Runtime, t template.Template, live io.Writer, build buildFunc) (template.Built, error) {
@@ -497,13 +573,9 @@ func buildImage(deps base.Deps, rt container.Runtime, t template.Template, live 
 	if err != nil {
 		return template.Built{}, hostenv.HostRuntimeError(rt, err)
 	}
-	self, err := hostenv.RunningOp(deps)
+	opPath, err := findLinuxOp(deps, arch)
 	if err != nil {
 		return template.Built{}, err
-	}
-	opPath, err := install.FindForImage(self, transport.Platform{OS: "linux", Arch: arch})
-	if err != nil {
-		return template.Built{}, base.Failed("run: scripts/build.sh", "the image needs a Linux op: %v", err)
 	}
 	return build(ctx, rt, deps.StateDir, t, opPath, live, time.Now)
 }
@@ -527,7 +599,7 @@ func templateBuild(deps base.Deps) func(base.Call) (base.Result, error) {
 		if !c.JSON {
 			live = os.Stderr
 		}
-		rt, err := workerEngine(deps)
+		rt, err := hostenv.NodeRuntime(deps, workers.Container)
 		if err != nil {
 			return base.Result{}, err
 		}
@@ -717,15 +789,12 @@ func removeTemplateImages(ctx context.Context, rt container.Runtime, name string
 		}
 		return nil, &base.Error{Message: err.Error(), Hint: hostenv.UnavailableHint(rt, err), Code: base.CodeRuntimeUnavailable}
 	}
-	refs, err := rt.ImageRefs(ctx)
+	refs, err := templateImageRefs(ctx, rt, name)
 	if err != nil {
-		return nil, base.Failed("run: "+rt.Advice(container.AdviceListImages, ""), "cannot list images: %v", err)
+		return nil, err
 	}
 	var removed []string
 	for _, ref := range refs {
-		if !strings.HasPrefix(ref, template.ImagePrefix(name)) {
-			continue
-		}
 		if err := rt.RemoveImage(ctx, ref); err != nil && !errors.Is(err, container.ErrNotFound) {
 			return nil, base.Failed("run: op template destroy "+name+" again", "cannot remove image %s: %v; the template files are kept", ref, err)
 		}
@@ -746,15 +815,14 @@ func templateDestroy(deps base.Deps) func(base.Call) (base.Result, error) {
 		if err := NeedState(deps); err != nil {
 			return base.Result{}, err
 		}
-		if err := template.ValidName(c.Args[0]); err != nil {
-			return base.Result{}, Error(deps, "destroy", err)
-		}
-		exists, err := template.Exists(deps.StateDir, c.Args[0])
-		if err != nil {
-			return base.Result{}, Error(deps, "destroy", err)
-		}
-		if !exists {
-			return base.Result{}, Error(deps, "destroy", fmt.Errorf("template %q: %w", c.Args[0], template.ErrNotFound))
+		if c.Args[0] == "worker" {
+			exists, err := template.Exists(deps.StateDir, c.Args[0])
+			if err != nil {
+				return base.Result{}, Error(deps, "destroy", err)
+			}
+			if !exists {
+				return base.Result{}, Error(deps, "destroy", fmt.Errorf("template %q: %w", c.Args[0], template.ErrNotFound))
+			}
 		}
 		t, err := template.Load(deps.StateDir, c.Args[0])
 		if err != nil {
@@ -777,7 +845,7 @@ func templateDestroy(deps base.Deps) func(base.Call) (base.Result, error) {
 		ctx := context.Background()
 		images := []string{}
 		noRuntime := false
-		def, err := workerEngine(deps)
+		def, err := hostenv.NodeRuntime(deps, workers.Container)
 		if err != nil {
 			return base.Result{}, err
 		}
@@ -917,7 +985,7 @@ func updateLocal(deps base.Deps, name string, t template.Template, build buildFu
 		out.State, out.skip = stateSkipped, "none"
 		return out
 	}
-	rt, err := workerEngine(deps)
+	rt, err := hostenv.NodeRuntime(deps, workers.Container)
 	if err != nil {
 		out.State, out.Reason = stateFailed, err.Error()
 		return out
@@ -1047,7 +1115,7 @@ func RebuildUsed(deps base.Deps, changed []template.Template) {
 			changed = append(changed, w)
 		}
 	}
-	rt, err := workerEngine(deps)
+	rt, err := hostenv.NodeRuntime(deps, workers.Container)
 	if err != nil {
 		logf("warn", "failed", "rebuild changed templates: "+err.Error())
 		return
@@ -1080,16 +1148,10 @@ func RebuildUsed(deps base.Deps, changed []template.Template) {
 	}
 }
 
-// workerEngine is the one engine the template verbs, the update and the rebuild use: the node's own
-// level for workers.
-func workerEngine(deps base.Deps) (container.Runtime, error) {
-	return hostenv.NodeRuntime(deps, workers.Container)
-}
-
 // docEngine is the engine a template document reads its built state from. A node that offers none (the
 // chief) still holds and edits templates, so it returns a nil runtime and the document leaves built out.
 func docEngine(deps base.Deps) (container.Runtime, error) {
-	rt, err := workerEngine(deps)
+	rt, err := hostenv.NodeRuntime(deps, workers.Container)
 	var refused *base.Error
 	if errors.As(err, &refused) && refused.Code == base.CodeRuntimeUnavailable {
 		return nil, nil

@@ -36,12 +36,8 @@ func TestNodeJobsRunOK(t *testing.T) {
 	sweepDocker(t, "", "run", "--name", name, "--label", sweepNodeLabel+"="+strings.TrimSpace(string(id)),
 		"--label", "com.barelyworkingcode.op.project="+name, "debian:trixie-slim", "true")
 
-	r := n.Op(t, "node", "jobs", "run", "sweep", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node jobs run sweep: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var s jobStatus
-	r.JSON(t, &s)
+	n.MustOpJSON(t, &s, "node", "jobs", "run", "sweep", "--json")
 	if s.LastResult != "ok" {
 		t.Fatalf("status %+v, want last_result ok", s)
 	}
@@ -55,27 +51,20 @@ func TestNodeJobsRunOK(t *testing.T) {
 		chief := f.StartNode(t, "jrc", net)
 		chief.StartChief(t)
 		peer := f.StartNode(t, "jrp", net)
-		must := func(r fx.Result) fx.Result {
-			t.Helper()
-			if r.Exit != 0 {
-				t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
-			return r
-		}
 		fx.Eventually(t, 30*time.Second, func() bool {
 			r := chief.Op(t, "node", "ls", "--json")
 			return r.Exit == 0 && strings.Contains(r.Stdout, `"`+peer.Name+`"`)
 		})
-		must(chief.Op(t, "node", "add", peer.Name))
-		must(chief.Op(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=docker"))
-		must(peer.Op(t, "node", "jobs", "run", "sync"))
+		chief.MustOp(t, "node", "add", peer.Name)
+		chief.MustOp(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=docker")
+		peer.MustOp(t, "node", "jobs", "run", "sync")
 		var topic struct{ ID, Lead string }
-		must(chief.Op(t, "topic", "new", fx.Name(t, "jrt"), "--json")).JSON(t, &topic)
+		chief.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "jrt"), "--json")
 		name := fx.Name(t, "jrw")
 		w := peer.Name + "/" + name
-		must(chief.AsWorker(t, topic.Lead, "start", peer.Name, "claude", "--topic", topic.ID, "--dir", t.TempDir(), "--name", name, "--idle", "2s"))
-		must(chief.AsWorker(t, topic.Lead, "send", w, "hello"))
-		must(chief.AsWorker(t, topic.Lead, "wait", w, "--timeout", "30s"))
+		chief.MustAsWorker(t, topic.Lead, "start", peer.Name, "claude", "--topic", topic.ID, "--dir", t.TempDir(), "--name", name, "--idle", "2s")
+		chief.MustAsWorker(t, topic.Lead, "send", w, "hello")
+		chief.MustAsWorker(t, topic.Lead, "wait", w, "--timeout", "30s")
 		count := func(op string) int {
 			b, _ := os.ReadFile(filepath.Join(peer.Home, ".op", "log", "op.jsonl"))
 			return strings.Count(string(b), `"op":"`+op+`"`)
@@ -91,7 +80,7 @@ func TestNodeJobsRunOK(t *testing.T) {
 		if err := os.WriteFile(watch, []byte(`{"tick":"1h"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		must(chief.Op(t, "node", "jobs", "run", "watch"))
+		chief.MustOp(t, "node", "jobs", "run", "watch")
 		if dh, dp := count("rpc.hello")-h0, count("rpc.ps")-p0; dp < 1 || dh != dp {
 			t.Fatalf("watch dialled the peer: +%d rpc.hello for +%d rpc.ps, want one hello per ps", dh, dp)
 		}

@@ -19,9 +19,7 @@ func TestNodeUpOK(t *testing.T) {
 	t.Parallel()
 	f := fx.Load(t)
 	n := f.StartNode(t, "op4", fx.NoJoin())
-	if r := n.Op(t, "node", "down"); r.Exit != 0 {
-		t.Fatalf("node down: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "down")
 	if r := n.OpNoLogin(t, "node", "up"); r.Exit != 0 {
 		t.Fatalf("node up: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}
@@ -33,18 +31,12 @@ func TestNodeUpOK(t *testing.T) {
 		opc := f.StartNode(t, "opc", fx.NoJoin())
 		opn := f.StartNode(t, "opn", fx.NoJoin(), fx.NoTool())
 		net := filepath.Join(fx.Root(), "net-"+fx.Name(t, "cs"))
-		must := func(r fx.Result) {
-			t.Helper()
-			if r.Exit != 0 {
-				t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
-		}
-		must(opc.Op(t, "node", "join", "--loop", net, "--name", opc.Name, "--tag", "tag:op-chief"))
-		must(opc.Op(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(opc.Home, "chief")))
-		must(opc.Op(t, "start", "chief"))
+		opc.MustOp(t, "node", "join", "--loop", net, "--name", opc.Name, "--tag", "tag:op-chief")
+		opc.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(opc.Home, "chief"))
+		opc.MustOp(t, "start", "chief")
 		secretVal := "console-secret-" + fx.Name(t, "sec")
-		must(opc.OpStdin(t, secretVal+"\n", "secret", "add", "console-sec"))
-		must(opn.Op(t, "node", "down"))
+		opc.MustOpStdin(t, secretVal+"\n", "secret", "add", "console-sec")
+		opn.MustOp(t, "node", "down")
 
 		outFile, err := os.CreateTemp(t.TempDir(), "console-*")
 		if err != nil {
@@ -67,8 +59,10 @@ func TestNodeUpOK(t *testing.T) {
 			t.Helper()
 			before := readOut()
 			for range 2 {
-				if r := opn.Op(t, "node", "jobs", "run", "sync"); wantOK {
-					must(r)
+				if wantOK {
+					opn.MustOp(t, "node", "jobs", "run", "sync")
+				} else {
+					opn.Op(t, "node", "jobs", "run", "sync")
 				}
 			}
 			if after := readOut(); after != before {
@@ -77,11 +71,11 @@ func TestNodeUpOK(t *testing.T) {
 		}
 
 		wait("running; latest known none; standalone; upgrade: idle; sessions: 0; sync: none")
-		must(opn.Op(t, "node", "join", "--loop", net, "--name", opn.Name))
+		opn.MustOp(t, "node", "join", "--loop", net, "--name", opn.Name)
 		wait("upgrade: checking")
 		wait("; following chief; upgrade: idle; sessions: 0; sync: ok")
 		noExtraSync(true)
-		must(opc.Op(t, "node", "down"))
+		opc.MustOp(t, "node", "down")
 		opn.Op(t, "node", "jobs", "run", "sync")
 		wait("not following chief since ")
 		wait("sync: error")

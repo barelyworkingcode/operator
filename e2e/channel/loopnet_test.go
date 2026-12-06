@@ -40,25 +40,22 @@ func TestLoopRejoin(t *testing.T) {
 	Rejoin(t, Loop)
 }
 
-// TestLoopMCPListener: a node on loopnet that holds an MCP serves its listener on the plain channel, with no
-// certificate. On the Tailscale channel the same listener stays on HTTPS; the tailnet's HTTPS-off refusal is not
-// testable without a tailnet.
+// TestLoopMCPListener: a node that runs an MCP for the chief serves its listener plain, with no certificate, on either channel.
 // evidence: story 29b, the MCP listener was refused on loopnet ("HTTPS is off on the tailnet"), which blocked op mcp bridge.
 func TestLoopMCPListener(t *testing.T) {
 	t.Parallel()
-	fx.LoopOnly(t, "asserts the plain listener; on the tailnet it is HTTPS")
 	f := fx.Load(t)
 	n := f.StartNode(t, "op4")
-	if r := n.Op(t, "mcp", "add", "chan", "--", f.Standin, "mcp"); r.Exit != 0 {
-		t.Fatalf("mcp add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	chief, name := f.Node(0), fx.Name(t, "chan")
+	chief.MustOp(t, "mcp", "add", name, "--node", n.Name, "--", f.Standin, "mcp")
+	t.Cleanup(func() { chief.Op(t, "mcp", "rm", name) })
+	chief.MustOp(t, "node", "sync", n.Name)
 	var state, errText string
 	fx.Eventually(t, 30*time.Second, func() bool {
-		r := n.Op(t, "mcp", "ls", "--json")
 		var doc struct {
 			Listener struct{ State, Error string } `json:"listener"`
 		}
-		r.JSON(t, &doc)
+		n.MustOpJSON(t, &doc, "mcp", "ls", "--json")
 		state, errText = doc.Listener.State, doc.Listener.Error
 		return state == "listening"
 	})

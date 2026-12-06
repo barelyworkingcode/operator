@@ -21,6 +21,8 @@ type SessionView interface {
 type OwnerView interface {
 	HoldsPasskey() bool
 	UseLogin(jti string) bool
+	// UsePeerLogin is UseLogin for a login bound to a tailnet device: false for another device or an unbound login.
+	UsePeerLogin(jti, device string) bool
 	// SessionLogin gives the jti of the login the node holds for a shell session's guid. It is not a use.
 	SessionLogin(guid string) (jti string, ok bool)
 	// Verify checks a login or page credential: its kind (ProofLogin or ProofPage), the guid a login holds and its jti.
@@ -66,12 +68,18 @@ func New(o Options) *Manager {
 	if o.StateDir != "" {
 		id, err := NodeID(o.StateDir)
 		if err != nil {
-			_ = m.logger.Log(telemetry.Entry{Time: m.clock(), Level: "error", Msg: "no node id: " + err.Error(),
-				Op: "authz.nodeid", Status: "error", Trace: telemetry.NewTrace(), Error: err.Error()})
+			m.logEntry("error", "authz.nodeid", "error", "no node id: "+err.Error(), "", "", err.Error())
 		}
 		m.nodeID = id
 	}
 	return m
+}
+
+func (m *Manager) logEntry(level, op, status, msg, session, trace, errText string) {
+	if trace == "" {
+		trace = telemetry.NewTrace()
+	}
+	_ = m.logger.Log(telemetry.Entry{Time: m.clock(), Level: level, Msg: msg, Op: op, Status: status, Trace: trace, Session: session, Error: errText})
 }
 
 // SetSessions sets the session view. Call it once, before the node serves.
@@ -84,7 +92,7 @@ func (m *Manager) Boot() string { return m.owner.Boot() }
 // log in with, so its hint names the enrolment.
 func (m *Manager) loginNeeded() Decision {
 	hint := "Ask them to run op owner login. Do not look for another way."
-	if !m.owner.HoldsPasskey() {
+	if !m.passkeyHere() {
 		hint = "Ask them to run op owner login --enroll. Do not look for another way."
 	}
 	return Decision{Outcome: LoginNeeded, Code: protocol.CodeLoginNeeded, Message: "This needs the operator.", Hint: hint}
@@ -106,9 +114,13 @@ func (m *Manager) Authorize(c protocol.Caller, p Proof, method string, t Target)
 	if d, refused := m.roleGate(c, method, t); refused {
 		return d
 	}
+	if chief, ok := m.pinnedTo(); ok && (method == "login.begin" || method == "passkey.add" || method == "passkey.recovery") {
+		return Decision{Outcome: Refuse, Code: protocol.CodeForbidden, Reason: "pinned node",
+			Message: "the owner's passkey is on the chief node " + chief, Hint: "run it on " + chief + ": op " + verbOf(method)}
+	}
 	if method == "login.begin" && t.Kind == "release_grant" && (c.Session != "" || c.Remote()) {
 		// A session only raises the ask; the owner's passkey tap in the page signs. Lead and worker never reach here.
-		if c.Role == protocol.RoleChief && c.Session != "" && !c.Remote() && m.owner.HoldsPasskey() {
+		if c.Role == protocol.RoleChief && c.Session != "" && !c.Remote() && m.passkeyHere() {
 			return Decision{Outcome: AskOwner, Reason: "release grant"}
 		}
 		return Decision{Outcome: Refuse, Code: protocol.CodeForbidden, Reason: "release_grant requires local owner",
@@ -151,7 +163,9 @@ func (m *Manager) roleGate(c protocol.Caller, method string, t Target) (Decision
 	if !rule.allows(kind) {
 		return refuse(c, kind, method, t), true
 	}
-	if (method == "login.begin" || method == "login.wait" || method == "login.status") && (c.Remote() || (method == "login.begin" && t.Kind != "login")) {
+	// A host node's own terminal caller may raise and wait on its peer login; the handler binds both to its device.
+	peerLogin := c.HostNode() && c.Session == "" && (method == "login.wait" || method == "login.begin" && t.Kind == "peer")
+	if (method == "login.begin" || method == "login.wait" || method == "login.status") && !peerLogin && (c.Remote() || (method == "login.begin" && t.Kind != "login")) {
 		return refuse(c, kind, method, t), true
 	}
 	if kind == kindLead && rule.Scope == "own-topic" && !m.inOwnTopic(c, method, t) {

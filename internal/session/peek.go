@@ -1,13 +1,10 @@
 package session
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -142,25 +139,10 @@ func markImageLine(l, suffix string) (string, string) {
 // readLines gives the whole lines of a journal after offset, and the offset past the last one.
 // A last line with no newline is still being written; the next read returns it whole.
 func readLines(path string, offset int64) ([][]byte, int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, offset, err
-	}
-	defer f.Close()
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return nil, offset, err
-	}
 	var lines [][]byte
-	br := bufio.NewReaderSize(f, 64<<10)
-	for {
-		line, err := br.ReadBytes('\n')
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return lines, offset, nil
-			}
-			return lines, offset, err
-		}
-		offset += int64(len(line))
-		lines = append(lines, line[:len(line)-1])
-	}
+	end, err := eachLine(path, offset, func(_ int64, line []byte) error {
+		lines = append(lines, bytes.Clone(line))
+		return nil
+	})
+	return lines, end, err
 }

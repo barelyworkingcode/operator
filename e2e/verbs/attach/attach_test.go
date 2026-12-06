@@ -49,30 +49,18 @@ func TestAttachOK(t *testing.T) {
 func attachKeepsSecret(t *testing.T, op1 *fx.Node) {
 	t.Helper()
 	tool, secret, value := fx.Name(t, "att"), fx.Name(t, "optest-att-key"), fx.Name(t, "optest-fake-att")
-	if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "claude", "--path", fx.Load(t).Standin); r.Exit != 0 {
-		t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", tool) })
-	t.Cleanup(func() { op1.Op(t, "secret", "rm", secret, "--yes") })
-	if r := op1.OpStdin(t, value+"\n", "secret", "add", secret); r.Exit != 0 {
-		t.Fatalf("secret add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := op1.Op(t, "tool", "config", "add", tool, "bound", "--secret", secret+"=env:OPTEST_ATT_KEY"); r.Exit != 0 {
-		t.Fatalf("config add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.AddTool(t, "local", tool, "--adapter", "claude", "--path", fx.Load(t).Standin)
+	op1.AddSecret(t, secret, value)
+	op1.MustOp(t, "tool", "config", "add", tool, "bound", "--secret", secret+"=env:OPTEST_ATT_KEY")
 	name := fx.Name(t, "atts")
-	if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name, "--config", "bound"); r.Exit != 0 {
-		t.Fatalf("start --config: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name, "--config", "bound")
 	t.Cleanup(func() { op1.Op(t, "kill", name) })
 	op1.WaitState(t, name, "idle")
 	if r := op1.RunPty(t, "attach", name); r.Exit != 0 {
 		t.Fatalf("attach: exit %d: %s", r.Exit, r.Stdout)
 	}
 	op1.WaitState(t, name, "idle")
-	if r := op1.Op(t, "send", name, "standin env-digest OPTEST_ATT_KEY"); r.Exit != 0 {
-		t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "send", name, "standin env-digest OPTEST_ATT_KEY")
 	op1.WaitState(t, name, "idle")
 	sum := sha256.Sum256([]byte(value))
 	if p := op1.Op(t, "peek", name, "-n", "20"); p.Exit != 0 || !strings.Contains(p.Stdout, "env:OPTEST_ATT_KEY:"+hex.EncodeToString(sum[:])) {
@@ -80,54 +68,75 @@ func attachKeepsSecret(t *testing.T, op1 *fx.Node) {
 	}
 }
 
-// attachAgy verifies terminal attach/detach on an agy session leaves it running and preserves pre-attach history.
+// attachAgy verifies terminal attach/detach on an agy session waits through queued turns and preserves history.
 func attachAgy(t *testing.T, op1 *fx.Node) {
 	t.Helper()
-	tool, name, token := fx.Name(t, "agya"), fx.Name(t, "agys"), fx.Name(t, "preatt")
-	if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin); r.Exit != 0 {
-		t.Fatalf("tool add agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	tool, name := fx.Name(t, "agya"), fx.Name(t, "agys")
+	token1, token2 := fx.Name(t, "preatt1"), fx.Name(t, "preatt2")
+	fifo1, fifo2 := fx.MkFIFO(t, "", "att1"), fx.MkFIFO(t, "", "att2")
+	release := func(p string) {
+		f, err := os.OpenFile(p, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("release %s: %v", p, err)
+		}
+		f.Close()
 	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", tool) })
-	if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name, "--", token); r.Exit != 0 {
-		t.Fatalf("start agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	op1.AddTool(t, "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin)
+	// The stand-in's terminal logs each line of standin-typed as a typed turn; the detach copies it.
+	dir, typed := t.TempDir(), fx.Name(t, "typed")
+	if err := os.WriteFile(filepath.Join(dir, "standin-typed"), []byte(typed+"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	op1.MustOp(t, "start", "local", tool, "--dir", dir, "--name", name, "--", token1+"\nstandin hold "+fifo1)
 	t.Cleanup(func() { op1.Op(t, "kill", name) })
-	if r := op1.Op(t, "wait", name, "--timeout", "15s"); r.Exit != 0 {
-		t.Fatalf("wait pre-attach: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	op1.WaitState(t, name, "busy")
+	op1.MustOp(t, "send", name, token2+"\nstandin hold "+fifo2)
+
+	attDone := make(chan fx.Result, 1)
+	go func() { attDone <- op1.RunPty(t, "attach", name) }()
+	release(fifo1)
+	outPath := filepath.Join(op1.Home, ".op", "sessions", name, "out.jsonl")
+	fx.Eventually(t, 15*time.Second, func() bool {
+		b, err := os.ReadFile(outPath)
+		return err == nil && strings.Contains(string(b), token2)
+	})
+	select {
+	case r := <-attDone:
+		t.Fatalf("attach returned before queued turn2 finished: exit %d: %s", r.Exit, r.Stdout)
+	default:
 	}
-	if r := op1.RunPty(t, "attach", name); r.Exit != 0 {
+	release(fifo2)
+	if r := <-attDone; r.Exit != 0 {
 		t.Fatalf("attach agy: exit %d: %s", r.Exit, r.Stdout)
 	}
 	if row, ok := op1.Ps(t, name); !ok || row.State == "exited" {
 		t.Fatalf("detach ended the agy session: %+v", row)
 	}
 	op1.WaitState(t, name, "idle")
-	if r := op1.Op(t, "send", name, "standin recall"); r.Exit != 0 {
-		t.Fatalf("send recall: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	op1.MustOp(t, "send", name, "standin recall")
+	op1.MustOp(t, "wait", name, "--timeout", "15s")
+	p := op1.Op(t, "peek", name, "-n", "60")
+	count := func(s string) int { return strings.Count(p.Stdout, s) }
+	if count("> "+token1+"\n") != 1 || count("> "+typed+"\n") != 1 || count("typed: "+typed) != 1 || count("tool output") != 0 {
+		t.Fatalf("after detach the transcript wants the headless turn and the typed turn once each, and no tool output: %s", p.Stdout)
 	}
-	if r := op1.Op(t, "wait", name, "--timeout", "15s"); r.Exit != 0 {
-		t.Fatalf("wait recall: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	if strings.Index(p.Stdout, "> "+typed) > strings.Index(p.Stdout, "recall:") {
+		t.Fatalf("the typed turn comes after the next headless turn: %s", p.Stdout)
 	}
-	p := op1.Op(t, "peek", name, "-n", "40")
 	for _, line := range strings.Split(p.Stdout, "\n") {
-		if p.Exit == 0 && strings.Contains(line, "recall:") && strings.Contains(line, token) {
+		if p.Exit == 0 && strings.Contains(line, "recall:") && strings.Contains(line, token1) && strings.Contains(line, token2) {
 			return
 		}
 	}
-	t.Fatalf("post-detach recall missing %q: exit %d: %s%s", token, p.Exit, p.Stdout, p.Stderr)
+	t.Fatalf("post-detach recall missing %q or %q: exit %d: %s%s", token1, token2, p.Exit, p.Stdout, p.Stderr)
 }
 
 // evidence: toHeadless holds the Manager lock for up to 5s after an untouched terminal, so other calls stall.
 func TestAttachDetachDoesNotStallPs(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	tool, name := fx.Name(t, "pit"), fx.Name(t, "pis")
-	if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "pi", "--path", fx.Load(t).Standin); r.Exit != 0 {
-		t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", tool) })
-	if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name); r.Exit != 0 {
-		t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.AddTool(t, "local", tool, "--adapter", "pi", "--path", fx.Load(t).Standin)
+	op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name)
 	t.Cleanup(func() { op1.Op(t, "kill", name) })
 	op1.WaitState(t, name, "idle")
 	done := make(chan struct{})

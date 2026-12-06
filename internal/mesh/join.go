@@ -274,15 +274,7 @@ func (s *Service) leave(ctx context.Context, req serve.Request) (any, error) {
 			defer close(done)
 		}
 	}
-	s.mu.Lock()
-	s.cancel()
-	s.mu.Unlock()
-	s.wg.Wait()
-	s.mu.Lock()
-	tn, att, cfg, had := s.tailnet, s.att, s.cfg, s.hasCfg
-	s.tailnet, s.att, s.ephemeral = nil, nil, false
-	s.cfg, s.hasCfg = Config{}, false
-	s.mu.Unlock()
+	tn, att, cfg, had, _ := s.stopTailnet(true)
 	// The service stays stopped (a join says "the node is stopping") until the state is gone.
 	defer func() {
 		s.mu.Lock()

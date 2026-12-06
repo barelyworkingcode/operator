@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strconv"
@@ -47,13 +48,13 @@ func EndGroup(ctx context.Context, pgid int, grace time.Duration) error {
 	if err := signal(pgid, syscall.SIGTERM); err != nil {
 		return err
 	}
-	if waitGone(ctx, pgid, grace) {
+	if WaitGone(ctx, grace, pollEvery, func() bool { return GroupGone(pgid) }) {
 		return nil
 	}
 	if err := signal(pgid, syscall.SIGKILL); err != nil {
 		return err
 	}
-	if waitGone(ctx, pgid, killWait) {
+	if WaitGone(ctx, killWait, pollEvery, func() bool { return GroupGone(pgid) }) {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -70,23 +71,6 @@ func signal(pgid int, sig syscall.Signal) error {
 	return nil
 }
 
-func waitGone(ctx context.Context, pgid int, limit time.Duration) bool {
-	deadline := time.NewTimer(limit)
-	defer deadline.Stop()
-	tick := time.NewTicker(pollEvery)
-	defer tick.Stop()
-	for !GroupGone(pgid) {
-		select {
-		case <-tick.C:
-		case <-deadline.C:
-			return GroupGone(pgid)
-		case <-ctx.Done():
-			return GroupGone(pgid)
-		}
-	}
-	return true
-}
-
 // Gone reports whether the process has ended. A zombie counts as ended: it has exited and only
 // waits for its parent to reap it.
 func Gone(pid int) bool {
@@ -98,10 +82,8 @@ func Gone(pid int) bool {
 		return false
 	}
 	// Minimal containers have no ps; Linux reports the state in /proc.
-	if b, rerr := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); rerr == nil {
-		if i := strings.LastIndexByte(string(b), ')'); i >= 0 && i+2 < len(b) {
-			return b[i+2] == 'Z' || b[i+2] == 'X'
-		}
+	if f, rerr := statFields(strconv.Itoa(pid)); rerr == nil && len(f) > 0 {
+		return f[0] == "Z" || f[0] == "X"
 	}
 	out, perr := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
 	return perr == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
@@ -142,19 +124,43 @@ func Reap(pid int) {
 	_, _ = syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
 }
 
+func statFields(who string) ([]string, error) {
+	b, err := os.ReadFile("/proc/" + who + "/stat")
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrGone
+		}
+		return nil, err
+	}
+	s := string(b)
+	// The command name is field 2, in parentheses, and may hold spaces and parentheses.
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return nil, errors.New("cannot parse /proc stat: no command name")
+	}
+	return strings.Fields(s[i+1:]), nil
+}
+
+// StartTicks reads field 22 of /proc/<pid>/stat; zombies and dead processes return ErrGone.
+func StartTicks(pid int) (string, error) {
+	fields, err := statFields(strconv.Itoa(pid))
+	if err != nil {
+		return "", err
+	}
+	if len(fields) < 20 {
+		return "", errors.New("cannot parse /proc stat: too few fields")
+	}
+	if fields[0] == "Z" || fields[0] == "X" {
+		return "", ErrGone
+	}
+	return fields[19], nil
+}
+
 // SessionOf reads the session id of /proc/<who>/stat ("self" or a pid); false where there is no /proc.
 // After the command name come state, ppid, pgrp, session.
 func SessionOf(who string) (int, bool) {
-	b, err := os.ReadFile("/proc/" + who + "/stat")
-	if err != nil {
-		return 0, false
-	}
-	i := strings.LastIndexByte(string(b), ')')
-	if i < 0 {
-		return 0, false
-	}
-	f := strings.Fields(string(b[i+1:]))
-	if len(f) < 4 {
+	f, err := statFields(who)
+	if err != nil || len(f) < 4 {
 		return 0, false
 	}
 	sid, err := strconv.Atoi(f[3])

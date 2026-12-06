@@ -491,12 +491,29 @@ func (f File) ToolFor(host, name string) (Tool, bool) {
 	return global, hasGlobal
 }
 
-func Save(stateDir string, f File) error {
-	if err := f.normalize(); err != nil {
+func locked(stateDir string, fn func() (bool, error)) error {
+	var changed bool
+	err := WithLock(stateDir, func() error {
+		var err error
+		changed, err = fn()
 		return err
+	})
+	if err == nil && changed {
+		chiefpin.Changed()
+	}
+	return err
+}
+
+func Save(stateDir string, f File) error {
+	return locked(stateDir, func() (bool, error) { return saveUnlocked(stateDir, f) })
+}
+
+func saveUnlocked(stateDir string, f File) (bool, error) {
+	if err := f.normalize(); err != nil {
+		return false, err
 	}
 	if _, pinned, err := chiefpin.Pinned(stateDir); err != nil {
-		return err
+		return false, err
 	} else if pinned {
 		// The local row's tools and secrets are the chief's, held in memory; the file keeps none.
 		f.Hosts = append([]Host(nil), f.Hosts...)
@@ -508,60 +525,53 @@ func Save(stateDir string, f File) error {
 	}
 	old, _ := loadFile(stateDir) // an unreadable file counts as changed
 	if err := os.MkdirAll(stateDir, dirMode); err != nil {
-		return fmt.Errorf("create %s: %w", stateDir, err)
+		return false, fmt.Errorf("create %s: %w", stateDir, err)
 	}
 	data, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := atomicfile.Write(Path(stateDir), append(data, '\n'), fileMode); err != nil {
-		return err
+		return false, err
 	}
-	if bundleConfig(old) != bundleConfig(f) {
-		chiefpin.Changed()
-	}
-	return nil
+	return bundleConfig(old) != bundleConfig(f), nil
 }
 
 // Add appends a container host. A taken name, and local, wrap ErrExists.
 func Add(stateDir string, h Host) error {
-	f, err := Load(stateDir)
-	if err != nil {
-		return err
-	}
-	if _, ok := f.Find(h.Name); ok {
-		return fmt.Errorf("host %q: %w", h.Name, ErrExists)
-	}
-	if err := h.validate(); err != nil {
-		return err
-	}
-	f.Hosts = append(f.Hosts, h)
-	return Save(stateDir, f)
+	return locked(stateDir, func() (bool, error) {
+		f, err := Load(stateDir)
+		if err != nil {
+			return false, err
+		}
+		if _, ok := f.Find(h.Name); ok {
+			return false, fmt.Errorf("host %q: %w", h.Name, ErrExists)
+		}
+		if err := h.validate(); err != nil {
+			return false, err
+		}
+		f.Hosts = append(f.Hosts, h)
+		return saveUnlocked(stateDir, f)
+	})
 }
 
 // Remove drops a host. An unknown name wraps ErrNotFound; local cannot be removed.
 func Remove(stateDir, name string) error {
-	f, err := Load(stateDir)
-	if err != nil {
-		return err
-	}
 	if name == Local {
 		return fmt.Errorf("host %q cannot be removed", name)
 	}
-	kept := f.Hosts[:0:0]
-	found := false
-	for _, h := range f.Hosts {
-		if h.Name == name {
-			found = true
-			continue
+	return locked(stateDir, func() (bool, error) {
+		f, err := Load(stateDir)
+		if err != nil {
+			return false, err
 		}
-		kept = append(kept, h)
-	}
-	if !found {
-		return fmt.Errorf("host %q: %w", name, ErrNotFound)
-	}
-	f.Hosts = kept
-	return Save(stateDir, f)
+		before := len(f.Hosts)
+		f.Hosts = slices.DeleteFunc(f.Hosts, func(h Host) bool { return h.Name == name })
+		if len(f.Hosts) == before {
+			return false, fmt.Errorf("host %q: %w", name, ErrNotFound)
+		}
+		return saveUnlocked(stateDir, f)
+	})
 }
 
 func Update(stateDir, name string, fn func(*Container)) error {
@@ -576,30 +586,34 @@ func Update(stateDir, name string, fn func(*Container)) error {
 	})
 }
 
-// guardLocal refuses a write to the local row's tools and secrets on a node pinned to a chief.
-func guardLocal(stateDir, host string) error {
-	if host != Local {
-		return nil
+// modifyLocal refuses writes to the local row's tools, secrets, or isolation on a chief-pinned node.
+func modifyLocal(stateDir, name string, fn func(*Host) error) error {
+	if name == Local {
+		if err := chiefpin.Guard(stateDir); err != nil {
+			return err
+		}
 	}
-	return chiefpin.Guard(stateDir)
+	return modify(stateDir, name, fn)
 }
 
 // modify applies fn to one host of hosts.json and saves. An unknown name wraps ErrNotFound.
 func modify(stateDir, name string, fn func(*Host) error) error {
-	f, err := Load(stateDir)
-	if err != nil {
-		return err
-	}
-	for i := range f.Hosts {
-		if f.Hosts[i].Name != name {
-			continue
+	return locked(stateDir, func() (bool, error) {
+		f, err := Load(stateDir)
+		if err != nil {
+			return false, err
 		}
-		if err := fn(&f.Hosts[i]); err != nil {
-			return err
+		for i := range f.Hosts {
+			if f.Hosts[i].Name != name {
+				continue
+			}
+			if err := fn(&f.Hosts[i]); err != nil {
+				return false, err
+			}
+			return saveUnlocked(stateDir, f)
 		}
-		return Save(stateDir, f)
-	}
-	return fmt.Errorf("host %q: %w", name, ErrNotFound)
+		return false, fmt.Errorf("host %q: %w", name, ErrNotFound)
+	})
 }
 
 // SetNode applies fn to the node block of a kind node host, validates, then saves. An unknown name wraps ErrNotFound.
@@ -628,45 +642,31 @@ func SetFacts(stateDir, name string, facts Facts) error {
 // PutTool records install details while preserving configurations, which only the config verbs edit.
 // It reports whether it replaced a record of the same name.
 func PutTool(stateDir, name string, t Tool) (updated bool, err error) {
-	if err := guardLocal(stateDir, name); err != nil {
-		return false, err
-	}
 	t.Configs, t.Default = nil, ""
-	err = modify(stateDir, name, func(h *Host) error {
-		updated = putToolIn(h, t)
+	err = modifyLocal(stateDir, name, func(h *Host) error {
+		for i := range h.Tools {
+			if h.Tools[i].Name == t.Name {
+				t.Configs, t.Default = h.Tools[i].Configs, h.Tools[i].Default
+				h.Tools[i], updated = t, true
+				return nil
+			}
+		}
+		h.Tools = append(h.Tools, t)
 		return nil
 	})
 	return updated, err
 }
 
-func putToolIn(h *Host, t Tool) (updated bool) {
-	t.Configs, t.Default = nil, ""
-	for i := range h.Tools {
-		if h.Tools[i].Name == t.Name {
-			t.Configs, t.Default = h.Tools[i].Configs, h.Tools[i].Default
-			h.Tools[i], updated = t, true
-			return updated
-		}
-	}
-	h.Tools = append(h.Tools, t)
-	return false
-}
-
 // RemoveTool drops a tool record. A tool that is not recorded wraps ErrNotFound.
 func RemoveTool(stateDir, name, tool string) error {
-	if err := guardLocal(stateDir, name); err != nil {
-		return err
-	}
-	return modify(stateDir, name, func(h *Host) error { return removeToolIn(h, name, tool) })
-}
-
-func removeToolIn(h *Host, name, tool string) error {
-	before := len(h.Tools)
-	h.Tools = slices.DeleteFunc(h.Tools, func(t Tool) bool { return t.Name == tool })
-	if len(h.Tools) == before {
-		return fmt.Errorf("tool %q on host %q: %w", tool, name, ErrNotFound)
-	}
-	return nil
+	return modifyLocal(stateDir, name, func(h *Host) error {
+		before := len(h.Tools)
+		h.Tools = slices.DeleteFunc(h.Tools, func(t Tool) bool { return t.Name == tool })
+		if len(h.Tools) == before {
+			return fmt.Errorf("tool %q on host %q: %w", tool, name, ErrNotFound)
+		}
+		return nil
+	})
 }
 
 // SecretBinding says a launch on the host gets the named secret, on descriptor 3 or in a variable.
@@ -730,10 +730,7 @@ func validateSecrets(host string, bindings []SecretBinding) error {
 // SetSecrets binds several secrets in one write: the result is validated first, and a refusal
 // writes nothing.
 func SetSecrets(stateDir, name string, bs []SecretBinding) error {
-	if err := guardLocal(stateDir, name); err != nil {
-		return err
-	}
-	return modify(stateDir, name, func(h *Host) error {
+	return modifyLocal(stateDir, name, func(h *Host) error {
 		next := append([]SecretBinding(nil), h.Secrets...)
 		for _, b := range bs {
 			replaced := false
@@ -756,10 +753,7 @@ func SetSecrets(stateDir, name string, bs []SecretBinding) error {
 
 // DropSecret removes the binding of a secret from the host. A name that is not bound is no error.
 func DropSecret(stateDir, name, secretName string) error {
-	if err := guardLocal(stateDir, name); err != nil {
-		return err
-	}
-	return modify(stateDir, name, func(h *Host) error {
+	return modifyLocal(stateDir, name, func(h *Host) error {
 		h.Secrets = slices.DeleteFunc(h.Secrets, func(b SecretBinding) bool { return b.Name == secretName })
 		return nil
 	})
@@ -878,108 +872,79 @@ func validateConfigs(t Tool) error {
 		}
 		seen[c.Name] = true
 	}
-	if len(t.Configs) > 0 && !seen[t.Default] {
-		return fmt.Errorf("default configuration %q does not exist", t.Default)
-	}
-	if len(t.Configs) == 0 && t.Default != "" {
+	if (len(t.Configs) > 0 && !seen[t.Default]) || (len(t.Configs) == 0 && t.Default != "") {
 		return fmt.Errorf("default configuration %q does not exist", t.Default)
 	}
 	return nil
 }
 
 func modifyTool(stateDir, host, tool string, fn func(*Tool) error) error {
-	if err := guardLocal(stateDir, host); err != nil {
-		return err
-	}
-	return modify(stateDir, host, func(h *Host) error { return inTool(h, host, tool, fn) })
-}
-
-func inTool(h *Host, host, tool string, fn func(*Tool) error) error {
-	for i := range h.Tools {
-		if h.Tools[i].Name == tool {
-			return fn(&h.Tools[i])
+	return modifyLocal(stateDir, host, func(h *Host) error {
+		for i := range h.Tools {
+			if h.Tools[i].Name == tool {
+				return fn(&h.Tools[i])
+			}
 		}
-	}
-	return fmt.Errorf("tool %s is not installed on %s: %w", tool, host, ErrNotFound)
+		return fmt.Errorf("tool %s is not installed on %s: %w", tool, host, ErrNotFound)
+	})
 }
 
 func PutConfig(stateDir, host, tool string, c ToolConfig, makeDefault bool) (updated bool, err error) {
-	if err = checkConfig(c); err != nil {
+	if err = c.Validate(); err != nil {
 		return false, err
 	}
+	// Only a save applies the https rule: a hand-edited record must still load, and a start refuses it.
+	if c.Models != nil {
+		if err := tools.CheckModelsURL(c.Models.Kind, c.Models.URL); err != nil {
+			return false, fmt.Errorf("configuration %s: %w", c.Name, err)
+		}
+	}
 	err = modifyTool(stateDir, host, tool, func(t *Tool) error {
-		updated = putConfigIn(t, c, makeDefault)
+		for i := range t.Configs {
+			if t.Configs[i].Name == c.Name {
+				t.Configs[i], updated = c, true
+				break
+			}
+		}
+		if !updated {
+			t.Configs = append(t.Configs, c)
+		}
+		if makeDefault || len(t.Configs) == 1 {
+			t.Default = c.Name
+		}
 		return nil
 	})
 	return updated, err
 }
 
-func checkConfig(c ToolConfig) error {
-	if err := c.Validate(); err != nil {
-		return err
-	}
-	// Only a save applies the https rule: a hand-edited record must still load, and a start refuses it.
-	if c.Models != nil {
-		if err := tools.CheckModelsURL(c.Models.Kind, c.Models.URL); err != nil {
-			return fmt.Errorf("configuration %s: %w", c.Name, err)
-		}
-	}
-	return nil
-}
-
-func putConfigIn(t *Tool, c ToolConfig, makeDefault bool) (updated bool) {
-	for i := range t.Configs {
-		if t.Configs[i].Name == c.Name {
-			t.Configs[i], updated = c, true
-			break
-		}
-	}
-	if !updated {
-		t.Configs = append(t.Configs, c)
-	}
-	if makeDefault || len(t.Configs) == 1 {
-		t.Default = c.Name
-	}
-	return updated
-}
-
 func RemoveConfig(stateDir, host, tool, config string) error {
-	return modifyTool(stateDir, host, tool, func(t *Tool) error { return removeConfigIn(t, tool, config) })
-}
-
-func removeConfigIn(t *Tool, tool, config string) error {
-	if _, err := t.Config(config); err != nil || config == "" {
-		return fmt.Errorf("tool %s has no configuration %s: %w", tool, config, ErrNotFound)
-	}
-	if t.Default == config && len(t.Configs) > 1 {
-		for _, c := range t.Configs {
-			if c.Name != config {
-				return fmt.Errorf("configuration %s is the default; run: op tool config default %s %s", config, tool, c.Name)
+	return modifyTool(stateDir, host, tool, func(t *Tool) error {
+		if _, err := t.Config(config); err != nil || config == "" {
+			return fmt.Errorf("tool %s has no configuration %s: %w", tool, config, ErrNotFound)
+		}
+		if t.Default == config && len(t.Configs) > 1 {
+			for _, c := range t.Configs {
+				if c.Name != config {
+					return fmt.Errorf("configuration %s is the default; run: op tool config default %s %s", config, tool, c.Name)
+				}
 			}
 		}
-	}
-	for i, c := range t.Configs {
-		if c.Name == config {
-			t.Configs = append(t.Configs[:i:i], t.Configs[i+1:]...)
-			break
+		t.Configs = slices.DeleteFunc(t.Configs, func(c ToolConfig) bool { return c.Name == config })
+		if len(t.Configs) == 0 {
+			t.Default = ""
 		}
-	}
-	if len(t.Configs) == 0 {
-		t.Default = ""
-	}
-	return nil
+		return nil
+	})
 }
 
 func SetDefault(stateDir, host, tool, config string) error {
-	return modifyTool(stateDir, host, tool, func(t *Tool) error { return setDefaultIn(t, tool, config) })
-}
-
-func setDefaultIn(t *Tool, tool, config string) error {
-	if _, err := t.Config(config); err != nil || config == "" {
-		return fmt.Errorf("tool %s has no configuration %s: %w", tool, config, ErrNotFound)
-	}
-	t.Default = config
-	return nil
+	return modifyTool(stateDir, host, tool, func(t *Tool) error {
+		if _, err := t.Config(config); err != nil || config == "" {
+			return fmt.Errorf("tool %s has no configuration %s: %w", tool, config, ErrNotFound)
+		}
+		t.Default = config
+		return nil
+	})
 }
 
 func (m *ModelSource) validate(c ToolConfig) error {
@@ -1056,10 +1021,7 @@ func NewHostKey() (key, sum string) {
 // SetIsolation records the minimum isolation and engines of a node or local host. The result is validated, and
 // a refusal writes nothing.
 func SetIsolation(stateDir, name string, iso Isolation) error {
-	if err := guardLocal(stateDir, name); err != nil {
-		return err
-	}
-	return modify(stateDir, name, func(h *Host) error {
+	return modifyLocal(stateDir, name, func(h *Host) error {
 		if h.Kind != KindLocal && h.Kind != KindNode {
 			return fmt.Errorf("host %q is not a node host", name)
 		}

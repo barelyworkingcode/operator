@@ -65,7 +65,7 @@ type Viewers struct {
 	ended      bool
 	wobbling   bool        // the nudge's narrow size is not announced to followers
 	wobbleBase term.Size   // the size the nudge restores
-	typed      atomic.Bool // a keystroke reached the tool
+	typed      atomic.Bool // a viewer sent a carriage return (submitted a line)
 
 	ringMax   int      // bytes the ring may hold; 0 for none
 	ring      [][]byte // the newest chunks the pty gave, whole, oldest first
@@ -77,7 +77,7 @@ type Viewers struct {
 	exitErr  error
 }
 
-// Typed is true once a viewer sent the tool any input.
+// Typed is true once a viewer sent a carriage return; a terminal's own replies do not count.
 func (vs *Viewers) Typed() bool { return vs.typed.Load() }
 
 func newViewers(pty *term.Pty, size term.Size, rec *Record, logger telemetry.Logger, ring int) *Viewers {
@@ -124,6 +124,17 @@ func (s *Viewers) keepLocked(chunk []byte) {
 	s.ring = s.ring[drop:]
 }
 
+func (s *Viewers) addViewerLocked(v *Viewer) {
+	v.out = make(chan []byte, viewerQueue)
+	v.dropped = make(chan struct{})
+	s.set[v] = struct{}{}
+	v.Replay = slices.Clone(s.ring)
+	if !s.started {
+		s.started = true
+		go s.read()
+	}
+}
+
 // Join adds a viewer of the given size, or reports false when the pty has ended. The first join starts the reader.
 // With nudge, the tool redraws: the size change is the redraw, or a one-column wobble when the size would not change.
 func (s *Viewers) Join(size term.Size, trace string, nudge bool) (*Viewer, bool) {
@@ -132,14 +143,9 @@ func (s *Viewers) Join(size term.Size, trace string, nudge bool) (*Viewer, bool)
 	if s.ended {
 		return nil, false
 	}
-	v := &Viewer{size: size, trace: trace, out: make(chan []byte, viewerQueue), dropped: make(chan struct{})}
+	v := &Viewer{size: size, trace: trace}
 	v.input.Store(true)
-	s.set[v] = struct{}{}
-	v.Replay = slices.Clone(s.ring)
-	if !s.started {
-		s.started = true
-		go s.read()
-	}
+	s.addViewerLocked(v)
 	before := s.size
 	s.fitLocked()
 	if nudge && s.size == before {
@@ -162,14 +168,8 @@ func (s *Viewers) JoinFollower(trace string) (*Viewer, bool) {
 	if s.wobbling {
 		size = s.wobbleBase // the nudge's narrow size is not the pty's size
 	}
-	v := &Viewer{trace: trace, out: make(chan []byte, viewerQueue), dropped: make(chan struct{}), follow: true,
-		sizes: make(chan term.Size, 1), told: size, joinSize: size}
-	s.set[v] = struct{}{}
-	v.Replay = slices.Clone(s.ring)
-	if !s.started {
-		s.started = true
-		go s.read()
-	}
+	v := &Viewer{trace: trace, follow: true, sizes: make(chan term.Size, 1), told: size, joinSize: size}
+	s.addViewerLocked(v)
 	if s.attendedLocked() == 0 {
 		go s.wobble()
 	}

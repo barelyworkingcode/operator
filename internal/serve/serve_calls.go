@@ -153,6 +153,28 @@ func (s *session) emit(c *call, f protocol.Frame) bool {
 	return s.out.Write(f) == nil
 }
 
+func (s *session) requestOf(f protocol.Frame) Request {
+	return Request{ID: f.ID, Method: f.Method, Trace: f.Trace, Params: f.Params, Caller: s.caller}
+}
+
+func (s *session) finishResult(c *call, result any, err error, nilEnds bool) {
+	switch {
+	case err != nil:
+		s.finish(c, errorFrame(c.id, asProtocolError(err)), err)
+		return
+	case nilEnds && result == nil:
+		s.finish(c, protocol.Frame{ID: c.id, Type: protocol.TypeEnd}, nil)
+		return
+	}
+	b, merr := json.Marshal(result)
+	if merr != nil {
+		perr := &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("encode the result: %v", merr)}
+		s.finish(c, errorFrame(c.id, perr), perr)
+		return
+	}
+	s.finish(c, protocol.Frame{ID: c.id, Type: protocol.TypeResponse, Result: b}, nil)
+}
+
 // finish sends the one final frame of a request. A request that already ended
 // sends nothing, so a cancel and a result never both reach the wire.
 func (s *session) finish(c *call, f protocol.Frame, cause error) {

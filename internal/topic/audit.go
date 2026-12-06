@@ -39,27 +39,11 @@ type Audit struct {
 	mu  sync.Mutex
 }
 
-var (
-	auditsMu sync.Mutex
-	audits   = map[string]*Audit{}
-)
+var audits = dirPool[Audit]{items: map[string]*Audit{}, make: func(dir string) *Audit { return &Audit{dir: dir} }}
 
 // OpenAudit gives the audits of a state folder; every call for one folder returns the same Audit, so one mutex
 // orders every append and the row numbers stay unique.
-func OpenAudit(stateDir string) *Audit {
-	abs, err := filepath.Abs(stateDir)
-	if err != nil {
-		abs = stateDir
-	}
-	auditsMu.Lock()
-	defer auditsMu.Unlock()
-	if a, ok := audits[abs]; ok {
-		return a
-	}
-	a := &Audit{dir: filepath.Join(abs, topicsDir)}
-	audits[abs] = a
-	return a
-}
+func OpenAudit(stateDir string) *Audit { return audits.open(stateDir) }
 
 func (a *Audit) path(id string) string { return filepath.Join(a.dir, id, auditFile) }
 

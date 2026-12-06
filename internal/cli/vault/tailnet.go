@@ -71,18 +71,7 @@ func HostDeleteDevice(ctx context.Context, deps base.Deps, host, deviceID string
 	if err != nil {
 		return SecretFailure(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, SetupTimeout)
-	defer cancel()
-	api := tsapi.Client{BaseURL: cfg.APIURL}
-	token, err := api.Token(ctx, value)
-	if err == nil {
-		err = api.DeleteDevice(ctx, token, deviceID)
-	}
-	var ae *tsapi.Error
-	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
-		return nil
-	}
-	if err != nil {
+	if err := deleteDeviceWithSecret(ctx, cfg.APIURL, value, deviceID); err != nil {
 		return base.Failed("run: op setup to check the OAuth client, or delete the device in the admin console and remove device_id of host "+host+" from "+hosts.Path(deps.StateDir),
 			"cannot delete the tailnet device of host %q (id %s): %v; nothing was removed", host, deviceID, err)
 	}
@@ -94,10 +83,14 @@ func DeleteOwnDevice(ctx context.Context, deps base.Deps, apiURL, deviceID strin
 	if err != nil {
 		return err
 	}
+	return deleteDeviceWithSecret(ctx, apiURL, value, deviceID)
+}
+
+func deleteDeviceWithSecret(ctx context.Context, apiURL, oauthSecret, deviceID string) error {
 	ctx, cancel := context.WithTimeout(ctx, SetupTimeout)
 	defer cancel()
 	api := tsapi.Client{BaseURL: apiURL}
-	token, err := api.Token(ctx, value)
+	token, err := api.Token(ctx, oauthSecret)
 	if err == nil {
 		err = api.DeleteDevice(ctx, token, deviceID)
 	}

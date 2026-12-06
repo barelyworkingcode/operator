@@ -40,17 +40,8 @@ func TestJourneyTopic(t *testing.T) {
 			op1.Op(t, "topic", "done", topic.ID)
 		}
 	})
-	ok := func(t *testing.T, what string, r fx.Result) {
-		t.Helper()
-		if r.Exit != 0 {
-			t.Fatalf("%s: exit %d: %s%s", what, r.Exit, r.Stdout, r.Stderr)
-		}
-	}
-
 	t.Run("1 topic new", func(t *testing.T) {
-		r := op1.Op(t, "topic", "new", fx.Name(t, "jtopic"), "--json")
-		ok(t, "topic new", r)
-		r.JSON(t, &topic)
+		r := op1.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "jtopic"), "--json")
 		if topic.ID == "" || topic.Lead == "" {
 			t.Fatalf("no id or lead: %s", r.Stdout)
 		}
@@ -63,32 +54,30 @@ func TestJourneyTopic(t *testing.T) {
 				dest = op2.Name
 			}
 			dir := t.TempDir()
-			ok(t, "start "+dest, op1.AsWorker(t, topic.Lead, "start", dest, "claude", "--topic", topic.ID, "--dir", dir, "--name", w.name))
+			op1.MustAsWorker(t, topic.Lead, "start", dest, "claude", "--topic", topic.ID, "--dir", dir, "--name", w.name)
 			workers = append(workers, w)
 		}
 	})
 	t.Run("3 the PM says hello to each", func(t *testing.T) {
 		for _, w := range workers {
-			ok(t, "send "+w.name, op1.AsWorker(t, topic.Lead, "send", target(w), "hello"))
+			op1.MustAsWorker(t, topic.Lead, "send", target(w), "hello")
 		}
 	})
 	t.Run("4 the PM waits for each", func(t *testing.T) {
 		for _, w := range workers {
-			ok(t, "wait "+w.name, op1.AsWorker(t, topic.Lead, "wait", target(w), "--timeout", "60s"))
+			op1.MustAsWorker(t, topic.Lead, "wait", target(w), "--timeout", "60s")
 		}
 	})
 	t.Run("5 members and audit list the workers", func(t *testing.T) {
 		// A PM holds no topic binding (it has LeadOf, not Topic), so members runs as a bound worker.
-		r := op1.AsWorker(t, workers[0].name, "topic", "members", "--json")
-		ok(t, "topic members", r)
+		r := op1.MustAsWorker(t, workers[0].name, "topic", "members", "--json")
 		var doc struct {
 			Members []struct {
 				Target string `json:"target"`
 			} `json:"members"`
 		}
 		r.JSON(t, &doc)
-		a := op1.Op(t, "topic", "audit", topic.ID, "--json")
-		ok(t, "topic audit", a)
+		a := op1.MustOp(t, "topic", "audit", topic.ID, "--json")
 		// Members and audit are this node's: the op2 worker is checked bound in step 6 instead.
 		for _, w := range workers[:2] {
 			found := false
@@ -114,9 +103,9 @@ func TestJourneyTopic(t *testing.T) {
 		// The worker on op2 is bound to a topic whose store is on op1. Its `chief` is that topic's PM, not a chief on op2.
 		w := workers[2]
 		sent, asked, forwarded := fx.Name(t, "jmsg"), fx.Name(t, "jask"), fx.Name(t, "jfwd")
-		ok(t, "send chief", op2.AsWorker(t, w.name, "send", "chief", sent))
-		ok(t, "ask --to chief", op2.AsWorker(t, w.name, "ask", asked, "--to", "chief"))
-		ok(t, "ask forwarded", op2.AsWorker(t, w.name, "ask", forwarded))
+		op2.MustAsWorker(t, w.name, "send", "chief", sent)
+		op2.MustAsWorker(t, w.name, "ask", asked, "--to", "chief")
+		op2.MustAsWorker(t, w.name, "ask", forwarded)
 		fx.Eventually(t, 15*time.Second, func() bool {
 			p := op1.Op(t, "peek", topic.Lead, "-n", "200")
 			return strings.Contains(p.Stdout, sent) && strings.Contains(p.Stdout, asked) && strings.Contains(p.Stdout, forwarded)
@@ -129,24 +118,13 @@ func TestJourneyTopic(t *testing.T) {
 		if row, _ := op2.Ps(t, workers[2].name); row.Name == "" {
 			t.Fatalf("%s is not on op2", workers[2].name)
 		}
-		ok(t, "topic done", op1.Op(t, "topic", "done", topic.ID))
-		s := op1.Op(t, "topic", "show", topic.ID, "--json")
-		ok(t, "topic show", s)
-		s.JSON(t, &topic)
+		op1.MustOp(t, "topic", "done", topic.ID)
+		op1.MustOpJSON(t, &topic, "topic", "show", topic.ID, "--json")
 		if topic.Status != "done" {
 			t.Fatalf("status %q, want done", topic.Status)
 		}
 		for _, node := range []*fx.Node{op1, op2} {
-			r := node.Op(t, "ps", "local", "--json")
-			ok(t, "ps", r)
-			var doc struct {
-				Sessions []struct {
-					Name  string `json:"name"`
-					Topic string `json:"topic"`
-				} `json:"sessions"`
-			}
-			r.JSON(t, &doc)
-			for _, s := range doc.Sessions {
+			for _, s := range node.PsRows(t, "local") {
 				for _, w := range workers {
 					if w.node == node && s.Name == w.name && s.Topic != "" {
 						t.Errorf("%s is still bound to %s", w.name, s.Topic)

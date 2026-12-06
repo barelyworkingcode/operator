@@ -24,12 +24,8 @@ type hostDoc struct {
 
 func showHost(t *testing.T, n *fx.Node, name string) hostDoc {
 	t.Helper()
-	r := n.Op(t, "container", "show", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("container show: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d hostDoc
-	r.JSON(t, &d)
+	n.MustOpJSON(t, &d, "container", "show", name, "--json")
 	return d
 }
 
@@ -37,7 +33,7 @@ func showHost(t *testing.T, n *fx.Node, name string) hostDoc {
 var testContainerAddOKGolden string
 
 func TestContainerAddOK(t *testing.T) {
-	// Not parallel: op writes hosts.json with no lock, so two host adds at once lose one.
+	// Not parallel: modifies the shared node's hosts.json.
 	name := fx.Load(t).Host(t)
 	d := showHost(t, fx.Load(t).Node(0), name)
 	if d.Name != name || d.Kind != "container" || d.State != "stopped" {

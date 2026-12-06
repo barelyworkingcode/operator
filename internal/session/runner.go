@@ -118,6 +118,7 @@ type proc struct {
 	// mu is the session's lock: stdin writes, receipts and turn handling never interleave.
 	mu          sync.Mutex
 	inTurn      bool
+	pendingEcho []byte // staged EchoUser line awaiting stdin.Write; flushed once by handle or deliverOne
 	stopReason  string
 	stoppedIdle bool               // Stop arrived while no turn was open
 	held        bool               // Hold wrote attached: the harness takes no message and the pump moves no state

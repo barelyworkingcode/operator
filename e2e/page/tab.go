@@ -3,6 +3,7 @@ package page
 import (
 	"encoding/base64"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -215,9 +216,12 @@ func (b *Tab) Requests(t testing.TB) []string {
 	return urls
 }
 
-// Shot saves a PNG under /t/page-artifacts/<test>/<name>.png in the box.
+// Shot saves a PNG under /t/page-artifacts/<test>/<name>.png in the box when OPTEST_SHOTS=1.
 func (b *Tab) Shot(t testing.TB, name string) {
 	t.Helper()
+	if os.Getenv("OPTEST_SHOTS") != "1" {
+		return
+	}
 	b.cmd(t, map[string]any{"cmd": "shot", "name": name})
 }
 
@@ -225,6 +229,48 @@ func (b *Tab) Shot(t testing.TB, name string) {
 func (b *Tab) WaitGone(t testing.TB, sel string) {
 	t.Helper()
 	b.Wait(t, "(s) => !document.querySelector(s)", sel)
+}
+
+// JS encodes v as a JSON literal for embedding in a JS expression.
+func JS(v any) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
+
+// SetStorage sets localStorage[key] = val in the tab.
+func (b *Tab) SetStorage(t testing.TB, key, val string) {
+	t.Helper()
+	b.Eval(t, "(localStorage.setItem("+JS(key)+", "+JS(val)+"), true)", new(bool))
+}
+
+// OpenPane sets op-page-open to [id], reloads, taps the card head on the phone, waits for the
+// pane's .mark element, and returns the pane CSS selector.
+func (b *Tab) OpenPane(t testing.TB, id string) string {
+	t.Helper()
+	b.OpenPanes(t, id)
+	pane := `.pane[data-sid="` + id + `"]`
+	if b.view.Touch {
+		b.Tap(t, `.card[data-sid="`+id+`"] .chead`)
+		pane = ".pane"
+	}
+	b.WaitSel(t, pane+" .mark")
+	return pane
+}
+
+// OpenPanes saves ids as op-page-open in localStorage, reloads, waits for each pane (tablet) or
+// card (phone), and waits until layout settles.
+func (b *Tab) OpenPanes(t testing.TB, ids ...string) {
+	t.Helper()
+	b.SetStorage(t, "op-page-open", JS(ids))
+	b.Reload(t)
+	sel := ".pane"
+	if b.view.Touch {
+		sel = ".card"
+	}
+	for _, id := range ids {
+		b.WaitSel(t, sel+`[data-sid="`+id+`"]`)
+	}
+	b.Settled(t)
 }
 
 // Close ends the tab's browser context now. A test that reopens the page several times closes the old tab first: each context is a

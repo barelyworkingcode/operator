@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -136,7 +137,7 @@ func (m *Manager) closeTopic(ctx context.Context, id, reason string, force bool)
 		}
 	}
 
-	left := m.stopTopicMembers(ctx, cur)
+	left := m.stopTopicMembers(ctx, cur, remotePending)
 	for _, target := range left {
 		warning := "could not stop " + target
 		warnings = append(warnings, warning)
@@ -161,7 +162,8 @@ func (m *Manager) closeTopic(ctx context.Context, id, reason string, force bool)
 
 // stopTopicMembers stops the workers bound to rec, those a coordinator listed on other nodes, then its PM. It
 // returns the targets it could not stop. A session that already ended, or is gone, counts as stopped.
-func (m *Manager) stopTopicMembers(ctx context.Context, rec topic.Record) []string {
+// Hosts in skipHosts were already unreachable during container reap and are recorded in pending_reap.
+func (m *Manager) stopTopicMembers(ctx context.Context, rec topic.Record, skipHosts []string) []string {
 	var left []string
 	by := askerOf(ctx)
 	if recs, err := m.List(); err == nil {
@@ -180,6 +182,9 @@ func (m *Manager) stopTopicMembers(ctx context.Context, rec topic.Record) []stri
 	node := m.nodeName() + "/"
 	for _, part := range rec.Participants {
 		if strings.HasPrefix(part.Session, node) {
+			continue
+		}
+		if host, _, ok := strings.Cut(part.Session, "/"); ok && slices.Contains(skipHosts, host) {
 			continue
 		}
 		if !m.stopRemoteMember(ctx, rec.ID, part.Session) {
@@ -217,6 +222,9 @@ func (m *Manager) stopRemoteMember(ctx context.Context, id, target string) bool 
 
 // coordinatorOf is the node that coordinates a topic: a topic.bind or topic.stop comes from it, read from the proved caller.
 func coordinatorOf(c protocol.Caller) (string, error) {
+	if c.HostNode() && c.Session == "" && c.Device != "" {
+		return strings.TrimPrefix(c.Device, "op-"), nil
+	}
 	if !c.Remote() || c.Node == "" ||
 		!c.Privileged() {
 		return "", &protocol.Error{Code: protocol.CodeForbidden, Message: "only the node that coordinates this topic may do this"}

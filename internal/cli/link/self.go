@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"runtime"
+	"time"
 
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/client"
@@ -11,6 +14,7 @@ import (
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/node"
 	"barelyworkingcode/operator/internal/session"
+	"barelyworkingcode/operator/internal/state"
 	"barelyworkingcode/operator/internal/transport"
 )
 
@@ -42,36 +46,62 @@ func ConnectSelf(deps base.Deps, trace, session string) (*client.Conn, error) {
 	return conn, nil
 }
 
+// DialLocal connects to an already-running local node without starting a daemon.
+func DialLocal(ctx context.Context, deps base.Deps, trace string) (*client.Conn, error) {
+	sess, err := SessionEnv(deps)
+	if err != nil {
+		return nil, err
+	}
+	return client.ConnectAs(ctx, localDialTransport{stateDir: deps.StateDir}, trace, sess)
+}
+
 // ProbeLocal dials an already-running local node and completes hello without starting a daemon.
 func ProbeLocal(ctx context.Context, deps base.Deps, trace string) (*client.Conn, bool) {
 	if deps.StateDir == "" {
 		return nil, false
 	}
-	uconn, err := node.Dial(ctx, deps.StateDir)
-	if err != nil {
-		return nil, false
-	}
 	rawSessionEnv, _ := DepsEnv(deps, session.SessionEnv)
-	conn, err := client.ConnectAs(ctx, probeTransport{conn: uconn}, trace, rawSessionEnv)
+	conn, err := client.ConnectAs(ctx, localDialTransport{stateDir: deps.StateDir}, trace, rawSessionEnv)
 	if err != nil {
-		_ = uconn.Close()
 		return nil, false
 	}
 	return conn, true
 }
 
-type probeTransport struct{ conn io.ReadWriteCloser }
+// localDialTransport dials the local node socket without starting a daemon.
+type localDialTransport struct{ stateDir string }
 
-func (probeTransport) Kind() string { return hosts.KindLocal }
+func (localDialTransport) Kind() string { return hosts.KindLocal }
 
-func (probeTransport) Platform(context.Context) (transport.Platform, error) {
-	return transport.Platform{}, errors.New("probe transport does not support platform")
+func (localDialTransport) Platform(context.Context) (transport.Platform, error) {
+	return transport.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH}, nil
 }
 
-func (probeTransport) Install(context.Context, io.Reader, string) (transport.Installed, error) {
-	return transport.Installed{}, errors.New("probe transport does not support install")
+func (localDialTransport) Install(context.Context, io.Reader, string) (transport.Installed, error) {
+	return transport.Installed{}, errors.New("dial-only local transport installs nothing")
 }
 
-func (p probeTransport) Dial(context.Context) (io.ReadWriteCloser, error) {
-	return p.conn, nil
+func (d localDialTransport) Dial(ctx context.Context) (io.ReadWriteCloser, error) {
+	dir := d.stateDir
+	if dir == "" {
+		var err error
+		if dir, err = state.Dir(); err != nil {
+			return nil, err
+		}
+	}
+	c, err := node.Dial(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	return sockEnd{c}, nil
+}
+
+// sockEnd ends the way a pipe does: the node answers what it has read, then closes.
+type sockEnd struct{ *net.UnixConn }
+
+func (s sockEnd) Close() error {
+	_ = s.CloseWrite()
+	_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.Copy(io.Discard, s.UnixConn)
+	return s.UnixConn.Close()
 }

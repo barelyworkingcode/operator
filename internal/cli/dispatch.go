@@ -103,46 +103,31 @@ func opName(verbs []base.Verb, args []string) string {
 
 // listing prints the children of the deepest command given without a sub-verb.
 func listing(deps base.Deps, trace string, verbs []base.Verb, args []string) string {
-	if !needsListing(verbs, args) {
+	if len(args) == 0 {
+		scoped, _ := scopeVerbs(deps, trace, verbs)
+		return verbListText(scoped)
+	}
+	if _, ok := findSubList(verbs, args); !ok {
 		return ""
 	}
-	return listingOf(scopeVerbs(deps, trace, verbs), args)
-}
-
-func needsListing(verbs []base.Verb, args []string) bool {
-	if len(args) == 0 {
-		return true
-	}
-	for _, v := range verbs {
-		if v.Name != args[0] {
-			continue
-		}
-		if len(args) == 1 && len(v.Subs) > 0 {
-			return true
-		}
-		if len(args) > 1 && len(v.Subs) > 0 {
-			return needsListing(v.Subs, args[1:])
-		}
-	}
-	return false
-}
-
-func listingOf(verbs []base.Verb, args []string) string {
-	if len(args) == 0 {
-		return verbListText(verbs)
-	}
-	for _, v := range verbs {
-		if v.Name != args[0] {
-			continue
-		}
-		if len(args) == 1 && len(v.Subs) > 0 {
-			return subListText(v)
-		}
-		if len(args) > 1 && len(v.Subs) > 0 {
-			return listingOf(v.Subs, args[1:])
-		}
+	scoped, _ := scopeVerbs(deps, trace, verbs)
+	if v, ok := findSubList(scoped, args); ok {
+		return subListText(v)
 	}
 	return ""
+}
+
+func findSubList(verbs []base.Verb, args []string) (base.Verb, bool) {
+	for _, v := range verbs {
+		if v.Name != args[0] || len(v.Subs) == 0 {
+			continue
+		}
+		if len(args) == 1 {
+			return v, true
+		}
+		return findSubList(v.Subs, args[1:])
+	}
+	return base.Verb{}, false
 }
 
 // Appending to the encoded bytes keeps the document's field order.

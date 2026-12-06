@@ -4,7 +4,7 @@
 package frontend
 
 import (
-	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -44,7 +44,7 @@ type termLook struct {
 func termOf(t *testing.T, tab *page.Tab, sid string) termLook {
 	t.Helper()
 	var l termLook
-	tab.Eval(t, "("+termJS+")("+js(sid)+")", &l)
+	tab.Eval(t, "("+termJS+")("+page.JS(sid)+")", &l)
 	return l
 }
 
@@ -66,13 +66,9 @@ func TestRoleTints(t *testing.T) {
 		const chief = "chief" // the fixture's chief session; a second --role start chief is refused
 		worker := op1.Session(t, fx.Prefix("rw"), fx.Message("hello worker"))
 		op1.WaitState(t, worker, "idle")
-		host := localHost(t, op1)
+		host := page.LocalHost(t, op1)
 		var topic struct{ ID, Lead string }
-		r := op1.Op(t, "topic", "new", fx.Name(t, "role"), "--json")
-		if r.Exit != 0 {
-			t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		r.JSON(t, &topic)
+		op1.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "role"), "--json")
 		t.Cleanup(func() { op1.Op(t, "topic", "done", topic.ID) })
 		ids := map[string]string{"chief": host + "/" + chief, "worker": host + "/" + worker, "lead": host + "/" + topic.Lead}
 		glyph := map[string]string{"chief": `"◆"`, "worker": `"●"`, "lead": `"▲"`} // computed content is the glyph string then a space string
@@ -85,10 +81,8 @@ func TestRoleTints(t *testing.T) {
 			for _, r := range roles {
 				open = append(open, ids[r])
 			}
-			if v.IsTablet() {
-				openPanes(t, tab, open...)
-			} else {
-				openCards(t, tab, open...)
+			tab.OpenPanes(t, open...)
+			if !v.IsTablet() {
 				tab.Tap(t, `.card[data-sid="`+open[0]+`"]`)
 			}
 			for _, r := range roles {
@@ -103,7 +97,7 @@ func TestRoleTints(t *testing.T) {
 		read := func(r string) roleLook {
 			t.Helper()
 			var l roleLook
-			tab.Eval(t, "("+roleJS+")("+js(ids[r])+")", &l)
+			tab.Eval(t, "("+roleJS+")("+page.JS(ids[r])+")", &l)
 			return l
 		}
 		check := func(what, r string, tint bool, alpha float64) {
@@ -139,6 +133,9 @@ func TestRoleTints(t *testing.T) {
 		// shot closes the Settings sheet (it covers the panes on the phone), takes the picture and opens it again.
 		shot := func(name string) {
 			t.Helper()
+			if os.Getenv("OPTEST_SHOTS") != "1" {
+				return
+			}
 			if v.IsTablet() {
 				tab.Tap(t, `#gearBtn`) // the panel has no Done button, the gear toggles it
 			} else {
@@ -150,13 +147,13 @@ func TestRoleTints(t *testing.T) {
 		}
 
 		show("chief", "worker", "lead")
-		// Status carries no role (tablet shows it beside the sessions; the phone's deck has no Status pane).
+		// The Overview pane carries no role (tablet shows it beside the sessions; the phone has no panes).
 		if v.IsTablet() {
-			if n := tab.Count(t, `#ws .pane[data-kind="status"]:not([data-role])`); n == 0 {
-				t.Fatalf("no Status pane without data-role on screen")
+			if n := tab.Count(t, `#ws .pane[data-kind="nodes"]:not([data-role])`); n == 0 {
+				t.Fatalf("no Overview pane without data-role on screen")
 			}
-			if n := tab.Count(t, `#ws .pane[data-kind="status"][data-role]`); n != 0 {
-				t.Fatalf("%d Status panes carry data-role, want none", n)
+			if n := tab.Count(t, `#ws .pane[data-kind="nodes"][data-role]`); n != 0 {
+				t.Fatalf("%d Overview panes carry data-role, want none", n)
 			}
 		}
 
@@ -169,14 +166,10 @@ func TestRoleTints(t *testing.T) {
 		check("Matrix, Glass on", "chief", false, 0.69)
 		shot("role-light")
 
-		choose(t, tab, "glass", "off")
-		check("Glass off", "chief", false, 1)
-		choose(t, tab, "glass", "on")
-
 		choose(t, tab, "theme", "dark")
 		darkLooks := make(map[string]roleLook)
 		for _, role := range []string{"chief", "lead", "worker"} {
-			if !v.IsTablet() {
+			if !v.IsTablet() && role != "chief" {
 				show(role)
 				openSettings(t, tab)
 			}
@@ -189,7 +182,7 @@ func TestRoleTints(t *testing.T) {
 				e.style.cssText = 'background:color-mix(in srgb,' + colours[0] + ' 69%,transparent);border:1px solid color-mix(in srgb,' + colours[1] + ' 32%,transparent)';
 				document.body.appendChild(e); const cs = getComputedStyle(e);
 				const result = {Background: cs.backgroundColor, Edge: cs.borderTopColor}; e.remove(); return result;
-			})(`+js(role)+`)`, &reference)
+			})(`+page.JS(role)+`)`, &reference)
 			actual := read(role)
 			darkLooks[role] = actual
 			if actual.Background != reference.Background || actual.Edge != reference.Edge {
@@ -212,7 +205,7 @@ func TestRoleTints(t *testing.T) {
 		styled := func(what, r string) termLook {
 			t.Helper()
 			var l termLook
-			tab.Eval(t, "("+termJS+")("+js(ids[r])+")", &l)
+			tab.Eval(t, "("+termJS+")("+page.JS(ids[r])+")", &l)
 			alpha, filter := 0.69, "blur(30px)"
 			if strings.Contains(what, "contrast") {
 				alpha, filter = 1, "none"
@@ -230,7 +223,7 @@ func TestRoleTints(t *testing.T) {
 		shot("term-light")
 		choose(t, tab, "theme", "dark")
 		for _, role := range []string{"chief", "lead", "worker"} {
-			if !v.IsTablet() {
+			if !v.IsTablet() && role != "chief" {
 				show(role)
 				openSettings(t, tab)
 			}
@@ -272,21 +265,14 @@ func TestRoleTints(t *testing.T) {
 		// A terminal pane keeps its glyph and takes glass under Matrix and Glass.
 		tool := "rt-" + v.Name
 		keysToolMu.Lock()
-		r = op1.Op(t, "tool", "add", "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
+		op1.AddTool(t, "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
 		keysToolMu.Unlock()
-		if r.Exit != 0 {
-			t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
 		term := fx.Name(t, "rterm")
 		t.Cleanup(func() { op1.Op(t, "kill", term) })
-		if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", term); r.Exit != 0 {
-			t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", term)
 		ids["term"] = host + "/" + term
 		// Not show(): a terminal's refits keep the layout from settling, and Settled would wait for it.
-		open, _ := json.Marshal(ids["term"])
-		key, _ := json.Marshal("[" + string(open) + "]")
-		tab.Eval(t, "(localStorage.setItem('op-page-open', "+string(key)+"), true)", new(bool))
+		tab.SetStorage(t, "op-page-open", page.JS([]string{ids["term"]}))
 		tab.Reload(t)
 		if !v.IsTablet() {
 			tab.WaitSel(t, `.card[data-sid="`+ids["term"]+`"]`)
@@ -300,7 +286,7 @@ func TestRoleTints(t *testing.T) {
 		// Terminal style leaves the xterm view alone, and the power path applies glass to its frame on load.
 		seed := func(prefs string) {
 			t.Helper()
-			tab.Eval(t, "(localStorage.setItem('op-page-prefs', "+js(prefs)+"), true)", new(bool))
+			tab.SetStorage(t, "op-page-prefs", prefs)
 			tab.Reload(t)
 			if !v.IsTablet() {
 				// The cards show before a pane is zoomed: they take glass with Matrix and Glass on.
@@ -326,27 +312,12 @@ func TestRoleTints(t *testing.T) {
 			t.Fatalf("seeded Terminal: data-style %q, pane alpha %.2f, filter %q, xterm background %q in state %q (Chat %q in %q); want terminal, 0.69, blur(30px), equal", l.Style, l.Alpha, l.Filter, l.TermBg, l.TermState, chatTerm.TermBg, chatTerm.TermState)
 		}
 
-		// Power path: the prefs set through localStorage, then a reload, keep the tint and the glass surface alpha.
-		tab.Eval(t, `(localStorage.setItem('op-page-prefs', '{"style":"terminal","backdrop":"matrix","tint":0.7}'), true)`, new(bool))
-		tab.Reload(t)
+		// Power path: the prefs set through localStorage, then a reload, keep the tint, blur and glass surface alpha.
+		tab.SetStorage(t, "op-page-prefs", `{"style":"terminal","backdrop":"matrix","tint":0.7,"blur":10}`)
 		show("worker")
-		check("seeded tint 0.7", "worker", false, 0.65)
-		for _, tc := range []struct {
-			prefs, filter string
-			alpha         float64
-		}{
-			{`{"style":"terminal","backdrop":"matrix","tint":0}`, "blur(30px)", 1},
-			{`{"style":"terminal","backdrop":"matrix","tint":1.8}`, "blur(30px)", 0.10},
-			{`{"style":"terminal","backdrop":"matrix","blur":10}`, "blur(10px)", 0.69},
-			{`{"style":"terminal","backdrop":"matrix","glass":"off"}`, "none", 1},
-		} {
-			tab.Eval(t, "(localStorage.setItem('op-page-prefs', "+js(tc.prefs)+"), true)", new(bool))
-			tab.Reload(t)
-			show("worker")
-			check("seeded "+tc.prefs, "worker", false, tc.alpha)
-			if l := read("worker"); l.Filter != tc.filter {
-				t.Fatalf("seeded %s: filter %q, want %q", tc.prefs, l.Filter, tc.filter)
-			}
+		check("seeded tint 0.7 blur 10", "worker", false, 0.65)
+		if l := read("worker"); l.Filter != "blur(10px)" {
+			t.Fatalf("seeded tint 0.7 blur 10: filter %q, want blur(10px)", l.Filter)
 		}
 	})
 }

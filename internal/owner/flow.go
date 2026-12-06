@@ -70,6 +70,8 @@ type flow struct {
 	grant            LoginGrant // set before the flow ends logged_in
 	recoveryHash     string     // recover flows: the hash of the code the flow began with
 	bindGUID         string     // a shell's login flow: the session guid the node holds the login for
+	pair             *AppPair   // an app pairing flow: the device its key is issued to
+	device           string     // a peer login flow: the tailnet device its login is minted for
 	newRecovery      string     // the code login.wait hands over once; in memory only
 	userID           string
 	expires          time.Time
@@ -159,7 +161,7 @@ func (m *Store) ServeFlow(w http.ResponseWriter, r *http.Request) bool {
 // BeginFlow starts an enrolment, a login, a recovery or a release grant: a ceremony page the node's HTTPS address serves, or a
 // listener on 127.0.0.1 when the node has none (unless requireTailnet is set), until the flow ends. A recovery flow begins only with the right recovery code, which it never keeps.
 func (m *Store) BeginFlow(kind, recoveryCode, repo string, requireTailnet bool) (FlowInfo, error) {
-	return m.beginFlow(kind, recoveryCode, repo, requireTailnet, "")
+	return m.beginFlow(kind, recoveryCode, repo, requireTailnet, "", "", nil)
 }
 
 // BeginShellLogin starts a login for a terminal-adapter shell session. The tap records a login the node holds for
@@ -168,10 +170,10 @@ func (m *Store) BeginShellLogin(sessionGUID string) (FlowInfo, error) {
 	if sessionGUID == "" {
 		return FlowInfo{}, errors.New("a shell login needs the session's guid")
 	}
-	return m.beginFlow("login", "", "", true, sessionGUID)
+	return m.beginFlow("login", "", "", true, sessionGUID, "", nil)
 }
 
-func (m *Store) beginFlow(kind, recoveryCode, repo string, requireTailnet bool, bindGUID string) (FlowInfo, error) {
+func (m *Store) beginFlow(kind, recoveryCode, repo string, requireTailnet bool, bindGUID, device string, pair *AppPair) (FlowInfo, error) {
 	if kind != "enroll" && kind != "login" && kind != "recover" && kind != "release_grant" {
 		return FlowInfo{}, &protocol.Error{Code: protocol.CodeBadParams, Message: `login.begin params are {"kind":"enroll"}, {"kind":"login"}, {"kind":"recover","recovery_code":"…"} or {"kind":"release_grant"}`}
 	}
@@ -195,7 +197,7 @@ func (m *Store) beginFlow(kind, recoveryCode, repo string, requireTailnet bool, 
 		}
 	}
 	f := &flow{kind: kind, repo: resolvedRepo, id: randString(8), code: newCode(), userID: randString(16), done: make(chan struct{}), state: FlowOpen, recoveryHash: recoveryHash,
-		bindGUID: bindGUID, expires: m.clock().Add(flowTTL)}
+		bindGUID: bindGUID, device: device, pair: pair, expires: m.clock().Add(flowTTL)}
 	if rpID, origin, ok := m.sharedBase(kind); ok {
 		f.rpID, f.origin = rpID, origin
 		f.handler = m.flowHandler(f, strings.TrimPrefix(origin, "https://"))
@@ -214,7 +216,16 @@ func (m *Store) beginFlow(kind, recoveryCode, repo string, requireTailnet bool, 
 		f.srv = &http.Server{Handler: m.flowHandler(f, host), ReadHeaderTimeout: 10 * time.Second}
 		go f.srv.Serve(ln)
 	}
-	go m.expireFlow(f)
+	expiryDone := f.done
+	if pair != nil {
+		expiryDone = nil // an uncollected pairing lives to its expiry, then is dropped
+	}
+	go m.afterExpiry(f.expires, expiryDone, nil, func() {
+		m.endFlow(f, FlowExpired, "the code expired")
+		if pair != nil {
+			m.dropFlow(f.id)
+		}
+	})
 
 	m.login.mu.Lock()
 	if m.login.flows == nil {
@@ -223,23 +234,6 @@ func (m *Store) beginFlow(kind, recoveryCode, repo string, requireTailnet bool, 
 	m.login.flows[f.id] = f
 	m.login.mu.Unlock()
 	return FlowInfo{Flow: f.id, Code: f.code, URL: f.origin + "/login/" + f.code, ExpiresAt: f.expires.UTC().Format(time.RFC3339)}, nil
-}
-
-// expireFlow ends the flow once the manager's clock passes its expiry. It reads the clock, not a timer.
-func (m *Store) expireFlow(f *flow) {
-	tick := time.NewTicker(250 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-f.done:
-			return
-		case <-tick.C:
-			if !m.clock().Before(f.expires) {
-				m.endFlow(f, FlowExpired, "the code expired")
-				return
-			}
-		}
-	}
 }
 
 func (m *Store) flow(id string) (*flow, error) {
@@ -330,4 +324,22 @@ func (m *Store) endFlow(f *flow, state, msg string) {
 	}
 	_ = m.logger.Log(telemetry.Entry{Time: m.clock(), Level: "info", Msg: "login flow ended: " + state,
 		Op: "authz.login", Status: state, Trace: telemetry.NewTrace()})
+}
+
+// BeginPeerLogin starts a login whose token is bound to the tailnet device that asked. It runs on the page's HTTPS
+// address when the node serves a passkey ceremony there, else on the localhost listener.
+func (m *Store) BeginPeerLogin(device string) (FlowInfo, error) {
+	if device == "" {
+		return FlowInfo{}, errors.New("a peer login needs the device it is minted for")
+	}
+	return m.beginFlow("login", "", "", false, "", device, nil)
+}
+
+// WaitPeerFlow is WaitFlow for a flow bound to device; any other flow is not found.
+func (m *Store) WaitPeerFlow(ctx context.Context, id, device string) (FlowStatus, error) {
+	f, err := m.flow(id)
+	if err != nil || device == "" || f.device != device {
+		return FlowStatus{}, &protocol.Error{Code: protocol.CodeNotFound, Message: "no login flow " + id}
+	}
+	return m.WaitFlow(ctx, id)
 }

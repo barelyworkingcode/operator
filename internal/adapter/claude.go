@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -66,8 +65,7 @@ func (claude) Command(l Launch) (argv, env []string) {
 	if l.TokenFD != 0 {
 		env = append(env, "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR="+strconv.Itoa(l.TokenFD))
 	}
-	env = append(env, l.ConfigEnv...)
-	return argv, append(env, l.SecretEnv...)
+	return argv, joinEnv(env, l.ConfigEnv, l.SecretEnv)
 }
 
 // claudeLocal points the session at the lab endpoint. Every ANTHROPIC_* value of the node is dropped, so a
@@ -89,20 +87,10 @@ func claudeLocal(argv, env []string, c *testllm.Config) ([]string, []string) {
 }
 
 // HasConversation looks for <config dir>/projects/<folder>/<id>.jsonl in any project folder.
-func (claude) HasConversation(env []string, id string) bool {
-	var dir, home string
-	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "CLAUDE_CONFIG_DIR="); ok {
-			dir = v
-		} else if v, ok := strings.CutPrefix(kv, "HOME="); ok {
-			home = v
-		}
-	}
+func (c claude) HasConversation(env []string, id string) bool {
+	dir, _ := envValue(env, "CLAUDE_CONFIG_DIR")
 	if dir == "" {
-		if home == "" {
-			home, _ = os.UserHomeDir()
-		}
-		dir = filepath.Join(home, ".claude")
+		dir = c.Home(env)
 	}
 	found, _ := filepath.Glob(filepath.Join(dir, "projects", "*", id+".jsonl"))
 	return len(found) > 0
@@ -111,34 +99,6 @@ func (claude) HasConversation(env []string, id string) bool {
 // claudeEnv drops the CLAUDE* variables except CLAUDE_CONFIG_DIR, so a session started from
 // inside a Claude session does not take its parent's identity.
 func claudeEnv(env []string) []string { return dropEnv(env, "CLAUDE", "CLAUDE_CONFIG_DIR") }
-
-// dropEnv removes the variables whose name starts with prefix, except keep.
-func dropEnv(env []string, prefix, keep string) []string {
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		key, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(key, prefix) && key != keep {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
-}
-
-type userLine struct {
-	Type    string      `json:"type"`
-	Message userMessage `json:"message"`
-}
-
-type userMessage struct {
-	Role    string      `json:"role"`
-	Content []textBlock `json:"content"`
-}
-
-type textBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
 
 func (claude) SlashCommands() []SlashCommand {
 	return []SlashCommand{
@@ -177,11 +137,14 @@ func (claude) Interrupt() [][]byte {
 }
 
 func (claude) Message(text string) []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(userLine{Type: "user", Message: userMessage{Role: "user", Content: []textBlock{{Type: "text", Text: text}}}})
-	return buf.Bytes()
+	b, _ := marshal(map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": []map[string]string{{"type": "text", "text": text}},
+		},
+	})
+	return b
 }
 
 type outLine struct {
@@ -284,7 +247,8 @@ func (claude) Parse(line []byte) Record {
 			u = Usage{}
 		}
 		aborted := l.abortedTurn()
-		rec := Record{Kind: KindTurnEnd, Reply: l.Result, IsError: l.IsError && !aborted, Interrupted: aborted, Usage: u, Context: claudeContext(l.Usage, l.ModelUsage), Cache: claudeCache(l.Usage)}
+		ctx, cache := claudeMetrics(l.Usage, l.ModelUsage)
+		rec := Record{Kind: KindTurnEnd, Reply: l.Result, IsError: l.IsError && !aborted, Interrupted: aborted, Usage: u, Context: ctx, Cache: cache}
 		if l.IsError && !aborted {
 			rec.UnknownModel = unknownModelOf(l.Result)
 		}
@@ -324,24 +288,37 @@ func (claude) Parse(line []byte) Record {
 	return Record{Kind: KindOther}
 }
 
-// claudeContext reads the fill from the last call of the turn: the last "message" entry of
-// usage.iterations. The result's own usage sums every call and modelUsage sums the process, so
-// neither is the fill. Each part is decoded alone: one op cannot read gives the zero value for it.
-func claudeContext(usage, modelUsage json.RawMessage) Context {
+// claudeMetrics reads the fill and prompt cache activity from the last "message" entry of
+// usage.iterations, plus the per-model context windows from modelUsage. Each part is decoded
+// alone: one op cannot read gives the zero value for it. A write split across tiers counts as "5m".
+func claudeMetrics(usage, modelUsage json.RawMessage) (Context, Cache) {
 	var c Context
+	var cache Cache
 	var u struct {
 		Iterations []struct {
 			Type string `json:"type"`
 			Usage
+			CacheCreation struct {
+				M5 int `json:"ephemeral_5m_input_tokens"`
+				H1 int `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
 		} `json:"iterations"`
 	}
 	if json.Unmarshal(usage, &u) == nil {
 		for i := len(u.Iterations) - 1; i >= 0; i-- {
 			it := u.Iterations[i]
-			if it.Type == "" || it.Type == "message" {
-				c.Used = it.InputTokens + it.CacheReadInputTokens + it.CacheCreationInputTokens
-				break
+			if it.Type != "" && it.Type != "message" {
+				continue
 			}
+			c.Used = it.InputTokens + it.CacheReadInputTokens + it.CacheCreationInputTokens
+			cache.Touched = it.CacheReadInputTokens+it.CacheCreationInputTokens > 0
+			switch {
+			case it.CacheCreation.M5 > 0:
+				cache.Tier = "5m"
+			case it.CacheCreation.H1 > 0:
+				cache.Tier = "1h"
+			}
+			break
 		}
 	}
 	var mu map[string]struct {
@@ -357,45 +334,11 @@ func claudeContext(usage, modelUsage json.RawMessage) Context {
 			}
 		}
 	}
-	return c
+	return c, cache
 }
 
 func (claude) Caps() Capabilities {
 	return Capabilities{RawSlash: true, ReportsCache: true, EffortLevels: claudeEffortLevels, LaunchEffort: claude{}.LaunchEffort}
-}
-
-// claudeCache reads what the last main-thread call did to the cache. The result's own usage sums
-// the turn, sub-agent calls included, so only the last "message" entry of usage.iterations names the tier.
-// A write split across both tiers counts as "5m", the shorter lifetime.
-func claudeCache(usage json.RawMessage) Cache {
-	var u struct {
-		Iterations []struct {
-			Type string `json:"type"`
-			Usage
-			CacheCreation struct {
-				M5 int `json:"ephemeral_5m_input_tokens"`
-				H1 int `json:"ephemeral_1h_input_tokens"`
-			} `json:"cache_creation"`
-		} `json:"iterations"`
-	}
-	if json.Unmarshal(usage, &u) != nil {
-		return Cache{}
-	}
-	for i := len(u.Iterations) - 1; i >= 0; i-- {
-		it := u.Iterations[i]
-		if it.Type != "" && it.Type != "message" {
-			continue
-		}
-		c := Cache{Touched: it.CacheReadInputTokens+it.CacheCreationInputTokens > 0}
-		switch {
-		case it.CacheCreation.M5 > 0:
-			c.Tier = "5m"
-		case it.CacheCreation.H1 > 0:
-			c.Tier = "1h"
-		}
-		return c
-	}
-	return Cache{}
 }
 
 // syntheticModel is the model name claude gives a message it wrote itself, such as an API error.

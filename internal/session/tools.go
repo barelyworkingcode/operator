@@ -273,29 +273,24 @@ func (m *Manager) toolConfigDefault(_ context.Context, req serve.Request) (any, 
 	return m.toolConfigChange(req, false)
 }
 
-func (m *Manager) projectConfigPut(req serve.Request, state string, p ToolConfigPutParams) (any, error) {
-	if err := project.ValidName(p.Project); err != nil {
+func (m *Manager) editProjectConfig(req serve.Request, state, projName, tool, method string, mutate func(*project.Project, *ToolConfigResult) error) (any, error) {
+	if err := project.ValidName(projName); err != nil {
 		return nil, badParams("invalid project name: %v", err)
-	}
-	if err := p.Config.Validate(); err != nil {
-		return nil, badParams("%v", err)
 	}
 	pf, err := project.Load(state)
 	if err != nil {
 		return nil, projectErr(err)
 	}
-	proj, ok := pf.Find(p.Project)
+	proj, ok := pf.Find(projName)
 	if !ok {
-		return nil, &protocol.Error{Code: protocol.CodeNotFound, Message: fmt.Sprintf("no project %q on this node", p.Project), Hint: "run: op project ls"}
+		return nil, &protocol.Error{Code: protocol.CodeNotFound, Message: fmt.Sprintf("no project %q on this node", projName), Hint: "run: op project ls"}
 	}
-	if proj.Tool != p.Tool {
-		return nil, badParams("project %q uses tool %q, not %q", proj.Name, proj.Tool, p.Tool)
+	if proj.Tool != tool {
+		return nil, badParams("project %q uses tool %q, not %q", proj.Name, proj.Tool, tool)
 	}
-	updated := false
-	if i := slices.IndexFunc(proj.Configs, func(c hosts.ToolConfig) bool { return c.Name == p.Config.Name }); i >= 0 {
-		proj.Configs[i], updated = p.Config, true
-	} else {
-		proj.Configs = append(proj.Configs, p.Config)
+	res := ToolConfigResult{Tool: tool, Project: projName}
+	if err := mutate(&proj, &res); err != nil {
+		return nil, err
 	}
 	via := m.viaChief(req)
 	if via {
@@ -306,47 +301,38 @@ func (m *Manager) projectConfigPut(req serve.Request, state string, p ToolConfig
 	if err != nil {
 		return nil, projectErr(err)
 	}
-	res := ToolConfigResult{Tool: p.Tool, Project: p.Project, Config: p.Config.Name, Updated: &updated}
 	if via {
-		res.Note = m.noted(req, "tool.config.put")
+		res.Note = m.noted(req, method)
 	}
 	return res, nil
 }
 
+func (m *Manager) projectConfigPut(req serve.Request, state string, p ToolConfigPutParams) (any, error) {
+	if err := p.Config.Validate(); err != nil {
+		return nil, badParams("%v", err)
+	}
+	return m.editProjectConfig(req, state, p.Project, p.Tool, "tool.config.put", func(proj *project.Project, res *ToolConfigResult) error {
+		updated := false
+		if i := slices.IndexFunc(proj.Configs, func(c hosts.ToolConfig) bool { return c.Name == p.Config.Name }); i >= 0 {
+			proj.Configs[i], updated = p.Config, true
+		} else {
+			proj.Configs = append(proj.Configs, p.Config)
+		}
+		res.Config, res.Updated = p.Config.Name, &updated
+		return nil
+	})
+}
+
 func (m *Manager) projectConfigRm(req serve.Request, state string, p ToolConfigParams) (any, error) {
-	if err := project.ValidName(p.Project); err != nil {
-		return nil, badParams("invalid project name: %v", err)
-	}
-	pf, err := project.Load(state)
-	if err != nil {
-		return nil, projectErr(err)
-	}
-	proj, ok := pf.Find(p.Project)
-	if !ok {
-		return nil, &protocol.Error{Code: protocol.CodeNotFound, Message: fmt.Sprintf("no project %q on this node", p.Project), Hint: "run: op project ls"}
-	}
-	if proj.Tool != p.Tool {
-		return nil, badParams("project %q uses tool %q, not %q", proj.Name, proj.Tool, p.Tool)
-	}
-	i := slices.IndexFunc(proj.Configs, func(c hosts.ToolConfig) bool { return c.Name == p.Config })
-	if i < 0 {
-		return nil, &protocol.Error{Code: protocol.CodeNotFound, Message: fmt.Sprintf("project %q has no configuration %s for tool %s", proj.Name, p.Config, p.Tool), Hint: "op project show " + proj.Name}
-	}
-	proj.Configs = append(proj.Configs[:i], proj.Configs[i+1:]...)
-	via := m.viaChief(req)
-	if via {
-		_, err = project.OverlayPut(proj, false)
-	} else {
-		_, err = project.Put(state, proj, false)
-	}
-	if err != nil {
-		return nil, projectErr(err)
-	}
-	res := ToolConfigResult{Tool: p.Tool, Project: p.Project, Removed: p.Config}
-	if via {
-		res.Note = m.noted(req, "tool.config.rm")
-	}
-	return res, nil
+	return m.editProjectConfig(req, state, p.Project, p.Tool, "tool.config.rm", func(proj *project.Project, res *ToolConfigResult) error {
+		i := slices.IndexFunc(proj.Configs, func(c hosts.ToolConfig) bool { return c.Name == p.Config })
+		if i < 0 {
+			return &protocol.Error{Code: protocol.CodeNotFound, Message: fmt.Sprintf("project %q has no configuration %s for tool %s", proj.Name, p.Config, p.Tool), Hint: "op project show " + proj.Name}
+		}
+		proj.Configs = append(proj.Configs[:i], proj.Configs[i+1:]...)
+		res.Removed = p.Config
+		return nil
+	})
 }
 
 func configNotFound(tool, config, node string) *protocol.Error {

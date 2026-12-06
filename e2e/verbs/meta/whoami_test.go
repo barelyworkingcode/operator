@@ -14,12 +14,8 @@ import (
 func TestWhoamiOK(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).Node(0)
-	r := n.Op(t, "whoami", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("exit %d: %s", r.Exit, r.Stderr)
-	}
 	var w map[string]any
-	r.JSON(t, &w)
+	r := n.MustOpJSON(t, &w, "whoami", "--json")
 	for _, key := range []string{"role", "session"} {
 		if _, ok := w[key]; !ok {
 			t.Fatalf("no %s in %s", key, r.Stdout)
@@ -32,9 +28,7 @@ func TestWhoamiOK(t *testing.T) {
 	}
 	// Inside a session the node names the caller from OP_TOKEN, even with OP_SESSION unset.
 	s := n.Session(t, fx.Message("standin sh OP_SESSION= "+fx.Bin("op")+" whoami --json"))
-	if r := n.Op(t, "wait", s, "--timeout", "30s"); r.Exit != 0 {
-		t.Fatalf("wait %s: exit %d: %s", s, r.Exit, r.Stderr)
-	}
+	n.MustOp(t, "wait", s, "--timeout", "30s")
 	p := n.Op(t, "peek", s, "-n", "20")
 	if p.Exit != 0 || !strings.Contains(p.Stdout, `"session":"`+s+`"`) || !regexp.MustCompile(`"guid":"[^"]+"`).MatchString(p.Stdout) {
 		t.Fatalf("whoami in session %s does not name it with a guid: peek exit %d: %s", s, p.Exit, p.Stdout)

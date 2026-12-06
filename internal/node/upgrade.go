@@ -52,19 +52,6 @@ const (
 	OutcomeFailed     = "failed"      // an upgrade whose new node did not report ready
 )
 
-// UpgradeParams are the description of a build a node swaps to: its size, hash, version, OS and arch.
-type UpgradeParams struct {
-	Size      int64  `json:"size"`
-	SHA256    string `json:"sha256"`
-	OpVersion string `json:"op_version"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	// ID is the id the caller names for the record upgrade.json will hold. A caller that does not
-	// get the "swapping" frame (a tailnet closes with the old node) polls node.upgrade_status for it.
-	// A node ignores one that is not 16 to 64 lowercase hex digits (an even number) and makes its own.
-	ID string `json:"id,omitempty"`
-}
-
 // UpgradePhase is a control frame of node.restart. ID is set on "swapping" only: it names the
 // record upgrade.json will hold, so the caller can tell this upgrade's outcome from an older one.
 type UpgradePhase struct {
@@ -164,66 +151,37 @@ func folderHint(dir string) string {
 	return "make " + dir + " writable for the account that runs this node, or replace op by hand: op node down, copy the new op, op node up"
 }
 
-// stageError is a failure of writeChecked with the hint the caller shows. A build that differs from
-// what was announced is a *mismatchError in Err.
-type stageError struct {
-	Hint string
-	Err  error
-}
-
-func (e *stageError) Error() string { return e.Err.Error() }
-
-func (e *stageError) protocol() *protocol.Error { return upgradeFailed(e.Hint, "%v", e.Err) }
-
-// mismatchError is a received build whose Field ("size" or "sha256") is not the announced one.
-type mismatchError struct {
-	Field, Got, Want string
-}
-
-func (e *mismatchError) Error() string {
-	if e.Field == "size" {
-		return fmt.Sprintf("the node received %s bytes and the caller sent %s", e.Got, e.Want)
-	}
-	return fmt.Sprintf("the %s of the received build is %s, not %s", e.Field, e.Got, e.Want)
-}
-
-// writeChecked writes the build p describes to path, which it first removes and creates exclusively: a
-// file or symlink planted there is never followed. fill supplies the bytes. The size, SHA-256 and the
-// build's own `version --json` must be the ones p names. phase hears "received" once the file is
-// whole and "checked" once it runs; it may be nil. On failure the file is left for the caller to remove.
-func writeChecked(ctx context.Context, path string, p UpgradeParams, fill func(io.Writer) (string, int64, error), phase func(string)) *stageError {
-	folder := folderHint(filepath.Dir(path))
+// downloadBuild removes path, writes the build from open to it exclusively, and checks size, SHA-256 and permissions.
+// On failure the file is left for the caller to remove.
+func downloadBuild(ctx context.Context, path string, row release.Row, open func(context.Context) (io.ReadCloser, error)) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return &stageError{folder, fmt.Errorf("cannot remove %s: %v", path, err)}
+		return fmt.Errorf("cannot remove %s: %w", path, err)
 	}
+	rc, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
 	if err != nil {
-		return &stageError{folder, fmt.Errorf("cannot write %s: %v", path, err)}
+		return fmt.Errorf("cannot write %s: %w", path, err)
 	}
-	sum, n, err := fill(f)
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(rc, row.Size+1))
 	if cerr := f.Close(); err == nil && cerr != nil {
 		err = fmt.Errorf("write %s: %w", path, cerr)
 	}
-	const again = "send the build again"
+	sum := hex.EncodeToString(h.Sum(nil))
 	switch {
 	case err != nil:
-		return &stageError{again, err}
-	case n != p.Size:
-		return &stageError{again, &mismatchError{"size", fmt.Sprint(n), fmt.Sprint(p.Size)}}
-	case sum != p.SHA256:
-		return &stageError{again, &mismatchError{"sha256", sum, p.SHA256}}
+		return err
+	case n != row.Size:
+		return fmt.Errorf("size %d, want %d", n, row.Size)
+	case sum != row.SHA256:
+		return fmt.Errorf("sha256 %s, want %s", sum, row.SHA256)
 	}
 	if err := os.Chmod(path, 0o755); err != nil {
-		return &stageError{folder, fmt.Errorf("cannot make %s executable: %v", path, err)}
-	}
-	if phase != nil {
-		phase("received")
-	}
-	if err := checkBuild(ctx, path, p); err != nil {
-		return &stageError{"pass a build of op for " + runtime.GOOS + "/" + runtime.GOARCH + " with the version you name", err}
-	}
-	if phase != nil {
-		phase("checked")
+		return fmt.Errorf("cannot make %s executable: %w", path, err)
 	}
 	return nil
 }
@@ -283,8 +241,8 @@ func NewUpgradeID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// checkBuild runs `op.new version --json`: its OS, arch and version must be the ones the caller named.
-func checkBuild(ctx context.Context, path string, p UpgradeParams) error {
+// checkBuild runs `op.new version --json`: its OS, arch and version must match this node and wantVersion.
+func checkBuild(ctx context.Context, path, wantVersion string) error {
 	vctx, cancel := context.WithTimeout(ctx, versionWait)
 	defer cancel()
 	out, err := exec.CommandContext(vctx, path, "version", "--json").Output()
@@ -298,8 +256,8 @@ func checkBuild(ctx context.Context, path string, p UpgradeParams) error {
 	switch {
 	case info.OS != runtime.GOOS || info.Arch != runtime.GOARCH:
 		return fmt.Errorf("the new build is for %s/%s and this node runs %s/%s", info.OS, info.Arch, runtime.GOOS, runtime.GOARCH)
-	case info.Version != p.OpVersion:
-		return fmt.Errorf("the new build is version %s, not the %s the caller named", info.Version, p.OpVersion)
+	case info.Version != wantVersion:
+		return fmt.Errorf("the new build is version %s, not the %s the caller named", info.Version, wantVersion)
 	}
 	return nil
 }
@@ -358,36 +316,22 @@ func (u *upgrader) handover(ctx context.Context, sw swap, ln net.Listener, endCo
 	}
 	stopBackstop()
 	if u.service {
-		rec.At = time.Now().UTC()
 		rec.Outcome = OutcomeUpgraded
-		if err := u.record(rec); err != nil {
-			u.log("error", rec, fmt.Errorf("the service restarts the node, but %w", err))
-		} else {
-			u.log("info", rec, nil)
-		}
+		u.finishRecord(rec, "the service restarts the node")
 		return nil, nil
 	}
 	pid, failure, tail := u.startAndWatch(ctx, sw)
-	rec.At = time.Now().UTC()
 	if failure == "" {
 		rec.Outcome = OutcomeUpgraded
-		if err := u.record(rec); err != nil {
-			u.log("error", rec, fmt.Errorf("the new node runs, but %w", err))
-		} else {
-			u.log("info", rec, nil)
-			if pid > 0 && sdNotify(fmt.Sprintf("MAINPID=%d\nREADY=1", pid)) {
-				time.Sleep(100 * time.Millisecond)
-			}
+		if u.finishRecord(rec, "the new node runs") && pid > 0 && sdNotify(fmt.Sprintf("MAINPID=%d\nREADY=1", pid)) {
+			time.Sleep(100 * time.Millisecond)
 		}
 		return nil, nil
 	}
 
 	if !sw.restart {
 		rec.Outcome, rec.Reason, rec.LogTail = OutcomeFailed, failure, tail
-		if err := u.record(rec); err != nil {
-			u.log("error", rec, err)
-		}
-		u.log("error", rec, errors.New(rec.Reason))
+		u.finishRecord(rec, "")
 		return nil, nil
 	}
 
@@ -403,13 +347,28 @@ func (u *upgrader) handover(ctx context.Context, sw swap, ln net.Listener, endCo
 		proc.Reap(pid)
 	}
 	// The record comes first: the new node is gone, and a caller that reaches this node again reads it.
-	if err := u.record(rec); err != nil {
-		u.log("error", rec, err)
-	}
-	u.log("error", rec, errors.New(rec.Reason))
+	u.finishRecord(rec, "")
 	ln, err = u.retake(ctx, suspended, reopenConns)
 	u.busy.Store(false)
 	return ln, err
+}
+
+func (u *upgrader) finishRecord(rec UpgradeRecord, wrapErr string) bool {
+	rec.At = time.Now().UTC()
+	err := u.record(rec)
+	if rec.Outcome == OutcomeUpgraded {
+		if err != nil {
+			u.log("error", rec, fmt.Errorf("%s, but %w", wrapErr, err))
+			return false
+		}
+		u.log("info", rec, nil)
+		return true
+	}
+	if err != nil {
+		u.log("error", rec, err)
+	}
+	u.log("error", rec, errors.New(rec.Reason))
+	return false
 }
 
 func (u *upgrader) record(rec UpgradeRecord) error {
@@ -567,19 +526,7 @@ func (u *upgrader) startAndWatch(ctx context.Context, sw swap) (pid int, reason 
 		return pid, "", nil
 	}
 
-	exited := make(chan struct{})
-	go func() {
-		t := time.NewTicker(250 * time.Millisecond)
-		defer t.Stop()
-		for !proc.Gone(pid) {
-			select {
-			case <-t.C:
-			case <-wctx.Done():
-				return
-			}
-		}
-		close(exited)
-	}()
+	exited := watchExit(wctx, pid, 250*time.Millisecond)
 	hello := make(chan error, 1)
 	go func() { hello <- u.checkHello(wctx, sw.to) }()
 
@@ -598,21 +545,15 @@ func (u *upgrader) startAndWatch(ctx context.Context, sw swap) (pid int, reason 
 
 // checkHello sends the old node's own hello to the new node. The new node must answer, with the version the upgrade named.
 func (u *upgrader) checkHello(ctx context.Context, want string) error {
-	conn, err := Dial(ctx, u.stateDir)
-	if err != nil {
-		return fmt.Errorf("the new node does not answer: %w", err)
-	}
-	defer conn.Close()
-	defer context.AfterFunc(ctx, func() { conn.Close() })()
-	ours, err := protocol.Current()
-	if err != nil {
-		return err
-	}
-	w, r := protocol.NewWriter(conn), protocol.NewReader(conn)
-	h := protocol.Hello{Version: ours, OpVersion: buildinfo.Version, Commit: buildinfo.Commit}
-	raw, err := exchange(w, r, "1", "hello", "", h)
+	var raw json.RawMessage
+	err := withHello(ctx, u.stateDir, "", protocol.Hello{}, func(_ *protocol.Writer, _ *protocol.Reader, r json.RawMessage) error {
+		raw = r
+		return nil
+	})
 	var perr *protocol.Error
 	switch {
+	case errors.Is(err, ErrNotRunning):
+		return fmt.Errorf("the new node does not answer: %w", err)
 	case errors.As(err, &perr):
 		return fmt.Errorf("the new node refused hello (%s): %s", perr.Code, perr.Message)
 	case err != nil:
@@ -797,24 +738,13 @@ func (s *SelfUpgrade) Stage(ctx context.Context, row release.Row, open func(cont
 	s.setStaged(nil, "", nil, "")
 	s.setDownloading(row.Version)
 	defer s.setDownloading("")
-	rc, err := open(ctx)
-	if err != nil {
+	if err := downloadBuild(ctx, newPath, row, open); err != nil {
+		_ = os.Remove(newPath)
 		return fmt.Errorf("release %s %s: %w", row.Platform, row.Version, err)
 	}
-	defer rc.Close()
-	p := UpgradeParams{Size: row.Size, SHA256: row.SHA256, OpVersion: row.Version, OS: runtime.GOOS, Arch: runtime.GOARCH}
-	fill := func(w io.Writer) (string, int64, error) {
-		h := sha256.New()
-		n, err := io.Copy(io.MultiWriter(w, h), io.LimitReader(rc, row.Size+1))
-		return hex.EncodeToString(h.Sum(nil)), n, err
-	}
-	if serr := writeChecked(ctx, newPath, p, fill, nil); serr != nil {
+	if err := checkBuild(ctx, newPath, row.Version); err != nil {
 		_ = os.Remove(newPath)
-		var m *mismatchError
-		if errors.As(serr.Err, &m) {
-			return fmt.Errorf("release %s %s: %s %s, want %s", row.Platform, row.Version, m.Field, m.Got, m.Want)
-		}
-		return fmt.Errorf("release %s %s: %w", row.Platform, row.Version, serr.Err)
+		return fmt.Errorf("release %s %s: %w", row.Platform, row.Version, err)
 	}
 	s.setStaged(&row, UpgradeWaiting, []string{}, "")
 	return nil

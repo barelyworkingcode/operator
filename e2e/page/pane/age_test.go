@@ -35,7 +35,7 @@ func skippedBelow(t *testing.T, node *fx.Node, name string) int {
 			SkippedBelow int `json:"skipped_below"`
 		} `json:"cold_restart"`
 	}
-	node.Op(t, "stats", name, "--json").JSON(t, &d)
+	node.MustOpJSON(t, &d, "stats", name, "--json")
 	if d.ColdRestart == nil {
 		return 0
 	}
@@ -50,7 +50,7 @@ func clockRowOf(t *testing.T, node *fx.Node, name string) clockRow {
 			clockRow
 		} `json:"sessions"`
 	}
-	node.Op(t, "ps", "local", "--json").JSON(t, &d)
+	node.MustOpJSON(t, &d, "ps", "local", "--json")
 	for _, s := range d.Sessions {
 		if s.Name == name {
 			return s.clockRow
@@ -98,9 +98,7 @@ func TestMessageAge(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		if r := op1.Op(t, "send", name, "hello"); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", name, "hello")
 		var last time.Time
 		fx.Eventually(t, 30*time.Second, func() bool {
 			r := clockRowOf(t, op1, name)
@@ -112,7 +110,7 @@ func TestMessageAge(t *testing.T) {
 		})
 		op1.WaitState(t, name, "idle")
 
-		tab, pane := openPaneWith(t, v, op1, name, v.OpenClocked)
+		tab, pane := v.OpenPaneWith(t, op1, name, v.OpenClocked)
 		age := pane + " time.age"
 		tab.WaitSel(t, age)
 		if got := tab.Text(t, age); !strings.HasSuffix(got, "s ago") || strings.ContainsAny(got, "mhd") {
@@ -141,9 +139,7 @@ func TestCacheMarker(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		if r := op1.Op(t, "send", name, "standin ctx 1000 4000 5000 200000\nstandin cache 5m"); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "send", name, "standin ctx 1000 4000 5000 200000\nstandin cache 5m")
 		var c *cacheRow
 		fx.Eventually(t, 30*time.Second, func() bool { c = clockRowOf(t, op1, name).Cache; return c != nil && c.Tier != "" })
 		op1.WaitState(t, name, "idle")
@@ -152,7 +148,7 @@ func TestCacheMarker(t *testing.T) {
 		}
 		exp := parseRFC(t, c.ExpiresAt)
 
-		tab, pane := openPaneWith(t, v, op1, name, v.OpenClocked)
+		tab, pane := v.OpenPaneWith(t, op1, name, v.OpenClocked)
 		mark := pane + " .mark"
 		tab.WaitSel(t, mark+"[data-cache]")
 		state := func(left time.Duration) string {
@@ -214,9 +210,7 @@ func TestColdTime(t *testing.T) {
 			op1.WaitState(t, "chief", "idle")
 			send := func(ctx string) {
 				t.Helper()
-				if r := op1.Op(t, "send", "chief", ctx+"\nstandin cache 1h"); r.Exit != 0 {
-					t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-				}
+				op1.MustOp(t, "send", "chief", ctx+"\nstandin cache 1h")
 			}
 			send("standin ctx 1000 0 20000 200000")
 			var r clockRow
@@ -228,7 +222,7 @@ func TestColdTime(t *testing.T) {
 			if r.ColdDueAt != "" {
 				t.Fatalf("ps carries cold_due_at %q below 50000 tokens", r.ColdDueAt)
 			}
-			tab, pane := openPaneWith(t, &v, op1, "chief", v.Open)
+			tab, pane := v.OpenPane(t, op1, "chief")
 			tab.Tap(t, pane+" .mark")
 			detail := pane + " .mark-detail"
 			tab.WaitText(t, detail, "Tier: 1 hour")
@@ -241,7 +235,7 @@ func TestColdTime(t *testing.T) {
 			fx.Eventually(t, 30*time.Second, func() bool { r = clockRowOf(t, op1, "chief"); return r.ColdDueAt != "" })
 			op1.WaitState(t, "chief", "idle")
 			due := parseRFC(t, r.ColdDueAt)
-			tab, pane = openPaneWith(t, &v, op1, "chief", v.Open)
+			tab, pane = v.OpenPane(t, op1, "chief")
 			tab.Tap(t, pane+" .mark")
 			var want string
 			tab.Eval(t, fmt.Sprintf(`new Date(%d).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})`, due.UnixMilli()), &want)

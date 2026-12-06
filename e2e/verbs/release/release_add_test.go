@@ -35,14 +35,10 @@ type row struct {
 
 func list(t *testing.T, n *fx.Node) []row {
 	t.Helper()
-	r := n.Op(t, "release", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("release ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d struct {
 		Releases []row `json:"releases"`
 	}
-	r.JSON(t, &d)
+	n.MustOpJSON(t, &d, "release", "ls", "--json")
 	return d.Releases
 }
 
@@ -72,18 +68,16 @@ func TestReleaseAddOK(t *testing.T) {
 	var prev, repo string
 
 	t.Run("owner", func(t *testing.T) {
-		r := n.Op(t, "release", "add", build(t, dir, "a"))
-		if r.Exit != 0 || len(r.Stdout) < len(foreign) || r.Stdout[:len(foreign)] != foreign {
-			t.Fatalf("release add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+		r := n.MustOp(t, "release", "add", build(t, dir, "a"))
+		if len(r.Stdout) < len(foreign) || r.Stdout[:len(foreign)] != foreign {
+			t.Fatalf("release add: %s%s", r.Stdout, r.Stderr)
 		}
 		rows := list(t, n)
 		if len(rows) != 1 {
 			t.Fatalf("release ls after the first add: %+v", rows)
 		}
 		old := rows[0].SHA256
-		if r := n.Op(t, "release", "add", build(t, dir, "b")); r.Exit != 0 {
-			t.Fatalf("second release add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, "release", "add", build(t, dir, "b"))
 		rows = list(t, n)
 		if len(rows) != 1 || rows[0].SHA256 == old {
 			t.Fatalf("release ls after the second add: %+v, want one row with the second build's sha", rows)
@@ -96,9 +90,7 @@ func TestReleaseAddOK(t *testing.T) {
 		file := build(t, dir, "c")
 		p := n.AsSessionStart(t, "chief", "release", "add", file)
 		id := n.WaitAsk(t, "chief", "op release add op-"+foreign)
-		if r := n.Op(t, "owner", "approve", id); r.Exit != 0 {
-			t.Fatalf("owner approve %s: exit %d: %s%s", id, r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, "owner", "approve", id)
 		if r := p.Wait(t); r.Exit != 0 {
 			t.Fatalf("chief release add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}
@@ -121,15 +113,10 @@ func TestReleaseAddOK(t *testing.T) {
 			_, _ = w.Write([]byte(`{"status":1}`))
 		}))
 		defer srv.Close()
-		must := func(r fx.Result) {
-			if r.Exit != 0 {
-				t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
-		}
-		must(n.OpStdin(t, "tok", "secret", "add", "pushover-token"))
-		must(n.OpStdin(t, "usr", "secret", "add", "pushover-user"))
+		n.MustOpStdin(t, "tok", "secret", "add", "pushover-token")
+		n.MustOpStdin(t, "usr", "secret", "add", "pushover-user")
 		noErr(t, os.WriteFile(filepath.Join(n.Home, ".op", "notify.json"), []byte(fmt.Sprintf(`{"kind":"pushover","quiet":"0s","pushover_url":%q}`, srv.URL)), 0o600))
-		must(n.Op(t, "node", "up", "--notify"))
+		n.MustOp(t, "node", "up", "--notify")
 		w := n.Session(t)
 		origin, r := filepath.Join(dir, "origin.git"), filepath.Join(dir, "repo")
 		repo = r
@@ -158,7 +145,11 @@ func TestReleaseAddOK(t *testing.T) {
 			noErr(t, os.WriteFile(bin, []byte("opstamp["+ver+"]\n"), 0o755))
 			return bin
 		}
-		add := func(ver string) { must(n.AsSessionStart(t, "chief", "release", "add", writeBin(ver)).Wait(t)) }
+		add := func(ver string) {
+			if r := n.AsSessionStart(t, "chief", "release", "add", writeBin(ver)).Wait(t); r.Exit != 0 {
+				t.Fatalf("chief release add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+			}
+		}
 		ask := func(ver string) { expectAsk(t, n, "op release add op-"+foreign, "release", "add", writeBin(ver)) }
 		want := func(used int, push int64) {
 			if asks, got := grantStatus(t, n); asks != 0 || got != used || pushes.Load() != push {
@@ -180,9 +171,7 @@ func TestReleaseAddOK(t *testing.T) {
 		want(1, 1)
 		noErr(t, os.WriteFile(filepath.Join(n.Home, ".op", "release-fetch.json"), []byte(fmt.Sprintf(`{"repo":%q}`, repo)), 0o600))
 		var jobs struct{ Jobs []struct{ Name string } }
-		jr := n.Op(t, "node", "jobs", "ls", "--json")
-		must(jr)
-		jr.JSON(t, &jobs)
+		n.MustOpJSON(t, &jobs, "node", "jobs", "ls", "--json")
 		for _, j := range jobs.Jobs {
 			if j.Name == "release-fetch" {
 				t.Fatalf("release-fetch job still listed: %+v", jobs.Jobs)
@@ -198,7 +187,7 @@ func TestReleaseAddOK(t *testing.T) {
 		}
 		ask(vMain)
 		signGrant(t, n, repo, 3)
-		must(n.Op(t, "owner", "approve", "--release-grant", "--no"))
+		n.MustOp(t, "owner", "approve", "--release-grant", "--no")
 		ask(vMain)
 	})
 	t.Run("standing_grant_expired", func(t *testing.T) {
@@ -229,7 +218,7 @@ func grantStatus(t *testing.T, n *fx.Node) (int, int) {
 		Asks         []any
 		ReleaseGrant *struct{ Used int } `json:"release_grant"`
 	}
-	n.Op(t, "owner", "approve", "--json").JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "owner", "approve", "--json")
 	if doc.ReleaseGrant == nil {
 		return len(doc.Asks), -1
 	}

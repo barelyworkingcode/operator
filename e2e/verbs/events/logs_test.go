@@ -17,9 +17,7 @@ func TestLogsOK(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	brief, msg := "BRIEFMARK"+fx.Name(t, "b"), "SENDMARK"+fx.Name(t, "s")
 	name := op1.Session(t, fx.Message(brief))
-	if r := op1.Op(t, "send", name, msg); r.Exit != 0 {
-		t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "send", name, msg)
 	var out string
 	fx.Eventually(t, 15*time.Second, func() bool {
 		r := op1.Op(t, "logs", name, "--json")
@@ -48,14 +46,10 @@ func TestLogsOK(t *testing.T) {
 			t.Fatalf("the log of %s holds message text %q: %s", name, m, out)
 		}
 	}
-	r := op1.Op(t, "logs", name, "--event", "session", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("logs: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Lines []json.RawMessage `json:"lines"`
 	}
-	r.JSON(t, &doc)
+	r := op1.MustOpJSON(t, &doc, "logs", name, "--event", "session", "--json")
 	if len(doc.Lines) == 0 {
 		t.Fatalf("no log lines for %s: %s", name, r.Stdout)
 	}

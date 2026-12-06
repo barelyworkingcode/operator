@@ -14,9 +14,7 @@ func TestMcpRmOK(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	name := fx.Name(t, "mrm")
 	add(t, op1, name)
-	if r := op1.Op(t, "mcp", "rm", name); r.Exit != 0 {
-		t.Fatalf("mcp rm: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "mcp", "rm", name)
 	if s, ok := list(t, op1)[name]; ok {
 		t.Fatalf("%s is still registered: %+v", name, s)
 	}

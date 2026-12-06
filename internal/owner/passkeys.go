@@ -68,7 +68,7 @@ func (m *Store) addPasskey(id, rpID string, spki []byte) (Passkey, error) {
 	p := Passkey{ID: id, RPID: rpID, PublicKey: b64enc(spki), Label: fmt.Sprintf("passkey %d", len(doc.Passkeys)+1),
 		CreatedAt: m.clock().UTC().Format(time.RFC3339)}
 	doc.Passkeys = append(doc.Passkeys, p)
-	if err := writeAuthzDoc(m.passkeyPath(), doc); err != nil {
+	if err := atomicfile.WriteJSON(m.passkeyPath(), doc, 0o600); err != nil {
 		return Passkey{}, err
 	}
 	return p, nil
@@ -83,28 +83,33 @@ func (m *Store) useAssertion(a Assertion, challenge, rpID, origin string) error 
 	if err != nil {
 		return errors.New("could not read the passkeys")
 	}
+	i, count, err := verifyStoredAssertion(doc, a, challenge, rpID, origin)
+	if err != nil {
+		return err
+	}
+	if (count != 0 || doc.Passkeys[i].SignCount != 0) && count <= doc.Passkeys[i].SignCount {
+		return errors.New("the sign count did not rise")
+	}
+	doc.Passkeys[i].SignCount = count
+	return atomicfile.WriteJSON(m.passkeyPath(), doc, 0o600)
+}
+
+func verifyStoredAssertion(doc passkeyDoc, a Assertion, challenge, rpID, origin string) (int, uint32, error) {
 	for i, p := range doc.Passkeys {
 		if p.ID != a.ID {
 			continue
 		}
 		if storedRPID(p) != rpID {
-			return errors.New("this passkey belongs to another host name")
+			return -1, 0, errors.New("this passkey belongs to another host name")
 		}
 		spki, err := b64(p.PublicKey)
 		if err != nil {
-			return errors.New("the stored passkey is not valid")
+			return -1, 0, errors.New("the stored passkey is not valid")
 		}
 		count, err := verifyAssertion(a, spki, challenge, rpID, origin)
-		if err != nil {
-			return err
-		}
-		if (count != 0 || p.SignCount != 0) && count <= p.SignCount {
-			return errors.New("the sign count did not rise")
-		}
-		doc.Passkeys[i].SignCount = count
-		return writeAuthzDoc(m.passkeyPath(), doc)
+		return i, count, err
 	}
-	return errors.New("this passkey is not enrolled")
+	return -1, 0, errors.New("this passkey is not enrolled")
 }
 
 // storedRPID is the host a passkey was made for; a file written before rp_id was set counts as localhost.
@@ -135,16 +140,4 @@ func (m *Store) VerifyAssertion(body []byte, challenge, rpID, origin string) err
 		return errors.New("the body is not an assertion")
 	}
 	return m.useAssertion(a, challenge, rpID, origin)
-}
-
-// writeAuthzDoc writes v as indented JSON to path, making the authz folder first.
-func writeAuthzDoc(path string, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create the authz folder: %w", err)
-	}
-	return atomicfile.Write(path, append(b, '\n'), 0o600)
 }

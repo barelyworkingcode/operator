@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"barelyworkingcode/operator/internal/atomicfile"
 	"barelyworkingcode/operator/internal/protocol"
 )
 
@@ -80,8 +81,8 @@ func (m *Store) newRecovery() (string, error) {
 		groups, s = append(groups, s[:4]), s[4:]
 	}
 	code := strings.Join(append(groups, s), "-")
-	if err := writeAuthzDoc(m.recoveryPath(), recoveryDoc{Salt: b64enc(salt[:]), Hash: b64enc(hashCode(salt[:], code)),
-		CreatedAt: m.clock().UTC().Format(time.RFC3339)}); err != nil {
+	if err := atomicfile.WriteJSON(m.recoveryPath(), recoveryDoc{Salt: b64enc(salt[:]), Hash: b64enc(hashCode(salt[:], code)),
+		CreatedAt: m.clock().UTC().Format(time.RFC3339)}, 0o600); err != nil {
 		return "", err
 	}
 	return code, nil

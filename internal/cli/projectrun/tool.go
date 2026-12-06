@@ -37,6 +37,28 @@ func refuseTerminalSecrets(p project.Project, adapterName string) error {
 		"project %q has secrets and its tool %q is a terminal tool, which gets none", p.Name, p.Tool)
 }
 
+// ProbeTool looks up toolName in the container through conn and returns the probed hosts.Tool record.
+// notFoundMsg formats the error when the tool is absent; empty defaults to "tool <name> is not installed on <host>".
+func ProbeTool(ctx context.Context, conn *client.Conn, hostName, templateName, toolName, toolPath, notFoundMsg string) (hosts.Tool, error) {
+	var res protocol.ProbeResult
+	q := protocol.ProbeParams{Tools: []protocol.ToolQuery{{Name: toolName, Path: toolPath}}}
+	if err := conn.Call(ctx, "probe", q, &res); err != nil {
+		return hosts.Tool{}, base.Failed("run: op container show "+hostName, "cannot look for tool %q in host %q: %v", toolName, hostName, err)
+	}
+	if len(res.Tools) != 1 || !res.Tools[0].Present {
+		if notFoundMsg == "" {
+			notFoundMsg = fmt.Sprintf("tool %s is not installed on %s", toolName, hostName)
+		}
+		return hosts.Tool{}, &base.Error{
+			Message: notFoundMsg,
+			Hint:    fmt.Sprintf("run: op template add %s %s, then op template build %s", templateName, toolName, templateName),
+			Code:    base.CodeNotFound,
+		}
+	}
+	found := res.Tools[0]
+	return hosts.Tool{Name: toolName, Path: found.Path, Version: found.Version, AddedAt: time.Now().UTC().Truncate(time.Second)}, nil
+}
+
 // resolveTool finds the project's tool in the container: the host's record, else the node's probe
 // (command -v as dev, or the project's tool_path). The record is kept on the host row only for a
 // persistent host; an ephemeral host keeps it in memory.
@@ -46,20 +68,11 @@ func resolveTool(ctx context.Context, conn *client.Conn, stateDir string, h host
 			return t, nil
 		}
 	}
-	var res protocol.ProbeResult
-	q := protocol.ProbeParams{Tools: []protocol.ToolQuery{{Name: p.Tool, Path: p.ToolPath}}}
-	if err := conn.Call(ctx, "probe", q, &res); err != nil {
-		return hosts.Tool{}, base.Failed("run: op container show "+h.Name, "cannot look for tool %q in host %q: %v", p.Tool, h.Name, err)
+	rec, err := ProbeTool(ctx, conn, h.Name, h.Container.Template, p.Tool, p.ToolPath, "")
+	if err != nil {
+		return hosts.Tool{}, err
 	}
-	if len(res.Tools) != 1 || !res.Tools[0].Present {
-		return hosts.Tool{}, &base.Error{
-			Message: fmt.Sprintf("tool %s is not installed on %s", p.Tool, h.Name),
-			Hint:    fmt.Sprintf("run: op template add %s %s, then op template build %s", h.Container.Template, p.Tool, h.Container.Template),
-			Code:    base.CodeNotFound,
-		}
-	}
-	found := res.Tools[0]
-	rec := hosts.Tool{Name: p.Tool, Path: found.Path, Version: found.Version, Adapter: adapterName, AddedAt: time.Now().UTC().Truncate(time.Second)}
+	rec.Adapter = adapterName
 	if h.Container.Lifetime == hosts.Persistent {
 		if _, err := hosts.PutTool(stateDir, h.Name, rec); err != nil {
 			return hosts.Tool{}, base.Failed("check that "+stateDir+" is writable, then run the command again", "cannot record tool %q on host %q: %v", p.Tool, h.Name, err)

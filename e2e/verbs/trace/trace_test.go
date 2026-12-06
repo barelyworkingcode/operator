@@ -15,14 +15,10 @@ func TestTraceOK(t *testing.T) {
 	t.Parallel()
 	op1 := fx.Load(t).Node(0)
 	name := op1.Session(t)
-	s := op1.AsWorker(t, name, "send", "chief", "DONE trace-"+name, "--json")
-	if s.Exit != 0 {
-		t.Fatalf("send: exit %d: %s%s", s.Exit, s.Stdout, s.Stderr)
-	}
 	var sent struct {
 		ID string `json:"message_id"`
 	}
-	s.JSON(t, &sent)
+	op1.MustAsWorker(t, name, "send", "chief", "DONE trace-"+name, "--json").JSON(t, &sent)
 	var doc struct {
 		From struct {
 			Session string `json:"session"`

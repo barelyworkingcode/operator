@@ -16,15 +16,6 @@ import (
 //go:embed testdata/TestProjectLaunchOK.golden
 var testProjectLaunchOKGolden string
 
-// plSecret stores a fake secret on op1 (the value goes in on stdin) and removes it when the test ends.
-func plSecret(t *testing.T, n *fx.Node, name, value string) {
-	t.Helper()
-	if r := n.OpStdin(t, value+"\n", "secret", "add", name); r.Exit != 0 {
-		t.Fatalf("secret add %s: exit %d: %s%s", name, r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { n.Op(t, "secret", "rm", name, "--yes") })
-}
-
 // plProject makes a persistent container project over a folder of its own, removes it and its host at the end, and returns the folder.
 func plProject(t *testing.T, f *fx.Fixture, p, host string, secrets ...string) string {
 	t.Helper()
@@ -39,9 +30,7 @@ func plProject(t *testing.T, f *fx.Fixture, p, host string, secrets ...string) s
 		n.Op(t, "container", "rm", host, "--destroy", "--yes")
 		n.Op(t, "project", "rm", p)
 	})
-	if r := n.Op(t, args...); r.Exit != 0 {
-		t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, args...)
 	return dir
 }
 
@@ -51,7 +40,7 @@ func TestProjectLaunchOK(t *testing.T) {
 	n := f.Node(0)
 	p, host := fx.Name(t, "plp"), f.HostName(t)
 	key, value := fx.Name(t, "plk"), fx.Name(t, "optest-fake")
-	plSecret(t, n, key, value)
+	n.AddSecret(t, key, value)
 	dir := plProject(t, f, p, host, key+"=env:PL_BOUND")
 
 	// The launch stops at the dial of the container's node on the fake engine, so its exit is not asserted.

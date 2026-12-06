@@ -90,9 +90,7 @@ func (c *Conn) Stream(ctx context.Context, method string, params any, onEvent fu
 						return err
 					}
 				default:
-					c.mu.Lock()
-					defer c.mu.Unlock()
-					return c.readErr
+					return c.lastReadErr()
 				}
 			}
 		case <-ctx.Done():

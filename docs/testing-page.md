@@ -33,14 +33,14 @@ send, transcript, terminal, start, mockup, voice), `frontend` (layout, keys, set
 
 ## 5. The serial phase
 
-`--full` includes every page package (in place, unless [the page rule](testing.md#2-how-to-run) leaves them out). Order: CLI packages, then page packages
-(at most 2 at once in the box; in place on 2 lanes by default, up to 3, each its own `op1 --page` fixture, see [testing.md](testing.md#2-how-to-run)), then files headed `// order: last` alone, then `e2e/page/serial/*` one at a time. Destructive tests (Clear ended, node-wide
+`--full` includes every page package (in place, unless [the page rule](testing.md#2-how-to-run) leaves them out). In box mode (and in-place sequential fallback), order is CLI packages, then page packages
+(at most 2 at once in the box), then files headed `// order: last` alone, then `e2e/page/serial/*` one at a time. In place with `--lanes >= 2` and `MemAvailable >= 5.0 GiB`, CLI and parallel page packages run concurrently on separate lanes capped at 2 CLI + 2 page (4 lanes total, each its own fixture, see [testing.md](testing.md#2-how-to-run)), followed by `// order: last` and `e2e/page/serial/*` on Lane 1. Destructive tests (Clear ended, node-wide
 counts, adding a passkey, sign-out) live under `serial/`; elsewhere assert on your own rows only and never take `op2`/`op3` down or restart `op1`.
 
 ## 6. The box and the images
 
 One box per run (in place, a worker uses the browsers of its image instead: `PLAYWRIGHT_BROWSERS_PATH`, default `/opt/pw-browsers`). A run that selects a page package builds `optest-box-browser` (the box plus Node, `playwright-core`, WebKit and pinned fonts,
-`e2e/image/Browser.Containerfile`); a CLI-only run never does. One WebKit per package, a fresh context per test, at most 2 browsers at once in the box; in place the parallel packages run on 2 lanes (up to 3), one package at a time per lane, each lane its own fixture (a worker container's pids limit counts threads: 2 lanes peak at 492 threads and 3.8 GiB, 3 lanes at 599 and 4.5 GiB, measured; a lane needs 2.0 GiB available, and `--net tailscale`, `--kvm` or less memory fall back to 1 lane, see [testing.md](testing.md#2-how-to-run)).
+`e2e/image/Browser.Containerfile`); a CLI-only run never does. One WebKit per package, a fresh context per test, at most 2 browsers at once in the box; in place, parallel page packages run concurrently with CLI on up to 2 page + 2 CLI lanes (4 lanes max to stay inside the worker container's 1024 `pids.max` thread limit; 5.0 GiB available is required for 2+2, 2.0 GiB per page lane for page-only; `--lanes 1`, `--kvm` or less memory fall back to sequential execution, see [testing.md](testing.md#2-how-to-run)).
 `box smoke --browser --place apple` works, but its peak memory is about 4x docker's: run page packages on docker.
 
 ## 7. Chromium and the three passkey tests

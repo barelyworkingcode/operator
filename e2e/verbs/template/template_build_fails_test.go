@@ -22,17 +22,13 @@ func TestTemplateBuildFails(t *testing.T) {
 		if r.Exit != 13 {
 			t.Fatalf("exit %d, want 13: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}
-		r = op2.Op(t, "node", "refusals", "--json")
-		if r.Exit != 0 {
-			t.Fatalf("refusals on %s: exit %d: %s%s", op2.Name, r.Exit, r.Stdout, r.Stderr)
-		}
 		var doc struct {
 			Refusals []struct {
 				Caller string `json:"caller"`
 				Method string `json:"method"`
 			} `json:"refusals"`
 		}
-		r.JSON(t, &doc)
+		r = op2.MustOpJSON(t, &doc, "node", "refusals", "--json")
 		for _, e := range doc.Refusals {
 			if strings.Contains(e.Caller, w) && e.Method == "config.sync" {
 				return

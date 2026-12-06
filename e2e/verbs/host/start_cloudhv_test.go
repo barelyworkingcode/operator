@@ -29,57 +29,43 @@ func TestStartCloudHVWorker(t *testing.T) {
 	}
 	f := fx.Load(t)
 	n := containerWorkerNode(t, f, "container")
-	if r := n.Op(t, "node", "set", "local", "--isolation", "vm", "--offers", "vm=cloudhv"); r.Exit != 0 {
-		t.Fatalf("node set local --isolation vm: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "set", "local", "--isolation", "vm", "--offers", "vm=cloudhv")
 	// On the dev tailnet (optest run --kvm --net tailscale) the node can mint a worker key, and the VM joins through its
 	// own egress. loopnet is a folder the VM cannot see, so a loop run proves no join.
 	tailnet := f.Tailscale()
 	if tailnet {
-		if r := n.OpStdin(t, fx.WireSecret(t)+"\n"+fx.WireChiefSecret(t)+"\n", "setup", "--json", "--name", n.Name); r.Exit != 0 {
-			t.Fatalf("op setup: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOpStdin(t, fx.WireSecret(t)+"\n"+fx.WireChiefSecret(t)+"\n", "setup", "--json", "--name", n.Name)
 	}
 	dir, head := fx.GitRepo(t, true)
 	key := workerKey(dir)
-	if r := n.Op(t, "project", "create", key, "--scope", "local", "--dir", dir, "--tool", "claude"); r.Exit != 0 {
-		t.Fatalf("project create %s: exit %d: %s%s", key, r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "project", "create", key, "--scope", "local", "--dir", dir, "--tool", "claude")
 	host := key + "-1"
 	vmDir := filepath.Join(n.Home, ".op", "vm", "instances", host)
 	t.Cleanup(func() {
 		n.Op(t, "container", "rm", host, "--destroy", "--yes")
 		n.Op(t, "project", "rm", key)
 	})
-	if r := n.Op(t, "template", "build", "worker"); r.Exit != 0 {
-		t.Fatalf("template build worker: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "start", "local", "claude", "--dir", dir, "--name", "a"); r.Exit != 0 || strings.TrimSpace(r.Stdout) != host+"/a" {
-		t.Fatalf("start in vm mode: exit %d, stdout %q, want %s/a: %s", r.Exit, r.Stdout, host, r.Stderr)
+	n.MustOp(t, "template", "build", "worker")
+	if r := n.MustOp(t, "start", "local", "claude", "--dir", dir, "--name", "a"); strings.TrimSpace(r.Stdout) != host+"/a" {
+		t.Fatalf("start in vm mode: stdout %q, want %s/a: %s", r.Stdout, host, r.Stderr)
 	}
 	if _, err := os.Stat(filepath.Join(vmDir, "overlay.ext4")); err != nil {
 		t.Fatalf("the worker is not a cloudhv VM: %v", err)
 	}
 	// The clone came from the mirror's snapshot disk, over the vsock channel: no host folder is mounted.
-	if r := n.Op(t, "container", "shell", host, "--", "git", "-C", "/work", "rev-parse", "HEAD"); r.Exit != 0 || strings.TrimSpace(r.Stdout) != head {
-		t.Fatalf("clone HEAD in the VM: exit %d, got %q, want %q: %s", r.Exit, r.Stdout, head, r.Stderr)
+	if r := n.MustOp(t, "container", "shell", host, "--", "git", "-C", "/work", "rev-parse", "HEAD"); strings.TrimSpace(r.Stdout) != head {
+		t.Fatalf("clone HEAD in the VM: got %q, want %q: %s", r.Stdout, head, r.Stderr)
 	}
-	if r := n.Op(t, "container", "shell", host, "--", "id", "-u"); r.Exit != 0 || strings.TrimSpace(r.Stdout) != "1000" {
-		t.Fatalf("the node's user in the VM: exit %d, got %q, want 1000: %s", r.Exit, r.Stdout, r.Stderr)
+	if r := n.MustOp(t, "container", "shell", host, "--", "id", "-u"); strings.TrimSpace(r.Stdout) != "1000" {
+		t.Fatalf("the node's user in the VM: got %q, want 1000: %s", r.Stdout, r.Stderr)
 	}
 	if tailnet {
 		fx.Eventually(t, 2*time.Minute, func() bool { return workerTagged(t, n, host) })
 	}
-	if r := n.Op(t, "stop", host+"/a"); r.Exit != 0 {
-		t.Fatalf("stop: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "resume", host+"/a"); r.Exit != 0 {
-		t.Fatalf("resume: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "stop", host+"/a")
+	n.MustOp(t, "resume", host+"/a")
 	// A kill retires the clean worker: its VM, disks and TAP lease go.
-	if r := n.Op(t, "kill", host+"/a"); r.Exit != 0 {
-		t.Fatalf("kill: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "kill", host+"/a")
 	fx.Eventually(t, time.Minute, func() bool { _, err := os.Stat(vmDir); return os.IsNotExist(err) })
 	leases, _ := os.ReadDir(filepath.Join(n.Home, ".op", "vm", "leases"))
 	for _, l := range leases {
@@ -87,8 +73,8 @@ func TestStartCloudHVWorker(t *testing.T) {
 			t.Errorf("TAP %s is still leased to %s after the kill", l.Name(), host)
 		}
 	}
-	if r := n.Op(t, "node", "sweep", "--json"); r.Exit != 0 || !strings.Contains(r.Stdout, "cloudhv") {
-		t.Fatalf("node sweep: exit %d, want cloudhv swept: %s%s", r.Exit, r.Stdout, r.Stderr)
+	if r := n.MustOp(t, "node", "sweep", "--json"); !strings.Contains(r.Stdout, "cloudhv") {
+		t.Fatalf("node sweep: want cloudhv swept: %s%s", r.Stdout, r.Stderr)
 	}
 }
 
@@ -122,41 +108,27 @@ var imageRefUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 func TestCloudHVLifecycle(t *testing.T) {
 	f := fx.Load(t)
 	n := f.StartNode(t, "op4", fx.NoJoin())
-	if r := n.Op(t, "node", "set", "local", "--isolation", "vm", "--offers", "vm=cloudhv"); r.Exit != 0 {
-		t.Fatalf("node set local --isolation vm: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "set", "local", "--isolation", "vm", "--offers", "vm=cloudhv")
 	t.Cleanup(func() {
 		n.Op(t, "container", "rm", "vm-1", "--destroy", "--yes")
 		n.Op(t, "template", "destroy", "vm-smoke")
 	})
-	if r := n.Op(t, "template", "create", "vm-smoke", "--cpus", "1", "--memory", "512m", "--json"); r.Exit != 0 {
-		t.Fatalf("template create vm-smoke: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r := n.Op(t, "template", "show", "vm-smoke", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("template show vm-smoke: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "template", "create", "vm-smoke", "--cpus", "1", "--memory", "512m", "--json")
 	var doc struct {
 		Image string `json:"image"`
 	}
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "template", "show", "vm-smoke", "--json")
 	writeMinimalRootfs(t, n.Home, doc.Image)
-	if r := n.Op(t, "container", "add", "container", "vm-1", "--template", "vm-smoke", "--ephemeral"); r.Exit != 0 {
-		t.Fatalf("container add vm-1: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "container", "add", "container", "vm-1", "--template", "vm-smoke", "--ephemeral")
 	vmDir := filepath.Join(n.Home, ".op", "vm", "instances", "vm-1")
 	if _, err := os.Stat(filepath.Join(vmDir, "overlay.ext4")); err != nil {
 		t.Fatalf("overlay.ext4 missing after container add: %v", err)
 	}
-	if r := n.Op(t, "container", "up", "vm-1"); r.Exit != 0 {
-		t.Fatalf("container up vm-1: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	n.MustOp(t, "container", "up", "vm-1")
+	if r := n.MustOp(t, "container", "shell", "vm-1", "--", "id", "-u"); strings.TrimSpace(r.Stdout) != "1000" {
+		t.Fatalf("container shell id -u: stdout %q, want 1000: %s", r.Stdout, r.Stderr)
 	}
-	if r := n.Op(t, "container", "shell", "vm-1", "--", "id", "-u"); r.Exit != 0 || strings.TrimSpace(r.Stdout) != "1000" {
-		t.Fatalf("container shell id -u: exit %d, stdout %q, want 1000: %s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "container", "down", "vm-1"); r.Exit != 0 {
-		t.Fatalf("container down vm-1: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "container", "down", "vm-1")
 	if _, err := os.Stat(vmDir); !os.IsNotExist(err) {
 		t.Fatalf("vmDir %s still exists after down: %v", vmDir, err)
 	}
@@ -167,8 +139,8 @@ func TestCloudHVLifecycle(t *testing.T) {
 			}
 		}
 	}
-	if r := n.Op(t, "node", "sweep", "--json"); r.Exit != 0 || !strings.Contains(r.Stdout, "cloudhv") {
-		t.Fatalf("node sweep: exit %d, want cloudhv swept: %s%s", r.Exit, r.Stdout, r.Stderr)
+	if r := n.MustOp(t, "node", "sweep", "--json"); !strings.Contains(r.Stdout, "cloudhv") {
+		t.Fatalf("node sweep: want cloudhv swept: %s%s", r.Stdout, r.Stderr)
 	}
 }
 

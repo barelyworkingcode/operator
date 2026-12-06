@@ -3,15 +3,58 @@ package session
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
 
+	"barelyworkingcode/operator/internal/adapter"
 	"barelyworkingcode/operator/internal/telemetry"
 	"barelyworkingcode/operator/internal/term"
 )
 
 const defaultTerm = "xterm-256color"
+
+func (r inProcess) StartTerminal(_ context.Context, rec *Record, a adapter.Adapter, spec TerminalSpec, secrets []Secret) (Terminal, error) {
+	termName := spec.Term
+	if termName == "" {
+		termName = defaultTerm
+	}
+	launch, tokenValue := launchOf(rec, append(os.Environ(), "TERM="+termName), rec.resumable(), secrets, r.logger)
+	if err := checkPlatformLaunch(launch); err != nil {
+		return nil, err
+	}
+	launch.Terminal = true
+	if launch.Conversation == "" && rec.Meta().Conversation != "" && !rec.Meta().ConversationEmpty {
+		// A new conversation starts in the terminal; the one the headless harness opened held no turn.
+		if err := rec.setConversation(""); err != nil {
+			return nil, err
+		}
+	}
+	cmd, tokenR, tokenW, err := commandOf(a, rec, launch)
+	if err != nil {
+		return nil, err
+	}
+	pty, err := term.Start(cmd, spec.Size)
+	if err != nil {
+		closeAll(tokenR, tokenW)
+		return nil, err
+	}
+	feedToken(tokenR, tokenW, tokenValue)
+
+	t := &termProc{
+		rec: rec, logger: r.logger, cmd: cmd, pty: pty, pgid: cmd.Process.Pid,
+		exited: make(chan struct{}), done: make(chan struct{}),
+		views: newViewers(pty, spec.Size, rec, r.logger, spec.Ring),
+	}
+	if err := r.recordStarted(rec, cmd.Process.Pid, "session.attach", "terminal"); err != nil {
+		t.cleanupStart()
+		return nil, err
+	}
+	t.views.begin()
+	go t.reap()
+	return t, nil
+}
 
 // termProc is the tool's terminal UI on a pty the node holds.
 //

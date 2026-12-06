@@ -370,20 +370,8 @@ func Validate(p Project) error {
 			return fmt.Errorf("%w: worker template: %v", ErrInvalid, err)
 		}
 	}
-	seenHosts := map[string]bool{}
-	for _, h := range p.AllowedHosts {
-		if h == "" {
-			return fmt.Errorf("%w: allowed host is empty", ErrInvalid)
-		}
-		if h != hosts.Local {
-			if err := hosts.ValidName(h); err != nil {
-				return fmt.Errorf("%w: allowed host %q: %v", ErrInvalid, h, err)
-			}
-		}
-		if seenHosts[h] {
-			return fmt.Errorf("%w: allowed host %q is listed more than once", ErrInvalid, h)
-		}
-		seenHosts[h] = true
+	if err := validateHostList(p.AllowedHosts, "allowed host", true); err != nil {
+		return err
 	}
 	if p.Node != "" {
 		if p.Node == hosts.Local && p.Scope != ScopeLocal {
@@ -420,23 +408,31 @@ func Validate(p Project) error {
 	default:
 		return fmt.Errorf("%w: scope %q is not global or local", ErrInvalid, p.Scope)
 	}
-	seenNodes := map[string]bool{}
-	for _, n := range p.Nodes {
-		if n == "" {
-			return fmt.Errorf("%w: assigned node is empty", ErrInvalid)
-		}
-		if n == hosts.Local {
-			return fmt.Errorf("%w: node %q is not allowed in nodes; pass a node's tailnet name", ErrInvalid, n)
-		}
-		if err := hosts.ValidName(n); err != nil {
-			return fmt.Errorf("%w: assigned node %q: %v", ErrInvalid, n, err)
-		}
-		if seenNodes[n] {
-			return fmt.Errorf("%w: assigned node %q is listed more than once", ErrInvalid, n)
-		}
-		seenNodes[n] = true
+	if err := validateHostList(p.Nodes, "assigned node", false); err != nil {
+		return err
 	}
 	return validateContainer(p)
+}
+
+func validateHostList(list []string, label string, allowLocal bool) error {
+	seen := make(map[string]bool, len(list))
+	for _, name := range list {
+		if name == "" {
+			return fmt.Errorf("%w: %s is empty", ErrInvalid, label)
+		}
+		if name == hosts.Local {
+			if !allowLocal {
+				return fmt.Errorf("%w: node %q is not allowed in nodes; pass a node's tailnet name", ErrInvalid, name)
+			}
+		} else if err := hosts.ValidName(name); err != nil {
+			return fmt.Errorf("%w: %s %q: %v", ErrInvalid, label, name, err)
+		}
+		if seen[name] {
+			return fmt.Errorf("%w: %s %q is listed more than once", ErrInvalid, label, name)
+		}
+		seen[name] = true
+	}
+	return nil
 }
 
 func (g Git) Validate() error {
@@ -545,6 +541,21 @@ func ExpandDir(home, dir string) (string, error) {
 	return "", fmt.Errorf("%w: only ~ and ~/ are expanded", ErrInvalid)
 }
 
+func overlayEdit(hash func(*chiefpin.Bundle) string, fn func([]Project) ([]Project, error)) error {
+	return chiefpin.AddOverlay(hash, func(b *chiefpin.Bundle) error {
+		all, err := decodeProjects(b.Projects)
+		if err != nil {
+			return err
+		}
+		next, err := fn(all)
+		if err != nil {
+			return err
+		}
+		b.Projects, err = json.Marshal(next)
+		return err
+	})
+}
+
 // OverlayPut is Put on the pinned node's copy of its chief's projects: memory only, taken again after
 // each pull until the node restarts, and dropped once the chief's record of the project differs from the one
 // it was made on.
@@ -553,18 +564,10 @@ func OverlayPut(p Project, create bool) (updated bool, err error) {
 		return false, err
 	}
 	hash := func(b *chiefpin.Bundle) string { return chiefpin.RecordHash(b.Projects, p.Name) }
-	err = chiefpin.AddOverlay(hash, func(b *chiefpin.Bundle) error {
-		all, err := decodeProjects(b.Projects)
-		if err != nil {
-			return err
-		}
-		all, updated, err = upsert(all, p, create)
-		if err != nil {
-			return err
-		}
-		raw, err := json.Marshal(all)
-		b.Projects = raw
-		return err
+	err = overlayEdit(hash, func(all []Project) ([]Project, error) {
+		var next []Project
+		next, updated, err = upsert(all, p, create)
+		return next, err
 	})
 	return updated, err
 }
@@ -572,18 +575,12 @@ func OverlayPut(p Project, create bool) (updated bool, err error) {
 // OverlayRemove is Remove on the pinned node's copy; it stays until the node restarts. The node's own MCP
 // grants are not touched.
 func OverlayRemove(name string) error {
-	return chiefpin.AddOverlay(nil, func(b *chiefpin.Bundle) error {
-		all, err := decodeProjects(b.Projects)
-		if err != nil {
-			return err
-		}
+	return overlayEdit(nil, func(all []Project) ([]Project, error) {
 		kept, found := without(all, name)
 		if !found {
-			return fmt.Errorf("project %q: %w", name, ErrNotFound)
+			return nil, fmt.Errorf("project %q: %w", name, ErrNotFound)
 		}
-		raw, err := json.Marshal(kept)
-		b.Projects = raw
-		return err
+		return kept, nil
 	})
 }
 

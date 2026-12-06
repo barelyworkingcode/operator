@@ -22,12 +22,8 @@ type floorDoc struct {
 
 func showFloor(t *testing.T, n *fx.Node) floorDoc {
 	t.Helper()
-	r := n.Op(t, "node", "show", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node show: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d floorDoc
-	r.JSON(t, &d)
+	n.MustOpJSON(t, &d, "node", "show", "--json")
 	return d
 }
 
@@ -35,9 +31,7 @@ func TestNodeSetOK(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).StartNode(t, "op4", fx.NoJoin())
 	name := fx.Name(t, "ws")
-	if r := n.Op(t, "start", "local", "claude", "--dir", t.TempDir(), "--name", name); r.Exit != 0 {
-		t.Fatalf("start %s: exit %d: %s%s", name, r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "start", "local", "claude", "--dir", t.TempDir(), "--name", name)
 	t.Cleanup(func() { n.Op(t, "kill", name) })
 	n.WaitState(t, name, "idle")
 	showLimit := func(want int) {
@@ -55,9 +49,7 @@ func TestNodeSetOK(t *testing.T) {
 		value string
 		want  int
 	}{{"3", 3}, {"off", 0}} {
-		if r := n.Op(t, "node", "set", "max-workers", setting.value); r.Exit != 0 {
-			t.Fatalf("node set max-workers %s: exit %d: %s", setting.value, r.Exit, r.Stderr)
-		}
+		n.MustOp(t, "node", "set", "max-workers", setting.value)
 		showLimit(setting.want)
 	}
 	showMemLog := func(want bool) {
@@ -68,9 +60,7 @@ func TestNodeSetOK(t *testing.T) {
 	}
 	showMemLog(false)
 	for _, value := range []string{"on", "off"} {
-		if r := n.Op(t, "node", "set", "mem-log", value); r.Exit != 0 {
-			t.Fatalf("node set mem-log %s: exit %d: %s", value, r.Exit, r.Stderr)
-		}
+		n.MustOp(t, "node", "set", "mem-log", value)
 		showMemLog(value == "on")
 	}
 	if r := n.AsWorker(t, name, "node", "set", "max-workers", "1"); r.Exit != 13 {
@@ -83,13 +73,9 @@ func TestNodeSetOK(t *testing.T) {
 		}
 	}
 	showWorkDir(n.Home + "/op")
-	if r := n.Op(t, "node", "set", "work-dir", "~/src"); r.Exit != 0 {
-		t.Fatalf("node set work-dir ~/src: exit %d: %s", r.Exit, r.Stderr)
-	}
+	n.MustOp(t, "node", "set", "work-dir", "~/src")
 	showWorkDir(n.Home + "/src")
-	if r := n.Op(t, "node", "set", "local", "--isolation", "vm", "--offers", "vm=cloudhv", "--json"); r.Exit != 0 {
-		t.Fatalf("node set local --isolation vm: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "set", "local", "--isolation", "vm", "--offers", "vm=cloudhv", "--json")
 	if d := showFloor(t, n); d.Isolation == nil || d.Isolation.Minimum != "vm" || d.Isolation.Offers["vm"] != "cloudhv" {
 		t.Fatalf("node show after set: %+v, want minimum vm offering vm=cloudhv", d)
 	} else if d.Isolation.Nested {
@@ -97,9 +83,7 @@ func TestNodeSetOK(t *testing.T) {
 	}
 	for _, on := range []bool{true, false} {
 		v := map[bool]string{true: "on", false: "off"}[on]
-		if r := n.Op(t, "node", "set", "local", "--nested", v, "--json"); r.Exit != 0 {
-			t.Fatalf("node set local --nested %s: exit %d: %s%s", v, r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, "node", "set", "local", "--nested", v, "--json")
 		if d := showFloor(t, n); d.Isolation == nil || d.Isolation.Nested != on || d.Isolation.Minimum != "vm" || d.Isolation.Offers["vm"] != "cloudhv" {
 			t.Fatalf("node show after --nested %s: %+v, want nested %v with minimum vm offering vm=cloudhv", v, d, on)
 		}

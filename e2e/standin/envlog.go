@@ -21,14 +21,7 @@ func recordEnv() {
 			env[k] = v
 		}
 	}
-	b, err := json.Marshal(env)
-	if err != nil {
-		return
+	if b, err := json.Marshal(env); err == nil {
+		appendLine(path, string(b))
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.Write(append(b, '\n'))
 }

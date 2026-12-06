@@ -22,9 +22,7 @@ func TestServiceTestOK(t *testing.T) {
 	if err := os.WriteFile(in, []byte("hello operator\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r := op1.Op(t, "service", "test", iface, in, "--out", out); r.Exit != 0 {
-		t.Fatalf("service test: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "service", "test", iface, in, "--out", out)
 	b, err := os.ReadFile(out)
 	if err != nil || string(b) != "HELLO OPERATOR\n" {
 		t.Fatalf("output file %q (%v), want upper-case input", b, err)
@@ -53,19 +51,14 @@ done
 	if err := os.WriteFile(piper, []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	r := op1.Op(t, "service", "add", iface, "--in", "text/plain", "--out", "audio/wav",
+	op1.MustOp(t, "service", "add", iface, "--in", "text/plain", "--out", "audio/wav",
 		"--cmd", run, "--arg", "--piper", "--arg", piper, "--arg", "--voice", "--arg", voice)
-	if r.Exit != 0 {
-		t.Fatalf("service add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	t.Cleanup(func() { op1.Op(t, "service", "rm", iface) })
 	in, out := filepath.Join(dir, "in.txt"), filepath.Join(dir, "out.wav")
 	if err := os.WriteFile(in, []byte("hello operator\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r := op1.Op(t, "service", "test", iface, in, "--out", out); r.Exit != 0 {
-		t.Fatalf("service test: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "service", "test", iface, in, "--out", out)
 	b, err := os.ReadFile(out)
 	if err != nil || string(b) != "RIFFhello operator\n" {
 		t.Fatalf("output file %q (%v), want RIFF + the input text", b, err)

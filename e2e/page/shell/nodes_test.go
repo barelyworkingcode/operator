@@ -24,7 +24,7 @@ func TestNodesList(t *testing.T) {
 		var d struct {
 			Hosts []struct{ Name, Kind, State string }
 		}
-		op1.Op(t, "node", "ls", "--json").JSON(t, &d)
+		op1.MustOpJSON(t, &d, "node", "ls", "--json")
 		if len(d.Hosts) == 0 {
 			t.Fatal("op node ls lists no hosts")
 		}

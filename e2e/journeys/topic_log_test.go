@@ -49,12 +49,6 @@ func TestJourneyTopicLog(t *testing.T) {
 			op1.Op(t, "topic", "done", topic.ID)
 		}
 	})
-	ok := func(t *testing.T, what string, r fx.Result) {
-		t.Helper()
-		if r.Exit != 0 {
-			t.Fatalf("%s: exit %d: %s%s", what, r.Exit, r.Stdout, r.Stderr)
-		}
-	}
 	type logLine struct {
 		ID          string    `json:"id"`
 		Time        time.Time `json:"time"`
@@ -63,8 +57,7 @@ func TestJourneyTopicLog(t *testing.T) {
 	}
 	readLog := func(t *testing.T) []logLine {
 		t.Helper()
-		r := op1.Op(t, "topic", "log", topic.ID, "--json")
-		ok(t, "topic log", r)
+		r := op1.MustOp(t, "topic", "log", topic.ID, "--json")
 		var out []logLine
 		for _, line := range strings.Split(strings.TrimSpace(r.Stdout), "\n") {
 			var l logLine
@@ -85,9 +78,7 @@ func TestJourneyTopicLog(t *testing.T) {
 	}
 
 	t.Run("1 a topic with a PM and three workers", func(t *testing.T) {
-		r := op1.Op(t, "topic", "new", fx.Name(t, "jtlog"), "--json")
-		ok(t, "topic new", r)
-		r.JSON(t, &topic)
+		r := op1.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "jtlog"), "--json")
 		if topic.ID == "" || topic.Lead == "" {
 			t.Fatalf("no id or lead: %s", r.Stdout)
 		}
@@ -101,7 +92,7 @@ func TestJourneyTopicLog(t *testing.T) {
 			if i == 2 {
 				args = append(args, "--idle", "2s")
 			}
-			ok(t, "start "+dest, op1.AsWorker(t, topic.Lead, args...))
+			op1.MustAsWorker(t, topic.Lead, args...)
 			workers = append(workers, w)
 		}
 	})
@@ -112,8 +103,8 @@ func TestJourneyTopicLog(t *testing.T) {
 			if i == 0 {
 				msg = "standin sh head -c 140000 /dev/zero | tr '\\0' x"
 			}
-			ok(t, "send "+w.name, op1.AsWorker(t, topic.Lead, "send", target(w), msg))
-			ok(t, "wait "+w.name, op1.AsWorker(t, topic.Lead, "wait", target(w), "--timeout", "60s"))
+			op1.MustAsWorker(t, topic.Lead, "send", target(w), msg)
+			op1.MustAsWorker(t, topic.Lead, "wait", target(w), "--timeout", "60s")
 		}
 		var lines []logLine
 		fx.Eventually(t, 30*time.Second, func() bool {
@@ -136,15 +127,13 @@ func TestJourneyTopicLog(t *testing.T) {
 				t.Errorf("%s: reply text is %d bytes, want 1..131072", w.name, len(l.Text))
 			}
 		}
-		r := op1.Op(t, "node", "refusals", "--json")
-		ok(t, "refusals", r)
 		var doc struct {
 			Refusals []struct {
 				Caller string `json:"caller"`
 				Method string `json:"method"`
 			} `json:"refusals"`
 		}
-		r.JSON(t, &doc)
+		op1.MustOpJSON(t, &doc, "node", "refusals", "--json")
 		for _, e := range doc.Refusals {
 			if strings.Contains(e.Caller, topic.Lead) && (e.Method == "config.get" || e.Method == "topic.record") {
 				t.Errorf("the lead's CLI made a call its role refuses: %s by %s", e.Method, e.Caller)
@@ -152,16 +141,14 @@ func TestJourneyTopicLog(t *testing.T) {
 		}
 	})
 	t.Run("3 pair two workers; audit and members list them", func(t *testing.T) {
-		ok(t, "pair", op1.Op(t, "pair", "add", workers[0].name, workers[1].name))
+		op1.MustOp(t, "pair", "add", workers[0].name, workers[1].name)
 		paired = true
-		ok(t, "pairs", op1.Op(t, "pair", "ls", "--json"))
-		a := op1.Op(t, "topic", "audit", topic.ID, "--json")
-		ok(t, "topic audit", a)
+		op1.MustOp(t, "pair", "ls", "--json")
+		a := op1.MustOp(t, "topic", "audit", topic.ID, "--json")
 		if !strings.Contains(a.Stdout, workers[0].name) {
 			t.Errorf("topic audit does not name %s: %s", workers[0].name, a.Stdout)
 		}
-		m := op1.AsWorker(t, workers[0].name, "topic", "members", "--json")
-		ok(t, "topic members", m)
+		m := op1.MustAsWorker(t, workers[0].name, "topic", "members", "--json")
 		if !strings.Contains(m.Stdout, workers[1].name) {
 			t.Errorf("topic members does not list %s: %s", workers[1].name, m.Stdout)
 		}
@@ -181,11 +168,9 @@ func TestJourneyTopicLog(t *testing.T) {
 		})
 	})
 	t.Run("5 done, then reopen", func(t *testing.T) {
-		ok(t, "topic done", op1.Op(t, "topic", "done", topic.ID))
-		ok(t, "topic reopen", op1.Op(t, "topic", "reopen", topic.ID))
-		s := op1.Op(t, "topic", "show", topic.ID, "--json")
-		ok(t, "topic show", s)
-		s.JSON(t, &topic)
+		op1.MustOp(t, "topic", "done", topic.ID)
+		op1.MustOp(t, "topic", "reopen", topic.ID)
+		op1.MustOpJSON(t, &topic, "topic", "show", topic.ID, "--json")
 		if topic.Status != "open" {
 			t.Fatalf("status %q, want open", topic.Status)
 		}
@@ -194,14 +179,12 @@ func TestJourneyTopicLog(t *testing.T) {
 		if err := os.WriteFile(watch, []byte(`{"tick":"1s","idle_notice":"2s"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		r := op1.Op(t, "topic", "new", fx.Name(t, "jtpm"), "--json")
-		ok(t, "topic new pm-only", r)
 		var pmTopic struct {
 			ID            string    `json:"id"`
 			Lead          string    `json:"lead"`
 			LastMessageAt time.Time `json:"last_message_at"`
 		}
-		r.JSON(t, &pmTopic)
+		op1.MustOpJSON(t, &pmTopic, "topic", "new", fx.Name(t, "jtpm"), "--json")
 		t.Cleanup(func() { op1.Op(t, "topic", "done", pmTopic.ID) })
 
 		chiefNotice := func(kind, want1, want2 string) bool {
@@ -220,14 +203,12 @@ func TestJourneyTopicLog(t *testing.T) {
 		})
 
 		// 2. A PM send advances last_message_at.
-		s1 := op1.Op(t, "topic", "show", pmTopic.ID, "--json")
-		ok(t, "topic show before send", s1)
-		s1.JSON(t, &pmTopic)
+		op1.MustOpJSON(t, &pmTopic, "topic", "show", pmTopic.ID, "--json")
 		before := pmTopic.LastMessageAt
-		ok(t, "pm send chief", op1.AsClaim(t, pmTopic.Lead, "send", "chief", "waiting on review"))
-		s2 := op1.Op(t, "topic", "show", pmTopic.ID, "--json")
-		ok(t, "topic show after send", s2)
-		s2.JSON(t, &pmTopic)
+		if r := op1.AsClaim(t, pmTopic.Lead, "send", "chief", "waiting on review"); r.Exit != 0 {
+			t.Fatalf("pm send chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+		}
+		op1.MustOpJSON(t, &pmTopic, "topic", "show", pmTopic.ID, "--json")
 		if !pmTopic.LastMessageAt.After(before) {
 			t.Fatalf("last_message_at did not advance after PM send: before=%s after=%s", before, pmTopic.LastMessageAt)
 		}

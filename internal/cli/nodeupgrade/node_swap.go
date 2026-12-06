@@ -7,15 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"runtime"
 	"time"
 
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/node"
 	"barelyworkingcode/operator/internal/protocol"
-	"barelyworkingcode/operator/internal/transport"
 )
 
 const (
@@ -201,48 +198,7 @@ func reconnect(ctx context.Context, deps base.Deps, host, trace string) (*client
 	if host != hosts.Local {
 		return link.ConnectHost(ctx, deps, host, trace)
 	}
-	session, err := link.SessionEnv(deps)
-	if err != nil {
-		return nil, err
-	}
-	return client.ConnectAs(ctx, dialOnly{deps.StateDir}, trace, session)
-}
-
-// dialOnly is the local transport without its start of a node.
-type dialOnly struct{ stateDir string }
-
-func (dialOnly) Kind() string { return "local" }
-
-func (dialOnly) Platform(context.Context) (transport.Platform, error) {
-	return transport.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH}, nil
-}
-
-func (dialOnly) Install(context.Context, io.Reader, string) (transport.Installed, error) {
-	return transport.Installed{}, errors.New("dialOnly installs nothing")
-}
-
-func (d dialOnly) Dial(ctx context.Context) (io.ReadWriteCloser, error) {
-	c, err := node.Dial(ctx, d.stateDir)
-	if err != nil {
-		return nil, err
-	}
-	return sockEnd{c}, nil
-}
-
-// sockEnd ends the way a pipe does: the node answers what it has read, then closes.
-type sockEnd struct {
-	c interface {
-		io.ReadWriteCloser
-		CloseWrite() error
-	}
-}
-
-func (s sockEnd) Read(b []byte) (int, error)  { return s.c.Read(b) }
-func (s sockEnd) Write(b []byte) (int, error) { return s.c.Write(b) }
-func (s sockEnd) Close() error {
-	_ = s.c.CloseWrite()
-	_, _ = io.Copy(io.Discard, s.c)
-	return s.c.Close()
+	return link.DialLocal(ctx, deps, trace)
 }
 
 // noSend is the sent channel of a request with nothing to write: already done.

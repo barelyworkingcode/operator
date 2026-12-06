@@ -13,7 +13,7 @@ import (
 	"barelyworkingcode/operator/internal/chiefdir"
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/link"
-	"barelyworkingcode/operator/internal/hosts"
+	"barelyworkingcode/operator/internal/cli/sessions"
 	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/session"
 	"barelyworkingcode/operator/internal/topic"
@@ -21,7 +21,7 @@ import (
 
 // Verb reaches the node on every sub-verb: the node refuses a worker, and logs the decision.
 func Verb(deps base.Deps) base.Verb {
-	idArg := base.Arg{Name: "id", Summary: "a topic id, as op topic ls lists it", Required: true}
+	idArg := base.Arg{Name: "id", Summary: "a topic id, P#N, or the last 6 hex of a random id", Required: true}
 	titleArg := base.Arg{Name: "title", Summary: "the topic's title, one line of at most 80 characters", Required: true}
 	return base.Verb{
 		Name:    "topic",
@@ -55,8 +55,8 @@ func Verb(deps base.Deps) base.Verb {
 				Name:    "show",
 				Summary: "print a topic and its participants",
 				Usage:   "op topic show <id> [--json]",
-				Args:    []base.Arg{{Name: "id", Summary: "a topic id, as op topic ls lists it"}},
-				Handler: show(deps),
+				Args:    []base.Arg{{Name: "id", Summary: "a topic id, P#N, or the last 6 hex of a random id"}},
+				Handler: resolved(deps, false, show(deps)),
 			},
 			{
 				Name:    "log",
@@ -64,14 +64,14 @@ func Verb(deps base.Deps) base.Verb {
 				Usage:   "op topic log <id> [--after <n>] [--json]",
 				Args:    []base.Arg{{Name: "id", Summary: "a topic id, or general", Required: true}},
 				Flags:   []base.Flag{{Name: "--after", Value: "n", Summary: "print only the lines numbered above n"}},
-				Handler: func(c base.Call) (base.Result, error) { return topicLog(deps, c) },
+				Handler: resolved(deps, true, topicLog(deps)),
 			},
 			{
 				Name:    "rename",
 				Summary: "change a topic's title",
 				Usage:   `op topic rename <id> "<title>" [--json]`,
 				Args:    []base.Arg{idArg, titleArg},
-				Handler: rename(deps),
+				Handler: resolved(deps, false, rename(deps)),
 			},
 			{
 				Name:    "done",
@@ -79,14 +79,14 @@ func Verb(deps base.Deps) base.Verb {
 				Usage:   "op topic done <id> [--force] [--json]",
 				Args:    []base.Arg{idArg},
 				Flags:   []base.Flag{{Name: "--force", Summary: "discard unpushed or uncommitted work in the topic's containers"}},
-				Handler: done(deps),
+				Handler: resolved(deps, false, done(deps)),
 			},
 			{
 				Name:    "reopen",
 				Summary: "reopen a done topic and hold it open until op topic done; deletes nothing",
 				Usage:   "op topic reopen <id> [--json]",
 				Args:    []base.Arg{idArg},
-				Handler: reopen(deps),
+				Handler: resolved(deps, false, reopen(deps)),
 			},
 			{
 				Name:    "members",
@@ -100,7 +100,7 @@ func Verb(deps base.Deps) base.Verb {
 				Usage:   "op topic audit <id> [--after <n>] [--json]",
 				Args:    []base.Arg{idArg},
 				Flags:   []base.Flag{{Name: "--after", Value: "n", Summary: "print only the rows numbered above n"}},
-				Handler: audit(deps),
+				Handler: resolved(deps, false, audit(deps)),
 			},
 		},
 	}
@@ -165,24 +165,17 @@ func newTopic(deps base.Deps) func(base.Call) (base.Result, error) {
 			}
 			toolName = v
 		}
-		modelName := ""
-		if v, ok := c.Flags["--model"]; ok {
-			if v == "" || session.ValidModel(v) != nil {
-				return base.Result{}, base.Usage(`pass one model name of letters, digits and . _ : / @ [ ] -, not starting with a dash: op topic new "<title>" --model <name>`, "%q is not a model name", v)
-			}
-			modelName = v
+		modelName, err := sessions.ValidModelFlag(c, `op topic new "<title>" --model <name>`)
+		if err != nil {
+			return base.Result{}, err
 		}
 		effort, hasEffort := c.Flags["--effort"]
 		var snapshot *agent.Snapshot
 		if name, ok := c.Flags["--agent"]; ok {
-			if err := agent.ValidName(name); err != nil {
-				return base.Result{}, base.Usage("run: op agent ls", "%q is not an agent name: %v", name, err)
-			}
-			var res agent.ShowResult
-			if err := link.CallNode(deps, hosts.Local, c.Trace, "agent.show", agent.ShowParams{Name: name}, &res); err != nil {
+			var err error
+			if snapshot, err = sessions.ResolveAgent(deps, c.Trace, name, "run: op agent ls"); err != nil {
 				return base.Result{}, err
 			}
-			snapshot = &res.Snapshot
 		}
 		params := session.TopicNewParams{
 			TopicParams: session.TopicParams{Title: c.Args[0]},
@@ -226,9 +219,6 @@ func show(deps base.Deps) func(base.Call) (base.Result, error) {
 		if len(c.Args) == 0 {
 			return base.Result{}, base.Usage("run: op topic ls", "missing argument <id>")
 		}
-		if err := checkID(c.Args[0]); err != nil {
-			return base.Result{}, err
-		}
 		var rec topic.Record
 		if err := link.CallLocal(deps, c, "topic.show", session.TopicParams{ID: c.Args[0]}, &rec); err != nil {
 			return base.Result{}, err
@@ -239,9 +229,6 @@ func show(deps base.Deps) func(base.Call) (base.Result, error) {
 
 func rename(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
-		if err := checkID(c.Args[0]); err != nil {
-			return base.Result{}, err
-		}
 		if topic.CleanTitle(c.Args[1]) == "" {
 			return base.Result{}, base.Usage(`op topic rename <id> "<title>"`, "say what the topic is about")
 		}
@@ -255,9 +242,6 @@ func rename(deps base.Deps) func(base.Call) (base.Result, error) {
 
 func done(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
-		if err := checkID(c.Args[0]); err != nil {
-			return base.Result{}, err
-		}
 		_, force := c.Flags["--force"]
 		var rec session.TopicDoneResult
 		if err := link.CallLocal(deps, c, "topic.done", session.TopicParams{ID: c.Args[0], Force: force}, &rec); err != nil {
@@ -279,9 +263,6 @@ func done(deps base.Deps) func(base.Call) (base.Result, error) {
 
 func reopen(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
-		if err := checkID(c.Args[0]); err != nil {
-			return base.Result{}, err
-		}
 		var rec topic.Record
 		if err := link.CallLocal(deps, c, "topic.reopen", session.TopicParams{ID: c.Args[0]}, &rec); err != nil {
 			return base.Result{}, err
@@ -331,4 +312,21 @@ func stateText(r topic.Record) string {
 		return r.Status + " (waiting on owner)"
 	}
 	return r.Status
+}
+
+// resolved turns the topic argument into a full id before the handler runs.
+func resolved(deps base.Deps, allowGeneral bool, h func(base.Call) (base.Result, error)) func(base.Call) (base.Result, error) {
+	return func(c base.Call) (base.Result, error) {
+		if len(c.Args) > 0 && !(allowGeneral && c.Args[0] == topic.GeneralID) {
+			if c.Args[0] == topic.GeneralID {
+				return base.Result{}, checkID(c.Args[0])
+			}
+			id, err := link.TopicID(deps, c.Trace, c.Args[0])
+			if err != nil {
+				return base.Result{}, err
+			}
+			c.Args = append([]string{id}, c.Args[1:]...)
+		}
+		return h(c)
+	}
 }

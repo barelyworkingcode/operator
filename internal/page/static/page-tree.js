@@ -4,45 +4,66 @@
 // the owner's topic.ls in TOP, including every row's `topic` binding on any node. The tree never calls topic.members or uses a worker view.
 const TREE_KEY = "op-page-tree", TREE_OPEN_KEY = "op-page-tree-open", TREE_NONE = "none";
 const TREE_MODES = new Set(["node","topic","goals"]);
-const GOALS = {ls:[], ready:false, busy:false, again:false, sig:"", timer:0};
+const GOALS = makePoller({ls:[]}, {
+  can: hasChief,
+  sig: goalsSig,
+  load: async st=>{
+    st._prev=JSON.stringify([st.ready,st.ls]);
+    const r=await call(LOCAL,"goal.ls",{});
+    st.ls=r && Array.isArray(r.goals) ? r.goals : [];
+  },
+  onDone: st=>{ if(JSON.stringify([st.ready,st.ls])!==st._prev) publish("ui:nodes"); },
+  pollWhen: ()=>!document.hidden && hasChief() && !!document.querySelector(".treesw"),
+  retryUnready: true,
+});
 let treeModeCopy = "", treeOpenCopy = null;   // page-life copies for a localStorage that throws
 const treeSubs = new Set();
 let treeFind = "";   // the Closed search text, kept for the page's life
 
 function treeMode(){
-  try{ const v=localStorage.getItem(TREE_KEY); return TREE_MODES.has(v) ? v : "topic"; }catch(e){ return TREE_MODES.has(treeModeCopy) ? treeModeCopy : "topic"; }
+  const v=lsGet(TREE_KEY,treeModeCopy,true); return TREE_MODES.has(v) ? v : "topic";
 }
 function setTreeMode(m){
   const v=TREE_MODES.has(m) ? m : "topic";
   treeModeCopy=v;
-  try{ localStorage.setItem(TREE_KEY,v); }catch(e){}
-  if(v==="goals") goalsRefresh();
+  lsSet(TREE_KEY,v,true);
+  if(v==="goals") GOALS.refresh();
   publish("ui:nodes");
 }
 // the ids of the expanded rows; with nothing stored the No topic bucket is open and the topics are folded
 function treeOpenSet(){
-  let raw=null;
-  try{ raw=localStorage.getItem(TREE_OPEN_KEY); }catch(e){ return new Set(treeOpenCopy||[TREE_NONE]); }
-  try{ const a=raw===null ? [TREE_NONE] : JSON.parse(raw); return new Set(Array.isArray(a) ? a.filter(x=>typeof x==="string") : [TREE_NONE]); }catch(e){ return new Set([TREE_NONE]); }
+  const a=lsGet(TREE_OPEN_KEY,treeOpenCopy||[TREE_NONE]);
+  return new Set(Array.isArray(a) ? a.filter(x=>typeof x==="string") : [TREE_NONE]);
 }
 function treeToggle(key){
   const set=treeOpenSet();
-  if(!set.delete(key)) set.add(key);
+  toggleSet(set,key);
   treeOpenCopy=[...set];
-  try{ localStorage.setItem(TREE_OPEN_KEY,JSON.stringify(treeOpenCopy)); }catch(e){}
+  lsSet(TREE_OPEN_KEY,treeOpenCopy);
   publish("ui:nodes");
 }
 
 // topicTree groups the page's own rows by topic. A session is a member when its id is a participant, it is PM for the topic, or its
-// ps row holds the topic on any node. Ended rows outside open topics go to Closed; the rest go to `none`, chief first. Open topics rank by: needs you, newest message, newest created.
+// ps row holds the topic on any node. Ended rows outside open topics go to Closed; the rest go to `none`, chief first.
+// Open topics rank by state (needs-you, stalled, busy, idle, exited), then newest message, then newest created.
+const TOPIC_RANK={"needs-you":0,stalled:1,busy:2,idle:3,exited:4};
+function topicLight(r){
+  if(r.needs) return "needs-you";
+  const live=r.members.filter(s=>!isEnded(s));
+  if(!live.length) return "exited";
+  if(live.some(s=>s.state==="stalled")) return "stalled";
+  if(live.some(s=>s.state==="busy")) return "busy";
+  return "idle";
+}
 function topicTree(){
   const at=v=>Date.parse(v)||0, rows=Object.values(S), listed=new Set();
   const members=rec=>rows.filter(s=>(rec.participants||[]).some(p=>p.session===s.id) || s.lead_of===rec.id || s.topic===rec.id);
-  const rank=r=>[r.needs?1:0,at(r.rec.last_message_at),at(r.rec.created_at)];
   const open=TOP.ls.filter(r=>r.status!=="done").map(rec=>{
     const ms=members(rec); ms.forEach(s=>listed.add(s.id));
-    return {rec,members:ms.sort((a,b)=>ORDER[a.state]-ORDER[b.state]),needs:!!rec.waiting_on_owner || ms.some(s=>!!s.latest_question)};
-  }).sort((a,b)=>{ const x=rank(a), y=rank(b); return y[0]-x[0] || y[1]-x[1] || y[2]-x[2]; });
+    const r={rec,members:ms.sort((a,b)=>ORDER[a.state]-ORDER[b.state]),needs:!!rec.waiting_on_owner || ms.some(s=>!!s.latest_question)};
+    r.light=topicLight(r);
+    return r;
+  }).sort((a,b)=>TOPIC_RANK[a.light]-TOPIC_RANK[b.light] || at(b.rec.last_message_at)-at(a.rec.last_message_at) || at(b.rec.created_at)-at(a.rec.created_at));
   const chief=chiefId();
   const ended=rows.filter(s=>!listed.has(s.id) && s.id!==chief && isEnded(s))
     .sort((a,b)=>ORDER[a.state]-ORDER[b.state]);
@@ -69,7 +90,8 @@ function patchTreeHead(b,w){
       const x=el("button","",t); x.type="button"; x.dataset.act="tree-mode"; x.dataset.mode=m;
       x.addEventListener("click",()=>setTreeMode(m)); sw.appendChild(x);
     });
-    const nb=el("button","btn","+ New topic"); nb.type="button"; nb.dataset.act="tree-topic-new";
+    const nb=el("button","tplus","+"); nb.type="button"; nb.dataset.act="tree-topic-new";
+    nb.setAttribute("aria-label","New topic"); nb.title="New topic";
     const form=el("form","treenew"), input=el("input"), alert=el("div");
     input.type="text"; input.setAttribute("aria-label","Topic title"); input.placeholder="Topic title";
     alert.setAttribute("role","alert"); form.hidden=true; form.append(input,alert);
@@ -90,7 +112,7 @@ function patchTreeHead(b,w){
     w.before(h);
   }
   const m=treeMode(), gb=h.querySelector('[data-act="tree-mode"][data-mode="goals"]');
-  goalsTick();
+  GOALS.tick();
   h.querySelectorAll("[data-act=tree-mode]").forEach(x=>x.setAttribute("aria-pressed",String(x.dataset.mode===m)));
   if(gb){
     let c=gb.querySelector(".gcount");
@@ -105,25 +127,6 @@ function goalsSig(){
   const cid=chiefId(), s=cid && S[cid];
   return (cid||"")+"|"+((s && s.last_message_at)||"")+"|"+((s && s.turns)||0);
 }
-async function goalsRefresh(){
-  if(!hasChief()) return;
-  if(GOALS.busy){ GOALS.again=true; return; }
-  GOALS.busy=true; GOALS.sig=goalsSig();
-  const prev=JSON.stringify([GOALS.ready,GOALS.ls]);
-  try{
-    const r=await call(LOCAL,"goal.ls",{});
-    GOALS.ls=r && Array.isArray(r.goals) ? r.goals : [];
-    GOALS.ready=true;
-  }catch(e){}
-  GOALS.busy=false;
-  if(JSON.stringify([GOALS.ready,GOALS.ls])!==prev) publish("ui:nodes");
-  if(GOALS.again){ GOALS.again=false; goalsRefresh(); }
-}
-function goalsTick(){
-  if(!hasChief()) return;
-  if((!GOALS.ready && !GOALS.busy) || GOALS.sig!==goalsSig()) goalsRefresh();
-  if(!GOALS.timer) GOALS.timer=setInterval(()=>{ if(!document.hidden && hasChief() && document.querySelector(".treesw")) goalsRefresh(); },10000);
-}
 function goalRow(g){
   const row=el("div","grow"), head=el("div","ghead"), age=el("span","gage",g.created_at ? esc(agoShort(g.created_at)) : "");
   row.dataset.goal=g.id;
@@ -137,7 +140,7 @@ function patchGoalsView(b){
   if(!w){ w=el("div","nodes"); b.prepend(w); }
   patchTreeHead(b,w);
   w.dataset.tree="goals"; delete w.dataset.tready; delete w.dataset.rev;
-  goalsTick();
+  GOALS.tick();
   if(GOALS.ready) w.dataset.gready="1"; else delete w.dataset.gready;
   const box=w.querySelector(":scope > .treeneeds"); if(box) box.remove();
   const want=[];
@@ -222,50 +225,76 @@ function topicUnread(id){
   if(!t || !Array.isArray(t.entries)) return 0;
   return thrUnread(thr(cid), topModel(s), id);
 }
-function topicLight(r){
-  if(r.needs) return "needs-you";
-  const live=r.members.filter(s=>!isEnded(s));
-  return !live.length ? "exited" : live.some(s=>s.state==="busy") ? "busy" : "idle";
+function topicStateWord(st){ return st==="needs-you" ? "needs you" : stateLabel(st); }
+function topicLead(r){
+  return r.members.find(s=>s.lead_of===r.rec.id) || (r.rec.lead && r.members.find(s=>s.name===r.rec.lead)) || null;
 }
-function topicLastReport(r){
-  const lines=(TOP.logs[r.rec.id]||{}).lines||[];
-  for(let i=lines.length-1;i>=0;i--) if(lines[i].kind==="message") return lines[i].text||"";
-  return "no report yet";
+function topicAgeIso(r){
+  if(r.rec.last_message_at) return r.rec.last_message_at;
+  let best="", bestMs=0;
+  r.members.forEach(s=>{ const iso=s.last_message_at||s.since||"", ms=Date.parse(iso)||0; if(ms>bestMs){ bestMs=ms; best=iso; } });
+  return best || r.rec.created_at || "";
+}
+function topicWorkersSummary(r,lead){
+  const ws=r.members.filter(s=>s!==lead);
+  if(!ws.length) return "no workers";
+  const live=ws.filter(s=>!isEnded(s));
+  const st=live.filter(s=>eff(s)==="stalled").length;
+  const busy=live.filter(s=>eff(s)==="busy").length;
+  const parts=[ws.length+(ws.length===1?" worker":" workers")];
+  if(st) parts.push(st+" stalled");
+  if(busy) parts.push(busy+" busy");
+  if(!live.length) parts.push("all ended");
+  return parts.join(" · ");
+}
+function topicLastLine(r,lead){
+  if(lead && lead.last_line) return lead.last_line;
+  const m=r.members.find(s=>s.last_line);
+  return m ? m.last_line : "";
 }
 function topicDetail(r){
-  const detail=el("div","tdetail"), live=r.members.filter(s=>!isEnded(s)), question=r.members.find(s=>s.latest_question);
-  const working=!live.length ? "parked" : live.some(s=>s.state==="busy") ? "working" : "idle";
-  const waits=r.rec.waiting_on_owner ? "you" : question ? (question.name||question.id) : "nothing";
-  const workers=r.members.filter(s=>s.lead_of!==r.rec.id).length;
-  [["State",r.rec.status+" · "+working],["Sessions",r.members.length+" sessions · "+workers+" workers"],
-    ["Last report",topicLastReport(r)],["Waits on",waits]].forEach(([label,value])=>{
-    const line=el("div","tdetail-row");
-    line.append(el("span","tdetail-label",esc(label)),el("span",label==="Last report"?"treport":"",esc(value)));
-    detail.appendChild(line);
-  });
-  const actions=el("div","tdetail-actions"), id=r.rec.id;
+  const detail=el("div","tdetail"), actions=el("div","tdetail-actions"), id=r.rec.id;
   if(canMarkDone(r.rec)){
     const db=el("button","tbtn","Mark done"); db.type="button"; db.dataset.act="tree-done";
     topicAction(detail,db,"topic.done",id,pmRunning(r.rec)?"Stop PM and workers and mark done?":""); actions.appendChild(db);
   }
-  const open=el("button","tbtn","Open"); open.type="button"; open.dataset.act="tree-open";
-  open.addEventListener("click",()=>openTopic(id)); actions.appendChild(open);
+  const openBtn=el("button","tbtn","Open"); openBtn.type="button"; openBtn.dataset.act="tree-open";
+  openBtn.addEventListener("click",()=>openTopic(id)); actions.appendChild(openBtn);
   detail.appendChild(actions);
   return detail;
 }
 function topicRow(r,expanded){
-  const row=el("div","trow topen"+(r.needs?" needs":"")), id=r.rec.id, title=r.rec.title||id;
-  row.dataset.topic=id;
-  const caret=el("button","light-btn tlight"); caret.type="button"; caret.dataset.act="tree-toggle"; caret.setAttribute("aria-expanded",String(expanded));
-  caret.setAttribute("aria-label",(expanded?"Fold ":"Expand ")+title);
-  caret.appendChild(el("span","light "+topicLight(r)));
-  caret.addEventListener("click",()=>treeToggle(id));
-  const name=el("button","ttitle",`<span class="tn" title="${esc(title)}">${esc(title)}</span>`); name.type="button"; name.dataset.act="tree-open";
+  const st=r.light||topicLight(r), id=r.rec.id, title=r.rec.title||id, lead=topicLead(r);
+  const row=el("div","trow topen"+(st==="needs-you"?" needs":""));
+  row.dataset.topic=id; row.setAttribute("aria-expanded",String(expanded));
+  row.addEventListener("click",ev=>{ if(ev.target.closest("a,button")) return; treeToggle(id); });
+  const light=el("span","tlight",`<span class="light ${st}" title="${esc(topicStateWord(st))}"></span>`);
+  light.dataset.act="tree-toggle"; light.setAttribute("aria-expanded",String(expanded));
+  const name=el("button","ttitle",`<span class="tn" title="${esc(title)}">${esc(title)}</span>`);
+  name.type="button"; name.dataset.act="tree-open";
   name.addEventListener("click",()=>openTopic(id));
-  row.append(caret,name,el("span","tcount",String(r.members.length)));
-  const n=topicUnread(id);
-  if(n>0){ const u=el("span","tunread",String(n)); u.dataset.count=String(n); row.appendChild(u); }
-  if(r.needs) row.appendChild(el("span","tasks","asks you"));
+  const right=el("span","tright"), n=topicUnread(id);
+  if(n>0){ const u=el("span","tunread",String(n)); u.dataset.count=String(n); right.appendChild(u); }
+  right.appendChild(el("span","tage",esc(agoShort(topicAgeIso(r)))));
+  let iss="";
+  if(r.rec.issue){
+    const ref=(r.rec.project||"")+"#"+r.rec.issue, repo=r.rec.project && REFS.repos[r.rec.project] || "";
+    iss=repo ? `<a class="tiss" href="https://github.com/${esc(repo)}/issues/${esc(r.rec.issue)}" target="_blank" rel="noopener">${esc(ref)}</a>` : `<span class="tiss">${esc(ref)}</span>`;
+  }
+  const meta=el("div","tmeta ell",[iss,esc("PM "+(lead?topicStateWord(eff(lead)):"none")),esc(topicWorkersSummary(r,lead))].filter(Boolean).join(" · "));
+  let third;
+  if(st==="needs-you"){
+    const asker=r.members.find(s=>s.latest_question);
+    const askText=(asker && asker.latest_question && asker.latest_question.question) || topicLastLine(r,lead) || "Needs your answer";
+    third=el("div","taskrow");
+    third.appendChild(el("span","task ell",`<b>Asks you:</b> ${esc(firstLine(askText))}`));
+    const ans=el("button","tans","Answer"); ans.type="button"; ans.dataset.act="tree-answer";
+    ans.addEventListener("click",()=>{ if(asker) openPane(asker.id); else openTopic(id); });
+    third.appendChild(ans);
+  } else {
+    third=el("div","tlast ell",esc(firstLine(topicLastLine(r,lead))));
+  }
+  row.append(light,name,right,meta,third);
   if(expanded) row.appendChild(topicDetail(r));
   return row;
 }
@@ -278,13 +307,17 @@ function closedTopicRow(r){
   return row;
 }
 // a Closed header or sub-header; its stored key is flipped from the default (Closed, Older and Ended folded, This week and Last week open)
-function closedHead(key,label,n,isOpen,ready){
-  const row=el("div","trow tgroup"+((key==="closed" || key==="node-completed")?" treeclosed":"")); row.dataset.group=key;
+function closedHead(key,label,n,isOpen,ready,unit){
+  const isTop=key==="closed" || key==="node-completed";
+  const row=el("div","trow tgroup"+(isTop?" treeclosed":"")+(unit?" tsub":"")); row.dataset.group=key;
   if(ready) row.dataset.ready="1";
-  const caret=el("button","tcaret"); caret.type="button"; caret.dataset.act="tree-toggle"; caret.setAttribute("aria-expanded",String(isOpen));
-  caret.setAttribute("aria-label",(isOpen?"Fold ":"Expand ")+label);
-  caret.addEventListener("click",()=>treeToggle("flip:"+key));
-  row.append(caret,el("span","ttitle",`<span class="tn">${esc(label)}</span>`),el("span","tcount",String(n)));
+  const caret=treeCaret("tcaret",label,isOpen,"flip:"+key);
+  if(unit){
+    const noun=n===1 ? unit : unit+"s";
+    row.append(caret,el("span","tsublbl",`${esc(label)} <span class="tsubn">· ${n} ${noun}</span>`));
+  } else {
+    row.append(caret,el("span","ttitle",`<span class="tn">${esc(label)}</span>`),el("span","tcount",String(n)));
+  }
   return row;
 }
 function closedSearchRow(ready){
@@ -296,12 +329,28 @@ function closedSearchRow(ready){
   return row;
 }
 function noTopicRow(n,expanded){
-  const row=el("div","trow tnone"); row.dataset.topic=TREE_NONE;
-  const caret=el("button","tcaret"); caret.type="button"; caret.dataset.act="tree-toggle"; caret.setAttribute("aria-expanded",String(expanded));
-  caret.setAttribute("aria-label",(expanded?"Fold ":"Expand ")+"No topic");
-  caret.addEventListener("click",()=>treeToggle(TREE_NONE));
-  row.append(caret,el("span","ttitle",`<span class="tn">No topic</span>`),el("span","tcount",String(n)));
+  const row=el("div","trow tsub tnone"); row.dataset.topic=TREE_NONE;
+  const caret=treeCaret("tcaret","No topic",expanded,TREE_NONE);
+  row.append(caret,el("span","tsublbl",`No topic <span class="tsubn">· ${n} ${n===1?"session":"sessions"}</span>`));
   return row;
+}
+function topicMemberRow(s,chief,topicId){
+  const st=eff(s), ttl=titleOf(s,s.id===chief), age=agoShort(s.last_message_at||s.since);
+  const r=el("button","srow "+(topicId?"mem":"tnone-row")+(open.includes(s.id)||s.id===chief?" open":""));
+  r.type="button"; r.dataset.sid=s.id;
+  if(topicId){
+    const who=s.lead_of===topicId ? "PM" : s.role==="chief" ? "" : s.role || "";
+    r.innerHTML=`<span class="light ${lightOf(st)}" title="${esc(stateLabel(st))}"></span>`+
+      `<span class="mname ell" title="${esc(ttl)}">${who?`<span class="mrole">${esc(who)}</span> · `:""}${esc(ttl)} <span class="mnode">· ${esc(s.node)}</span></span>`+
+      `<span class="mage">${esc(topicStateWord(st)+(age?" "+age:""))}</span>`+
+      (s.last_line?`<span class="mll ell">${esc(firstLine(s.last_line))}</span>`:"");
+  } else {
+    r.innerHTML=`<span class="light ${lightOf(st)}" title="${esc(stateLabel(st))}"></span>`+
+      `<span class="st ell" title="${esc(ttl)}">${esc(ttl)}</span><span class="tage">${esc(age)}</span>`+
+      `<span class="tmeta ell">${esc(topicStateWord(st)+" · "+s.node)}</span>`;
+  }
+  r.addEventListener("click",()=>{ if(swiped===s.id){ swiped=null; publish("ui:nodes"); return; } openPane(s.id); });
+  return swipeRow(s,r,s.id===chief);
 }
 // a member row is the Node list's own session row with the node's name in front of its details
 function memberRow(s,chief){
@@ -313,6 +362,7 @@ function patchTopicTree(b){
   let w=b.querySelector(":scope > .nodes");
   if(!w){ w=el("div","nodes"); b.prepend(w); }
   patchTreeHead(b,w);
+  const nb=w.querySelector(":scope > .treeneeds"); if(nb) nb.remove();
   w.dataset.tree="topic";
   const chief=chiefId();
   treeTopics(chief);
@@ -323,16 +373,17 @@ function patchTopicTree(b){
   if(!NODES.length) want.push({key:"loading",sig:"",make:()=>el("div","empty-note","Loading nodes…")});
   const ended=Object.values(S).filter(clearable);
   if(ended.length) want.push({key:"clear",sig:"",make:()=>clearEndedBtn(ended.length)});
-  const memberWant=(prefix,s)=>({key:prefix+s.id,sig:JSON.stringify([s,open.includes(s.id),s.id===chief,swiped===s.id,!!busyAct[s.id],isDown(s.node)]),make:()=>memberRow(s,chief)});
+  const sessSig=s=>JSON.stringify([s,open.includes(s.id),s.id===chief,swiped===s.id,!!busyAct[s.id],isDown(s.node),agoShort(s.last_message_at||s.since)]);
+  const memberWant=(prefix,s)=>({key:prefix+s.id,sig:sessSig(s),make:()=>memberRow(s,chief)});
   groups.open.forEach(r=>{
-    const x=expanded.has(r.rec.id);
-    want.push({key:"t:"+r.rec.id,sig:JSON.stringify([r.rec.title,r.rec.id,r.needs,r.members.length,x,canMarkDone(r.rec),pmRunning(r.rec),topicUnread(r.rec.id),topicLight(r),r.rec.waiting_on_owner,topicLastReport(r),r.rec.status,r.members.map(s=>[s.id,s.name,s.lead_of,s.latest_question,s.state])]),make:()=>topicRow(r,x)});
-    if(x) r.members.forEach(s=>want.push(memberWant("m:"+r.rec.id+":",s)));
+    const x=expanded.has(r.rec.id), repo=r.rec.project && REFS.repos[r.rec.project] || "";
+    want.push({key:"t:"+r.rec.id,sig:JSON.stringify([r.rec.title,r.rec.id,r.rec.issue,r.rec.project,repo,r.needs,r.light,x,canMarkDone(r.rec),pmRunning(r.rec),topicUnread(r.rec.id),r.rec.waiting_on_owner,r.rec.status,agoShort(topicAgeIso(r)),r.members.map(s=>[s.id,s.name,s.lead_of,s.role,eff(s),s.last_line,s.latest_question&&s.latest_question.question])]),make:()=>topicRow(r,x)});
+    if(x) r.members.forEach(s=>want.push({key:"m:"+r.rec.id+":"+s.id,sig:sessSig(s),make:()=>topicMemberRow(s,chief,r.rec.id)}));
   });
   if(groups.none.length){
     const x=expanded.has(TREE_NONE);
     want.push({key:"t:none",sig:JSON.stringify([groups.none.length,x]),make:()=>noTopicRow(groups.none.length,x)});
-    if(x) groups.none.forEach(s=>want.push(memberWant("m:none:",s)));
+    if(x) groups.none.forEach(s=>want.push({key:"m:none:"+s.id,sig:sessSig(s),make:()=>topicMemberRow(s,chief,"")}));
   }
   const total=groups.closed.week.length+groups.closed.last.length+groups.closed.older.length+groups.ended.length;
   if(total){
@@ -341,18 +392,18 @@ function patchTopicTree(b){
     const hit=g=>q ? groups.closed[g].filter(r=>(r.rec.title||r.rec.id).toLowerCase().includes(q)) : groups.closed[g];
     const shown={week:hit("week"),last:hit("last"),older:hit("older")};
     const gOpen=q ? true : isOpen("closed",false);
-    want.push({key:"closed",sig:JSON.stringify([total,gOpen,ready]),make:()=>closedHead("closed","Closed ("+total+")",total,gOpen,ready)});
+    want.push({key:"closed",sig:JSON.stringify([total,gOpen,ready]),make:()=>closedHead("closed","Closed",total,gOpen,ready,"topic")});
     if(gOpen){
       want.push({key:"closed-search",sig:String(ready),make:()=>closedSearchRow(ready)});
       [["week","This week",true],["last","Last week",true],["older","Older",false]].forEach(([g,label,def])=>{
         if(q && !shown[g].length) return;
         const x=q ? true : isOpen(g,def);
-        want.push({key:"cg:"+g,sig:JSON.stringify([shown[g].length,x]),make:()=>closedHead("closed:"+g,label,shown[g].length,x,false)});
+        want.push({key:"cg:"+g,sig:JSON.stringify([shown[g].length,x]),make:()=>closedHead("closed:"+g,label,shown[g].length,x,false,"topic")});
         if(x) shown[g].forEach(r=>want.push({key:"c:"+r.rec.id,sig:JSON.stringify([r.rec.title]),make:()=>closedTopicRow(r)}));
       });
       if(!q && groups.ended.length){
         const x=isOpen("closed:ended",false), n=groups.ended.length;
-        want.push({key:"cg:ended",sig:JSON.stringify([n,x]),make:()=>closedHead("closed:ended","Ended",n,x,false)});
+        want.push({key:"cg:ended",sig:JSON.stringify([n,x]),make:()=>closedHead("closed:ended","Ended",n,x,false,"session")});
         if(x) groups.ended.forEach(s=>want.push(memberWant("m:ended:",s)));
       }
     }
@@ -360,7 +411,6 @@ function patchTopicTree(b){
   const rf=refusedPart(); if(rf) want.push({key:"refused",sig:rf.outerHTML,make:()=>rf});
   syncKeyed(w,want);
   syncClearEnded(w,ended.length);
-  patchNeedsSection(b,groups);
   patchUsage(b,w);
 }
 

@@ -27,21 +27,13 @@ func TestJourneySelfUpgrade(t *testing.T) {
 	t.Setenv("OP_SERVICE_CTL", serviceSeam(t))
 	opc := f.StartNode(t, "opc", fx.NoJoin())
 	opn := f.StartNode(t, "opn", fx.NoJoin(), fx.NoTool())
-	ok := func(t *testing.T, what string, r fx.Result) {
-		t.Helper()
-		if r.Exit != 0 {
-			t.Fatalf("%s: exit %d: %s%s", what, r.Exit, r.Stdout, r.Stderr)
-		}
-	}
 	var session, fifo string
 	top := t
 	var pid, loop int
 	pidOf := func(t *testing.T) int {
 		t.Helper()
-		r := opn.Op(t, "node", "up", "--json")
-		ok(t, "node up", r)
 		var d struct{ PID int }
-		r.JSON(t, &d)
+		opn.MustOpJSON(t, &d, "node", "up", "--json")
 		return d.PID
 	}
 	type upgrade struct {
@@ -100,14 +92,14 @@ func TestJourneySelfUpgrade(t *testing.T) {
 		net := filepath.Join(fx.Root(), "net-"+fx.Name(t, "su"))
 		// Both nodes run a writable installed copy: the chief swaps to its own store's build too.
 		install(t, opc)
-		ok(t, "join opc", opc.Op(t, "node", "join", "--loop", net, "--name", opc.Name, "--tag", "tag:op-chief"))
+		opc.MustOp(t, "node", "join", "--loop", net, "--name", opc.Name, "--tag", "tag:op-chief")
 		opc.StartChief(t)
 		top.Cleanup(func() { opc.Op(top, "template", "destroy", tmplName) })
-		ok(t, "template create", opc.Op(t, "template", "create", tmplName))
+		opc.MustOp(t, "template", "create", tmplName)
 		install(t, opn)
-		ok(t, "join opn", opn.Op(t, "node", "join", "--loop", net, "--name", opn.Name, "--tag", "tag:op"))
-		ok(t, "add opn", opc.Op(t, "node", "add", opn.Name))
-		ok(t, "set opn", opc.Op(t, "node", "set", opn.Name, "--isolation", "host", "--offers", "container=docker"))
+		opn.MustOp(t, "node", "join", "--loop", net, "--name", opn.Name, "--tag", "tag:op")
+		opc.MustOp(t, "node", "add", opn.Name)
+		opc.MustOp(t, "node", "set", opn.Name, "--isolation", "host", "--offers", "container=docker")
 		fx.Eventually(t, 30*time.Second, func() bool {
 			r := opn.Op(t, "node", "top", "--json")
 			return r.Exit == 0 && strings.Contains(r.Stdout, `"synced_at":"2`)
@@ -116,7 +108,7 @@ func TestJourneySelfUpgrade(t *testing.T) {
 			t.Fatalf("opn already runs %q (facts %q)", v, fv)
 		}
 		fx.Eventually(t, 30*time.Second, func() bool { return opn.Op(t, "template", "show", tmplName).Exit == 0 })
-		ok(t, "template build", opn.Op(t, "template", "build", tmplName))
+		opn.MustOp(t, "template", "build", tmplName)
 		var built bool
 		if beforeRev, built = tmplShow(tmplName); beforeRev == "" || !built {
 			t.Fatalf("template %s before upgrade: rev=%q built=%v", tmplName, beforeRev, built)
@@ -125,25 +117,18 @@ func TestJourneySelfUpgrade(t *testing.T) {
 
 	t.Run("2 a turn is held on opn", func(t *testing.T) {
 		session = opn.Session(top)
-		dir := top.TempDir()
-		if err := os.Chmod(dir, 0o777); err != nil {
-			t.Fatal(err)
-		}
-		fifo = filepath.Join(dir, "hold")
-		if out, err := exec.Command("mkfifo", "-m", "666", fifo).CombinedOutput(); err != nil {
-			t.Fatalf("mkfifo: %v: %s", err, out)
-		}
-		ok(t, "send", opn.Op(t, "send", session, "standin hold "+fifo))
+		fifo = fx.MkFIFO(top, "", "hold")
+		opn.MustOp(t, "send", session, "standin hold "+fifo)
 		opn.WaitState(t, session, "busy")
 		pid = pidOf(t)
 	})
 
 	if !t.Run("3 release add and sync: opn waits", func(t *testing.T) {
-		ok(t, "release add", opc.Op(t, "release", "add", "--json", stage(t, "op-next", "op-"+runtime.GOOS+"-"+runtime.GOARCH)))
+		opc.MustOp(t, "release", "add", "--json", stage(t, "op-next", "op-"+runtime.GOOS+"-"+runtime.GOARCH))
 		// The chief holds the store and is idle, so it swaps to the build too.
 		waitUpgraded(t, opc, "next")
 		chiefIdle(t, opc, "next")
-		ok(t, "sync", opc.Op(t, "node", "sync", opn.Name))
+		opc.MustOp(t, "node", "sync", opn.Name)
 		fx.Eventually(t, 30*time.Second, func() bool {
 			u := topUpgrade()
 			return u != nil && u.Version == "next" && u.State == "waiting" && len(u.Busy) == 1 && u.Busy[0] == session
@@ -196,12 +181,12 @@ func TestJourneySelfUpgrade(t *testing.T) {
 		if row.Reason != "upgrade" {
 			t.Fatalf("reason %q, want upgrade", row.Reason)
 		}
-		ok(t, "resume", opn.Op(t, "resume", session))
+		opn.MustOp(t, "resume", session)
 		opn.WaitState(t, session, "idle")
 	})
 
 	t.Run("6 a node that was down installs the release when it starts", func(t *testing.T) {
-		ok(t, "node down", opn.Op(t, "node", "down"))
+		opn.MustOp(t, "node", "down")
 		// A stop exits 0, so the service loop ends and the node stays down.
 		fx.Eventually(t, 30*time.Second, func() bool { _, err := os.Stat(fmt.Sprintf("/proc/%d", loop)); return os.IsNotExist(err) })
 		// Local projects.json is backed up and dropped on sync; self-upgrade and facts reporting still run.
@@ -213,7 +198,7 @@ func TestJourneySelfUpgrade(t *testing.T) {
 		if err := os.WriteFile(kept, []byte("stale"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		ok(t, "release add", opc.Op(t, "release", "add", stage(t, "op", "op-"+runtime.GOOS+"-"+runtime.GOARCH)))
+		opc.MustOp(t, "release", "add", stage(t, "op", "op-"+runtime.GOOS+"-"+runtime.GOARCH))
 		waitUpgraded(t, opc, "dev")
 		chiefIdle(t, opc, "dev")
 		// The service starts the node so exit 75 restarts it on the new build.
@@ -239,7 +224,7 @@ func TestJourneySelfUpgrade(t *testing.T) {
 
 	t.Run("7 a chief the node cannot hello still upgrades it", func(t *testing.T) {
 		// op-zero is stamped proto 99 / min 99: opc refuses opn's hello, so only port 7182 can carry the build.
-		ok(t, "release add", opc.Op(t, "release", "add", stage(t, "op-zero", "op-"+runtime.GOOS+"-"+runtime.GOARCH)))
+		opc.MustOp(t, "release", "add", stage(t, "op-zero", "op-"+runtime.GOOS+"-"+runtime.GOARCH))
 		// No login: the fixture CLI cannot hello a proto-99 node.
 		fx.Eventually(t, 60*time.Second, func() bool {
 			rec := upgradeRec(t, opc)

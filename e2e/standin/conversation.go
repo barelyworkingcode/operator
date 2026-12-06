@@ -53,8 +53,23 @@ func checkConversation(id string, args []string) error {
 	return nil
 }
 
-func readConversation(id string) []string {
-	b, _ := os.ReadFile(conversationPath(id))
+func appendLine(path, line string) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(line + "\n")
+}
+
+func readLines(path string) []string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
 	var out []string
 	for _, l := range strings.Split(string(b), "\n") {
 		if l != "" {
@@ -63,51 +78,24 @@ func readConversation(id string) []string {
 	}
 	return out
 }
+
+func readConversation(id string) []string { return readLines(conversationPath(id)) }
 
 // typedPath holds the lines typed in the terminal since the headless harness last ran. The real
 // tool shows them on resume; the stand-in writes them to the stream as user lines.
 func typedPath(id string) string { return conversationPath(id) + ".typed" }
 
-func rememberTyped(id, line string) {
-	if err := os.MkdirAll(filepath.Dir(typedPath(id)), 0o700); err != nil {
-		return
-	}
-	f, err := os.OpenFile(typedPath(id), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.WriteString(line + "\n")
-}
+func rememberTyped(id, line string) { appendLine(typedPath(id), line) }
 
 // takeTyped returns the typed lines and forgets them.
 func takeTyped(id string) []string {
-	b, err := os.ReadFile(typedPath(id))
-	if err != nil {
-		return nil
-	}
-	_ = os.Remove(typedPath(id))
-	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
-		if l != "" {
-			out = append(out, l)
-		}
-	}
+	p := typedPath(id)
+	out := readLines(p)
+	_ = os.Remove(p)
 	return out
 }
 
-func remember(id, line string) {
-	// The first message creates the conversation.
-	if err := os.MkdirAll(filepath.Dir(conversationPath(id)), 0o700); err != nil {
-		return
-	}
-	f, err := os.OpenFile(conversationPath(id), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.WriteString(line + "\n")
-}
+func remember(id, line string) { appendLine(conversationPath(id), line) }
 
 func recallReply(earlier []string) string {
 	return "recall: " + strings.Join(earlier, " | ")

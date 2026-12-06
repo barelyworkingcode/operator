@@ -26,14 +26,10 @@ func TestNodeRefusalsOK(t *testing.T) {
 	if r := op1.AsWorker(t, worker, "stats", target); r.Exit != 13 {
 		t.Fatalf("worker stats: exit %d, want 13: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}
-	r := op1.Op(t, "node", "refusals", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("refusals: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Refusals []entry `json:"refusals"`
 	}
-	r.JSON(t, &doc)
+	r := op1.MustOpJSON(t, &doc, "node", "refusals", "--json")
 	found := false
 	for _, e := range doc.Refusals {
 		if strings.Contains(e.Caller, worker) && e.Method == "stats" && e.Target == target {
@@ -44,8 +40,7 @@ func TestNodeRefusalsOK(t *testing.T) {
 	if !found {
 		t.Fatalf("no denied stats refusal for %s in %s", worker, r.Stdout)
 	}
-	txt := op1.Op(t, "node", "refusals")
-	if txt.Exit != 0 || !strings.Contains(txt.Stdout, worker) || !strings.Contains(txt.Stdout, "stats "+target) {
-		t.Fatalf("refusals text: exit %d: %s%s", txt.Exit, txt.Stdout, txt.Stderr)
+	if txt := op1.MustOp(t, "node", "refusals"); !strings.Contains(txt.Stdout, worker) || !strings.Contains(txt.Stdout, "stats "+target) {
+		t.Fatalf("refusals text: %s%s", txt.Stdout, txt.Stderr)
 	}
 }

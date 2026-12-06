@@ -1,6 +1,6 @@
 // The Terminal view of a terminal session: xterm.js draws what the node's `terminal` stream carries.
 // Terminal output is untrusted. It reaches the page only through xterm's write(): never innerHTML, no title
-// handler, no clipboard or link addon, an empty link handler, and no key leaves the page while input is off.
+// handler, no clipboard or link addon, an empty OSC 8 link handler, a page-owned provider that opens plain http(s) URLs only, and no key leaves the page while input is off.
 (() => {
 "use strict";
 const FIT_QUIET_MS = 150;  // no browser event ends a window resize or a keyboard step; a gutter drag has its pointer-up
@@ -96,6 +96,17 @@ function start(v, Terminal, api){
     macOptionClickForcesSelection: true, // Option-drag selects on a Mac, as Shift does elsewhere
     theme: {background: "#12171a", foreground: "#dde3e8"}});
   v.term = t;
+  t.registerLinkProvider({provideLinks(y, done){
+    const line = t.buffer.active.getLine(y - 1);
+    if(!line) return done(undefined);
+    const links = [];
+    for(const m of line.translateToString(true).matchAll(/https?:\/\/[^\s<>"'`]+/g)){
+      const url = m[0].replace(/[.,;:!?)\]}]+$/, "");
+      links.push({text: url, range: {start: {x: m.index + 1, y}, end: {x: m.index + url.length, y}},
+        activate(){ window.open(url, "_blank", "noopener"); }});
+    }
+    done(links.length ? links : undefined);
+  }});
   t.open(v.screen);
   const enc = new TextEncoder();
   t.onData(d => sendKeys(v, enc.encode(d)));

@@ -353,14 +353,7 @@ func (r *nodeRun) registerHandlers() {
 		}
 		return DownResult{PID: os.Getpid(), SessionsStopped: r.stopped}, nil
 	})
-	var sessions sessionCloser
-	for _, s := range opts.Services {
-		if sc, ok := s.(sessionCloser); ok {
-			sessions = sc
-			break
-		}
-	}
-	srv.Handle("node.set", nodeSetHandler(opts.StateDir, sessions, opts.Logger))
+	srv.Handle("node.set", nodeSetHandler(opts.StateDir))
 	srv.HandleBytes("node.restart", up.restart)
 	srv.HandleBytes("shell", shellHandler(opts.Logger, srv.Container))
 	wg := workerGit{container: srv.Container, work: workerWork}
@@ -576,24 +569,8 @@ func closeServicesByDeadline(ctx context.Context, services []Service, limit time
 // Down asks the node to stop and returns after its node.lock is free and
 // the node process has exited. ErrNotRunning when none runs.
 func Down(ctx context.Context, stateDir, trace, session, token, credential string) (DownResult, error) {
-	conn, err := Dial(ctx, stateDir)
-	if err != nil {
-		return DownResult{}, err
-	}
-	defer context.AfterFunc(ctx, func() { conn.Close() })()
-
 	var res DownResult
-	err = func() error {
-		defer conn.Close()
-		ours, err := protocol.Current()
-		if err != nil {
-			return err
-		}
-		w, r := protocol.NewWriter(conn), protocol.NewReader(conn)
-		hello := protocol.Hello{Version: ours, OpVersion: buildinfo.Version, Commit: buildinfo.Commit, Session: session, Token: token, Credential: credential}
-		if _, err := exchange(w, r, "1", "hello", trace, hello); err != nil {
-			return err
-		}
+	err := withHello(ctx, stateDir, trace, protocol.Hello{Session: session, Token: token, Credential: credential}, func(w *protocol.Writer, r *protocol.Reader, _ json.RawMessage) error {
 		raw, err := exchange(w, r, "2", "node.down", trace, struct{}{})
 		if err != nil {
 			return err
@@ -602,7 +579,7 @@ func Down(ctx context.Context, stateDir, trace, session, token, credential strin
 			return fmt.Errorf("decode the node.down result: %w", err)
 		}
 		return nil
-	}()
+	})
 	if err != nil {
 		return DownResult{}, err
 	}
@@ -619,27 +596,72 @@ func Down(ctx context.Context, stateDir, trace, session, token, credential strin
 	return res, nil
 }
 
+func withHello(ctx context.Context, stateDir, trace string, hello protocol.Hello, fn func(*protocol.Writer, *protocol.Reader, json.RawMessage) error) error {
+	conn, err := Dial(ctx, stateDir)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	ours, err := protocol.Current()
+	if err != nil {
+		return err
+	}
+	hello.Version, hello.OpVersion, hello.Commit = ours, buildinfo.Version, buildinfo.Commit
+	w, r := protocol.NewWriter(conn), protocol.NewReader(conn)
+	raw, err := exchange(w, r, "1", "hello", trace, hello)
+	if err != nil {
+		return err
+	}
+	if fn == nil {
+		return nil
+	}
+	return fn(w, r, raw)
+}
+
 const processExitWait = 30 * time.Second
+
+// watchExit closes the returned channel once proc.Gone(pid) is true, or stops when ctx ends.
+func watchExit(ctx context.Context, pid int, interval time.Duration) <-chan struct{} {
+	exited := make(chan struct{})
+	if proc.Gone(pid) {
+		close(exited)
+		return exited
+	}
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if proc.Gone(pid) {
+					close(exited)
+					return
+				}
+			}
+		}
+	}()
+	return exited
+}
 
 // waitProcessGone polls until pid no longer exists, for at most processExitWait.
 func waitProcessGone(ctx context.Context, pid int) error {
 	if pid <= 0 {
 		return nil
 	}
-	deadline := time.NewTimer(processExitWait)
-	defer deadline.Stop()
-	tick := time.NewTicker(5 * time.Millisecond)
-	defer tick.Stop()
-	for !proc.Gone(pid) {
-		select {
-		case <-ctx.Done():
+	wctx, cancel := context.WithTimeout(ctx, processExitWait)
+	defer cancel()
+	select {
+	case <-watchExit(wctx, pid, 5*time.Millisecond):
+		return nil
+	case <-wctx.Done():
+		if ctx.Err() != nil {
 			return fmt.Errorf("wait for node process %d to exit: %w", pid, ctx.Err())
-		case <-deadline.C:
-			return fmt.Errorf("node process %d still running %s after it released node.lock", pid, processExitWait)
-		case <-tick.C:
 		}
+		return fmt.Errorf("node process %d still running %s after it released node.lock", pid, processExitWait)
 	}
-	return nil
 }
 
 func exchange(w *protocol.Writer, r *protocol.Reader, id, method, trace string, params any) (json.RawMessage, error) {

@@ -12,6 +12,7 @@ import (
 
 	"barelyworkingcode/operator/internal/atomicfile"
 	"barelyworkingcode/operator/internal/hosts"
+	"barelyworkingcode/operator/internal/mcp"
 )
 
 func backupPath(base, suffix string, now time.Time) string {
@@ -70,7 +71,7 @@ func migrateLocalConfig(stateDir string, now time.Time, log func(level, op, stat
 		}
 	}
 
-	for _, name := range []string{"projects.json", "software.json"} {
+	for _, name := range []string{"projects.json", "software.json", mcp.FileName, mcp.GrantFileName} {
 		src := filepath.Join(stateDir, name)
 		if _, err := os.Lstat(src); err != nil {
 			note(name, src, "", err)
@@ -85,26 +86,31 @@ func migrateLocalConfig(stateDir string, now time.Time, log func(level, op, stat
 	}
 
 	hpath := filepath.Join(stateDir, hosts.FileName)
-	dst, err := rewriteFile(hpath, now, func(raw []byte) (any, bool, error) {
-		var f hosts.File
-		if err := json.Unmarshal(raw, &f); err != nil {
-			return nil, false, fmt.Errorf("decode %s: %w", hosts.FileName, err)
-		}
-		changed := false
-		for i := range f.Hosts {
-			if f.Hosts[i].Name == hosts.Local && (len(f.Hosts[i].Tools) > 0 || len(f.Hosts[i].Secrets) > 0) {
-				f.Hosts[i].Tools, f.Hosts[i].Secrets, changed = nil, nil, true
+	var dst string
+	err := hosts.WithLock(stateDir, func() error {
+		var rerr error
+		dst, rerr = rewriteFile(hpath, ".pre-chiefpin", now, func(raw []byte, _ string) (any, bool, error) {
+			var f hosts.File
+			if err := json.Unmarshal(raw, &f); err != nil {
+				return nil, false, fmt.Errorf("decode %s: %w", hosts.FileName, err)
 			}
-		}
-		if !changed {
-			return nil, false, nil
-		}
-		return f, false, nil
+			changed := false
+			for i := range f.Hosts {
+				if f.Hosts[i].Name == hosts.Local && (len(f.Hosts[i].Tools) > 0 || len(f.Hosts[i].Secrets) > 0) {
+					f.Hosts[i].Tools, f.Hosts[i].Secrets, changed = nil, nil, true
+				}
+			}
+			if !changed {
+				return nil, false, nil
+			}
+			return f, false, nil
+		})
+		return rerr
 	})
 	note(hosts.FileName, hpath, dst, err)
 
 	spath := filepath.Join(stateDir, "secrets.json")
-	dst, err = rewriteFile(spath, now, func(raw []byte) (any, bool, error) {
+	dst, err = rewriteFile(spath, ".pre-chiefpin", now, func(raw []byte, _ string) (any, bool, error) {
 		var doc struct {
 			Secrets []json.RawMessage `json:"secrets"`
 		}
@@ -131,18 +137,18 @@ func migrateLocalConfig(stateDir string, now time.Time, log func(level, op, stat
 	return migrated, errors.Join(errs...)
 }
 
-func rewriteFile(path string, now time.Time, strip func([]byte) (any, bool, error)) (string, error) {
+func rewriteFile(path, suffix string, now time.Time, strip func(raw []byte, dst string) (any, bool, error)) (string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	out, remove, err := strip(raw)
+	dst := backupPath(path, suffix, now)
+	out, remove, err := strip(raw, dst)
 	if err != nil || (out == nil && !remove) {
 		return "", err
 	}
-	dst := backupPath(path, ".pre-chiefpin", now)
 	if err := atomicfile.Write(dst, raw, 0o600); err != nil {
-		return "", err
+		return "", fmt.Errorf("backup %s: %w", filepath.Base(path), err)
 	}
 	if remove {
 		err = os.Remove(path)
@@ -150,7 +156,7 @@ func rewriteFile(path string, now time.Time, strip func([]byte) (any, bool, erro
 		err = atomicfile.WriteJSON(path, out, 0o600)
 	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("write %s: %w", filepath.Base(path), err)
 	}
 	return dst, nil
 }

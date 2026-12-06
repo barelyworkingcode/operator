@@ -146,6 +146,16 @@ func hasAny(labels map[string]string, keys ...string) bool {
 	return false
 }
 
+func isOpContainer(labels map[string]string) bool { return hasAny(labels, opLabels...) }
+
+func isOpVolume(labels map[string]string) bool {
+	return labels[container.VolumeLabelKey] == container.VolumeLabelValue
+}
+
+func isOpImage(labels map[string]string) bool {
+	return hasAny(labels, container.RecipeLabel, container.BuiltLabel, container.TemplateLabel, container.BuiltByLabel)
+}
+
 // owner says whether labels name this node: "" for its own, else the reason to keep.
 func (r *run) owner(labels map[string]string, key string) string {
 	switch id := labels[key]; {
@@ -164,20 +174,20 @@ func (r *run) keep(kind, name, reason string, at time.Time) {
 func (r *run) containers(ctx context.Context) {
 	for _, c := range r.all {
 		switch {
-		case !hasAny(c.Labels, opLabels...):
+		case !isOpContainer(c.Labels):
 			r.keep("container", c.Name, NotOp, c.FinishedAt)
 			continue
 		case r.owner(c.Labels, container.NodeIDLabel) != "":
 			r.keep("container", c.Name, r.owner(c.Labels, container.NodeIDLabel), c.FinishedAt)
-			continue
-		case r.rows[c.Name]:
-			r.keep("container", c.Name, HostRow, c.FinishedAt)
 			continue
 		case c.State != "exited":
 			r.keep("container", c.Name, Running, c.FinishedAt)
 			continue
 		case c.FinishedAt.After(r.cut):
 			r.keep("container", c.Name, Young, c.FinishedAt)
+			continue
+		case r.rows[c.Name]:
+			r.keep("container", c.Name, HostRow, c.FinishedAt)
 			continue
 		}
 		if !r.o.DryRun {
@@ -208,7 +218,7 @@ func (r *run) volumes(ctx context.Context) error {
 	for _, v := range vols {
 		owner := r.owner(v.Labels, container.NodeIDLabel)
 		switch {
-		case v.Labels[container.VolumeLabelKey] != container.VolumeLabelValue:
+		case !isOpVolume(v.Labels):
 			r.keep("volume", v.Name, NotOp, v.CreatedAt)
 			continue
 		// Legacy op-* volumes created before node-id labelling fall through to host_row/in_use/young.
@@ -244,7 +254,7 @@ func (r *run) images(ctx context.Context) error {
 	var ours []container.HeldImage
 	for _, im := range imgs {
 		switch {
-		case !hasAny(im.Labels, container.RecipeLabel, container.BuiltLabel, container.TemplateLabel, container.BuiltByLabel):
+		case !isOpImage(im.Labels):
 			r.keep("image", imageName(im), NotOp, time.Time{})
 		case r.owner(im.Labels, container.BuiltByLabel) != "":
 			r.keep("image", imageName(im), r.owner(im.Labels, container.BuiltByLabel), builtAt(im))

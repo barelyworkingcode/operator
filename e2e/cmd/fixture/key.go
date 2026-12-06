@@ -2,31 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"barelyworkingcode/operator/e2e/fx"
 	"barelyworkingcode/operator/internal/tsapi"
 )
-
-func readChiefSecret() (string, error) {
-	path := os.Getenv("OPTEST_WIRE_CHIEF_SECRET_FILE")
-	if path == "" {
-		if value, ok := os.LookupEnv("OPTEST_WIRE_CHIEF_SECRET"); ok {
-			return strings.TrimSpace(value), nil
-		}
-		path = filepath.Join(fx.Root(), "wire", "chief-secret")
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", errors.New("no dev tailnet chief credential; run with --net tailscale and bind TS_DEV_CHIEF_KEY")
-	}
-	return strings.TrimSpace(string(b)), nil
-}
 
 // mintKey makes one ephemeral, pre-authorised join key on the dev tailnet.
 func mintKey(chief bool) (string, error) {
@@ -37,7 +18,7 @@ func mintKey(chief bool) (string, error) {
 	)
 	if chief {
 		tag = "tag:op-chief"
-		secret, err = readChiefSecret()
+		secret, err = fx.ReadWireChiefSecret(fx.Root())
 	} else {
 		secret, err = fx.ReadWireSecret()
 	}

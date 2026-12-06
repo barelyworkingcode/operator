@@ -147,20 +147,12 @@ func (s *Service) pull(_ context.Context, req serve.Request) (any, error) {
 	if err != nil {
 		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: "build the configuration: " + err.Error()}
 	}
-	s.logPull(req, b)
+	s.log("info", "config.pull", "ok", fmt.Sprintf("config.pull served to %s: %d secrets", req.Caller.Device, len(b.Secrets)))
 	if p.Rev == b.Rev {
 		return map[string]any{"rev": b.Rev, "unchanged": true}, nil
 	}
 	b.Chief = s.srv.NodeName()
 	return b, nil
-}
-
-func (s *Service) logPull(req serve.Request, b *chiefpin.Bundle) {
-	if s.o.Logger == nil {
-		return
-	}
-	_ = s.o.Logger.Log(telemetry.Entry{Time: s.o.Now(), Level: "info", Op: "config.pull", Status: "ok",
-		Msg: fmt.Sprintf("config.pull served to %s: %d secrets", req.Caller.Device, len(b.Secrets)), Trace: telemetry.NewTrace()})
 }
 
 func forbidden(msg string) error {
@@ -437,9 +429,18 @@ func (s *Service) pullOnce(ctx context.Context, chief string) (bool, error) {
 	b.Tools = tools
 	chiefpin.Set(&b)
 	s.synced(chief, b.Rev)
-	// The facts this pull sent came from the copy held before it: pull again so the chief sees the new tools.
-	if s.o.Wake != nil {
-		s.o.Wake()
+	// The facts this pull sent came from the copy held before it: push the updated facts now so callers
+	// waiting on config.sync see the new tools, engine and disk measurement at once.
+	if s.o.Facts != nil {
+		f := s.o.Facts(ctx)
+		var ack struct {
+			Unchanged bool `json:"unchanged"`
+		}
+		if _, err := s.callChief(ctx, chief, pullParams{Rev: b.Rev, Facts: &f}, &ack); err != nil || !ack.Unchanged {
+			if s.o.Wake != nil {
+				s.o.Wake()
+			}
+		}
 	}
 	return true, nil
 }

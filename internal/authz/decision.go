@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"barelyworkingcode/operator/internal/protocol"
-	"barelyworkingcode/operator/internal/telemetry"
 )
 
 type Outcome int
@@ -59,15 +58,7 @@ func (m *Manager) Record(d Decision, c protocol.Caller, method, target, trace st
 	}
 	const status = "denied"
 	m.remember(m.clock(), c.Role, c.Session, method, target, status)
-	_ = m.logger.Log(telemetry.Entry{
-		Time:    m.clock(),
-		Level:   "warn",
-		Msg:     fmt.Sprintf("method %s, caller %s, reason %s, session %q: %s %s", method, c.Role, d.Reason, c.Session, d.Message, d.Hint),
-		Op:      "authz.decision",
-		Status:  status,
-		Trace:   trace,
-		Session: c.Session,
-	})
+	m.logEntry("warn", "authz.decision", status, fmt.Sprintf("method %s, caller %s, reason %s, session %q: %s %s", method, c.Role, d.Reason, c.Session, d.Message, d.Hint), c.Session, trace, "")
 }
 
 // AuditShell logs one authz.chief_shell line for a request a chief-started shell makes: which shell,
@@ -82,13 +73,5 @@ func (m *Manager) AuditShell(d Decision, c protocol.Caller, method, target, trac
 	default:
 		outcome, level, status = "refuse", "warn", "denied"
 	}
-	_ = m.logger.Log(telemetry.Entry{
-		Time:    m.clock(),
-		Level:   level,
-		Msg:     fmt.Sprintf("method %s, shell %s/%s, started by %s, target %q, outcome %s", method, c.Node, c.Session, c.ShellStarter, target, outcome),
-		Op:      "authz.chief_shell",
-		Status:  status,
-		Trace:   trace,
-		Session: c.Session,
-	})
+	m.logEntry(level, "authz.chief_shell", status, fmt.Sprintf("method %s, shell %s/%s, started by %s, target %q, outcome %s", method, c.Node, c.Session, c.ShellStarter, target, outcome), c.Session, trace, "")
 }

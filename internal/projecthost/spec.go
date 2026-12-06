@@ -20,19 +20,28 @@ var NodeCmd = []string{"/usr/local/bin/op", "node", "up", "--foreground", "--end
 func Spec(p project.Project, dir string, t template.Template, image, rev, nodeID string) (hosts.Host, container.CreateSpec) {
 	mode := p.EffectiveMode()
 	m := mount.Mount{Source: dir, Target: Work, Mode: "rw"}
-	host := hosts.Host{Name: p.Host, Kind: hosts.KindContainer, Container: &hosts.Container{
-		Template: t.Name, TemplateRevision: rev, Image: image, Lifetime: mode,
-		CPUs: t.CPUs, Memory: t.Memory, Mounts: []hosts.Mount{{Mount: m, Origin: hosts.OriginHost}},
-		NodeMain: true, Project: p.Name,
-	}}
+	return hardenedSpec(
+		p.Host,
+		&hosts.Container{
+			Template: t.Name, TemplateRevision: rev, Image: image, Lifetime: mode,
+			CPUs: t.CPUs, Memory: t.Memory, Mounts: []hosts.Mount{{Mount: m, Origin: hosts.OriginHost}},
+			Project: p.Name,
+		},
+		[]container.Mount{{Source: dir, Target: Work}},
+		map[string]string{container.ProjectLabel: p.Name, container.NodeIDLabel: nodeID},
+		mode == project.ModeEphemeral,
+	)
+}
+
+func hardenedSpec(name string, c *hosts.Container, mounts []container.Mount, labels map[string]string, autoRemove bool) (hosts.Host, container.CreateSpec) {
+	c.NodeMain = true
+	host := hosts.Host{Name: name, Kind: hosts.KindContainer, Container: c}
 	spec := container.CreateSpec{
-		Name: p.Host, Image: image, CPUs: t.CPUs, Memory: t.Memory, Init: true,
-		Mounts:     []container.Mount{{Source: dir, Target: Work}},
-		Labels:     map[string]string{container.ProjectLabel: p.Name, container.NodeIDLabel: nodeID},
-		AutoRemove: mode == project.ModeEphemeral,
+		Name: name, Image: c.Image, CPUs: c.CPUs, Memory: c.Memory, Init: true,
+		Mounts: mounts, Labels: labels, AutoRemove: autoRemove,
 		CapDropAll: true, NoNewPrivs: true, PidsLimit: 1024,
 		Cmd: append([]string(nil), NodeCmd...), TZ: HostZone(),
 	}
-	host.Container.HostKey, spec.HostKeySum = hosts.NewHostKey()
+	c.HostKey, spec.HostKeySum = hosts.NewHostKey()
 	return host, spec
 }

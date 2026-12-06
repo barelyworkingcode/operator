@@ -286,11 +286,11 @@ func windowsInvalid(c string) bool {
 		return true
 	}
 	stem, _, _ := strings.Cut(c, ".")
-	switch strings.ToUpper(strings.TrimRight(stem, " ")) {
+	u := strings.ToUpper(strings.TrimRight(stem, " "))
+	switch u {
 	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
 		return true
 	}
-	u := strings.ToUpper(strings.TrimRight(stem, " "))
 	return len(u) == 4 && (strings.HasPrefix(u, "COM") || strings.HasPrefix(u, "LPT")) && u[3] >= '1' && u[3] <= '9'
 }
 
@@ -320,22 +320,12 @@ func readAsset(h io.Reader, size int64, download bool) fileOutcome {
 		return refusal(reasonChanged)
 	}
 	if imageType {
-		out.inline = completeImage(data)
+		_, out.inline = completeImage(data)
 	}
 	if out.inline || download {
 		out.data = data
 	}
 	return out
-}
-
-// completeImage reports whether b is a known type, whole, within the pixel caps.
-func completeImage(b []byte) bool {
-	k, ok := sniffKind(b)
-	if !ok || len(b) > MaxAssetBytes {
-		return false
-	}
-	w, h, ok := imageDims(k, b)
-	return ok && !pixelsOver(w, h)
 }
 
 // assetType decides the type from the first bytes alone. truncated is true when the file is longer than b.

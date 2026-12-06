@@ -15,6 +15,7 @@ import (
 
 	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/hosts"
+	"barelyworkingcode/operator/internal/mcp"
 	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/secret"
 	"barelyworkingcode/operator/internal/software"
@@ -92,6 +93,9 @@ func build(stateDir string, store secret.Store, caller string) (*chiefpin.Bundle
 		b.WorkerTemplate = ws.Template
 	}
 	if b.Secrets, err = secretsFor(store, bindings, tools, filtered); err != nil {
+		return nil, err
+	}
+	if b.MCPs, b.MCPGrants, err = mcpFor(stateDir, caller, filtered); err != nil {
 		return nil, err
 	}
 	sum, err := json.Marshal(b)
@@ -253,4 +257,47 @@ func resolveTools(raw json.RawMessage) (resolved json.RawMessage, dropped []stri
 func executable(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+}
+
+// mcpFor is the chief's MCP entries that the node called caller runs, and the MCPs each of its projects may use.
+func mcpFor(stateDir, caller string, projects []project.Project) (json.RawMessage, map[string][]string, error) {
+	f, err := mcp.Load(stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	var runs []mcp.Entry
+	for _, e := range f.MCPs {
+		if caller != "" && e.Node == caller {
+			runs = append(runs, e)
+		}
+	}
+	var raw json.RawMessage
+	if len(runs) > 0 {
+		if raw, err = json.Marshal(runs); err != nil {
+			return nil, nil, err
+		}
+	}
+	var grants map[string][]string
+	for _, p := range projects {
+		names, err := mcp.GrantedMCPs(stateDir, p.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(names) > 0 {
+			if grants == nil {
+				grants = map[string][]string{}
+			}
+			grants[p.Name] = names
+		}
+	}
+	return raw, grants, nil
+}
+
+// ProjectReaches reports whether this node's configuration sends the project to the node called node.
+func ProjectReaches(stateDir, name, node string) bool {
+	pf, err := project.Load(stateDir)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(projectsForCaller(pf.Projects, node), func(p project.Project) bool { return p.Name == name })
 }

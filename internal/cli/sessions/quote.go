@@ -12,13 +12,11 @@ import (
 
 // Quoter gates worker text into op-data blocks: on only when stdout is not a terminal and --json is off.
 type Quoter struct {
-	deps  base.Deps
-	trace string
-	on    bool
+	on bool
 }
 
 func NewQuoter(deps base.Deps, c base.Call) *Quoter {
-	return &Quoter{deps: deps, trace: c.Trace, on: !c.JSON && !link.IsTerminal(deps.Stdout)}
+	return &Quoter{on: !c.JSON && !link.IsTerminal(deps.Stdout)}
 }
 
 func (q *Quoter) Active() bool { return q.on }

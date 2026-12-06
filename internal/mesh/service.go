@@ -152,14 +152,7 @@ func (s *Service) Register(srv *serve.Server) {
 }
 
 func (s *Service) Close(ctx context.Context) error {
-	s.mu.Lock()
-	s.cancel()
-	s.mu.Unlock()
-	s.wg.Wait()
-	s.mu.Lock()
-	tn, ephemeral := s.tailnet, s.ephemeral
-	s.tailnet = nil
-	s.mu.Unlock()
+	tn, _, _, _, ephemeral := s.stopTailnet(false)
 	if tn == nil {
 		return nil
 	}
@@ -185,18 +178,27 @@ func (s *Service) Close(ctx context.Context) error {
 // Suspend closes the tailnet without logging the node out, so the identity stays for the next
 // node. Resume brings it back from mesh.json; Close after a Suspend has nothing left to close.
 func (s *Service) Suspend(context.Context) error {
+	tn, _, _, _, _ := s.stopTailnet(false)
+	if tn == nil {
+		return nil
+	}
+	return tn.Close()
+}
+
+func (s *Service) stopTailnet(clear bool) (tn peernet.Network, att *attempt, cfg Config, had, ephemeral bool) {
 	s.mu.Lock()
 	s.cancel()
 	s.mu.Unlock()
 	s.wg.Wait()
 	s.mu.Lock()
-	tn := s.tailnet
+	tn, att, cfg, had, ephemeral = s.tailnet, s.att, s.cfg, s.hasCfg, s.ephemeral
 	s.tailnet = nil
-	s.mu.Unlock()
-	if tn == nil {
-		return nil
+	if clear {
+		s.att, s.ephemeral = nil, false
+		s.cfg, s.hasCfg = Config{}, false
 	}
-	return tn.Close()
+	s.mu.Unlock()
+	return tn, att, cfg, had, ephemeral
 }
 
 // Resume joins the tailnet again with the identity mesh.json records, and returns when the node

@@ -16,6 +16,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"time"
 )
 
 const rpID = "localhost"
@@ -35,26 +38,80 @@ func NewKey() (*ecdsa.PrivateKey, string, error) {
 	return k, enc.EncodeToString(id), nil
 }
 
+// StoredKey is an enrolled ES256 passkey record stored on disk as JSON.
+type StoredKey struct {
+	Key     []byte `json:"key"`
+	CredID  string `json:"credential_id"`
+	Counter uint32 `json:"counter"`
+}
+
+// NewStoredKey generates a P-256 key and credential id wrapped as a StoredKey ready for SaveKey.
+func NewStoredKey() (*StoredKey, *ecdsa.PrivateKey, error) {
+	k, id, err := NewKey()
+	if err != nil {
+		return nil, nil, err
+	}
+	der, err := x509.MarshalECPrivateKey(k)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &StoredKey{Key: der, CredID: id}, k, nil
+}
+
+// LoadKey reads a StoredKey from path and parses its ECDSA private key.
+func LoadKey(path string) (*StoredKey, *ecdsa.PrivateKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	var st StoredKey
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, nil, err
+	}
+	key, err := x509.ParseECPrivateKey(st.Key)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &st, key, nil
+}
+
+// SaveKey writes st to path with mode 0o600, creating parent directories if needed.
+func SaveKey(path string, st *StoredKey) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
 type options struct {
 	Mode      string `json:"mode"`
 	Challenge string `json:"challenge"`
 }
 
-func post(u string, body any, out any) error {
+func post(u string, body, out any) ([]*http.Cookie, error) {
 	b, _ := json.Marshal(body)
-	resp, err := http.Post(u, "application/json", bytes.NewReader(b))
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Post(u, "application/json", bytes.NewReader(b))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("node answered %d: %s", resp.StatusCode, bytes.TrimSpace(data))
+		return nil, fmt.Errorf("node answered %d: %s", resp.StatusCode, bytes.TrimSpace(data))
 	}
 	if out != nil {
-		return json.Unmarshal(data, out)
+		if err := json.Unmarshal(data, out); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	return resp.Cookies(), nil
 }
 
 func origin(flowURL string) (string, error) {
@@ -77,7 +134,7 @@ func Enroll(flowURL string, key *ecdsa.PrivateKey, credID string) error {
 		return err
 	}
 	var o options
-	if err := post(flowURL+"/options", struct{}{}, &o); err != nil {
+	if _, err := post(flowURL+"/options", struct{}{}, &o); err != nil {
 		return err
 	}
 	if o.Mode != "create" {
@@ -98,24 +155,32 @@ func Enroll(flowURL string, key *ecdsa.PrivateKey, credID string) error {
 	ad = binary.BigEndian.AppendUint16(ad, uint16(len(id)))
 	ad = append(ad, id...)
 	ad = append(ad, coseKey(&key.PublicKey)...)
-	return post(flowURL+"/finish", map[string]any{
+	_, err = post(flowURL+"/finish", map[string]any{
 		"id": credID, "clientDataJSON": enc.EncodeToString(clientData("webauthn.create", o.Challenge, org)),
 		"authenticatorData": enc.EncodeToString(ad), "publicKey": enc.EncodeToString(spki), "algorithm": -7,
 	}, nil)
+	return err
 }
 
 // Login runs the get ceremony; counter must exceed the stored sign count.
 func Login(flowURL string, key *ecdsa.PrivateKey, credID string, counter uint32) error {
-	org, err := origin(flowURL)
+	_, err := LoginCookies(flowURL, key, credID, counter)
+	return err
+}
+
+// LoginCookies runs the get ceremony against routeURL (<route>/options and <route>/finish)
+// and returns the cookies set by the finish response.
+func LoginCookies(routeURL string, key *ecdsa.PrivateKey, credID string, counter uint32) ([]*http.Cookie, error) {
+	org, err := origin(routeURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var o options
-	if err := post(flowURL+"/options", struct{}{}, &o); err != nil {
-		return err
+	if _, err := post(routeURL+"/options", struct{}{}, &o); err != nil {
+		return nil, err
 	}
-	if o.Mode != "get" {
-		return fmt.Errorf("flow asked for %q, not get", o.Mode)
+	if o.Mode != "get" || o.Challenge == "" {
+		return nil, fmt.Errorf("flow asked for %q (challenge set %v), not get", o.Mode, o.Challenge != "")
 	}
 	rp := sha256.Sum256([]byte(rpID))
 	ad := append([]byte{}, rp[:]...)
@@ -126,9 +191,9 @@ func Login(flowURL string, key *ecdsa.PrivateKey, credID string, counter uint32)
 	digest := sha256.Sum256(append(append([]byte{}, ad...), h[:]...))
 	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return post(flowURL+"/finish", map[string]any{
+	return post(routeURL+"/finish", map[string]any{
 		"id": credID, "clientDataJSON": enc.EncodeToString(cd), "authenticatorData": enc.EncodeToString(ad),
 		"signature": enc.EncodeToString(sig), "algorithm": -7,
 	}, nil)

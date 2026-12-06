@@ -2,7 +2,6 @@ package authz
 
 import (
 	"barelyworkingcode/operator/internal/protocol"
-	"barelyworkingcode/operator/internal/telemetry"
 )
 
 // Resolve adds what a hello's credential proves to the caller the carrier gave. A session the node holds is
@@ -44,8 +43,7 @@ func (m *Manager) verifyHello(base protocol.Caller, hello protocol.Hello) (proto
 		return base, Proof{}
 	}
 	if base.Carrier == protocol.CarrierTailnet {
-		m.note("credential_from_peer", "a tailnet hello holds a credential; it is ignored", base.Session)
-		return base, Proof{}
+		return m.verifyPeerLogin(base, hello.Credential), Proof{}
 	}
 	kind, guid, jti, ok := m.owner.Verify(hello.Credential)
 	if !ok {
@@ -74,15 +72,24 @@ func (m *Manager) verifyHello(base protocol.Caller, hello protocol.Hello) (proto
 	return base, Proof{Kind: ProofLogin, JTI: jti}
 }
 
+// verifyPeerLogin marks a host node's no-session hello that carries a login this node minted for that device. A peer
+// login gives no proof; any other credential on a tailnet hello is ignored.
+func (m *Manager) verifyPeerLogin(base protocol.Caller, cred string) protocol.Caller {
+	if kind, _, jti, ok := m.owner.Verify(cred); ok && kind == ProofLogin && base.HostNode() && base.Session == "" && m.owner.UsePeerLogin(jti, base.Device) {
+		base.OwnerRelay = true
+		return base
+	}
+	m.note("credential_from_peer", "a tailnet hello holds a credential; it is ignored", base.Session)
+	return base
+}
+
 // notePageWithoutCredential logs that a hello claimed the page channel without a valid page
 // credential. Resolve then drops the channel.
 func (m *Manager) notePageWithoutCredential(c protocol.Caller) {
 	if c.Channel != protocol.ChannelPage {
 		return
 	}
-	_ = m.logger.Log(telemetry.Entry{Time: m.clock(), Level: "warn",
-		Msg: "method hello, caller " + c.Role + ", reason page channel without a page credential: the page channel needs the node's page credential",
-		Op:  "authz.decision", Status: "denied", Trace: telemetry.NewTrace()})
+	m.logEntry("warn", "authz.decision", "denied", "method hello, caller "+c.Role+", reason page channel without a page credential: the page channel needs the node's page credential", "", "", "")
 }
 
 func (m *Manager) sessionOf(name string) (guid, role string, terminal, held bool) {
@@ -93,8 +100,7 @@ func (m *Manager) sessionOf(name string) (guid, role string, terminal, held bool
 }
 
 func (m *Manager) note(reason, msg, session string) {
-	_ = m.logger.Log(telemetry.Entry{Time: m.clock(), Level: "warn", Msg: reason + ": " + msg,
-		Op: "authz.resolve", Status: reason, Trace: telemetry.NewTrace(), Session: session})
+	m.logEntry("warn", "authz.resolve", reason, reason+": "+msg, session, "", "")
 }
 
 func (m *Manager) starterOf(name string) string {

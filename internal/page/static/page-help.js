@@ -9,8 +9,6 @@
   const SHAPES = {dotted: ["idle", null], arc: ["idle", 60], dashed: ["busy", null], disc: ["asked", null], bar: ["exited", null], cross: ["dead", null]};
   const TOKEN = /\{(tap|key:prev|key:next|key:up|light:[\w-]+|shape:\w+)\}/;
 
-  function mk(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
-
   function shape(name) {
     const [st, drain] = SHAPES[name] || SHAPES.dotted, w = mk("span", "hmark");
     w.setAttribute("aria-hidden", "true");

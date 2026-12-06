@@ -11,9 +11,9 @@ Build: `go build -o /tmp/optest/claude ./e2e/standin` (name the binary `claude` 
   message an `assistant` line (`echo: <first line>` unless a knob changes it) and a `result` line.
 - `app-server`: the codex app server (JSON-RPC over stdio); obeys the same `standin` lines.
 - `--mode rpc`: the pi harness. It records `--append-system-prompt` and answers `prompt-has <arg>` like the claude mode.
-- `--input-format stream-json --output-format stream-json` (without `-p`): the agy harness (`agy-stream-json`). It reads `<dir>/AGENTS.md` from `--add-dir <dir>` for `prompt-has <arg>`, streams `agent_response` `text_delta` chunks, tracks conversations by `--conversation <id>`, and omits `init.model` when `--model` is not passed. `-p /model --output-format json` answers the agy model probe with `command.data.id` (`--model`, else `standin-agy-<effort>`, else `standin-agy-model`, or `""` with `STANDIN_NO_MODEL`) without recording argv/env.
+- `--input-format stream-json --output-format stream-json` (without `-p`): the agy harness (`agy-stream-json`). It reads `<dir>/AGENTS.md` from `--add-dir <dir>` for `prompt-has <arg>`, streams `agent_response` `text_delta` chunks, tracks conversations by `--conversation <id>`, and omits `init.model` when `--model` is not passed. `-p /model --output-format json` answers the agy model probe with `command.data.id` (`--model`, else `standin-agy-<effort>`, else `standin-agy-model`, or `""` with `STANDIN_NO_MODEL`) without recording argv/env. Each turn appends a `USER_INPUT` and a `PLANNER_RESPONSE` step to agy's own log, `$HOME/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`.
 - `term [args]`: a terminal program for the terminal view; typed `/` commands below.
-- no `-p`: interactive TUI.
+- no `-p`: interactive TUI. As agy (`--conversation <id>`), it first logs each line of `standin-typed` in its working folder to agy's own log as a typed turn: `USER_INPUT`, a `GENERIC` tool result `tool output: <line>`, and `PLANNER_RESPONSE` `typed: <line>`.
 - `mcp [--pid-file <p>] [--context-schema]`: the mock MCP server (below).
 - `--version`: prints `9.9.9 (Stand-in)`.
 

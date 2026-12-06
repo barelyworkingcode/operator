@@ -41,11 +41,7 @@ func TestTopicNew(t *testing.T) {
 		var rec topicRec
 		fx.Eventually(t, 30e9, func() bool {
 			var ls struct{ Topics []topicRec }
-			r := op1.Op(t, "topic", "ls", "--json")
-			if r.Exit != 0 {
-				t.Fatalf("topic ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
-			r.JSON(t, &ls)
+			op1.MustOpJSON(t, &ls, "topic", "ls", "--json")
 			for _, x := range ls.Topics {
 				if x.Title == title && (x.Lead != "" || x.Status != "open") {
 					rec = x

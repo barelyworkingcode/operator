@@ -30,12 +30,8 @@ func TestNodeSweepHostOK(t *testing.T) {
 		sweepDocker(t, "", "volume", "rm", "-f", vol)
 	})
 
-	r := op1.Op(t, "node", "sweep", "--host", op2.Name, "--dry-run", "--older-than", "0s", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node sweep --host %s: exit %d: %s%s", op2.Name, r.Exit, r.Stdout, r.Stderr)
-	}
 	var sweep sweepDoc
-	r.JSON(t, &sweep)
+	op1.MustOpJSON(t, &sweep, "node", "sweep", "--host", op2.Name, "--dry-run", "--older-than", "0s", "--json")
 	if !sweep.DryRun {
 		t.Fatalf("node sweep --host %s: dry_run is false", op2.Name)
 	}
@@ -54,14 +50,10 @@ func TestNodeSweepHostOK(t *testing.T) {
 		return strings.Count(string(log), `"op":"rpc.node.jobs"`)
 	}
 	before := peerJobsRequests()
-	r = op1.Op(t, "node", "jobs", "ls", "--host", op2.Name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node jobs ls --host %s: exit %d: %s%s", op2.Name, r.Exit, r.Stdout, r.Stderr)
-	}
 	var jobs struct {
 		Jobs []jobStatus `json:"jobs"`
 	}
-	r.JSON(t, &jobs)
+	op1.MustOpJSON(t, &jobs, "node", "jobs", "ls", "--host", op2.Name, "--json")
 	if !slices.ContainsFunc(jobs.Jobs, func(job jobStatus) bool { return job.Name == "sweep" }) {
 		t.Fatalf("node jobs ls --host %s: jobs %v do not include sweep", op2.Name, jobs.Jobs)
 	}

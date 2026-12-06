@@ -7,11 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"barelyworkingcode/operator/internal/protocol"
@@ -462,30 +459,22 @@ func (m *Manager) actionHappened(r topic.AuditRow) bool {
 	return false
 }
 
-var auditQueueMu sync.Mutex
-
 type pendingAudit struct {
 	Node  string         `json:"node"`
 	ID    string         `json:"id"`
 	Entry topic.AuditRow `json:"entry"`
 }
 
-type pendingAudits struct {
-	Pending []pendingAudit `json:"pending"`
+var auditPending = pendingQueue[pendingAudit]{
+	file:     auditPendingFile,
+	useTrash: true,
+	same:     func(a, b pendingAudit) bool { return a.Entry.EventID == b.Entry.EventID && a.Entry.Outcome == b.Entry.Outcome },
 }
 
 // queueAudit keeps a foreign row in the worker's folder until its coordinator has it.
 func (m *Manager) queueAudit(ev *auditEvent) error {
-	auditQueueMu.Lock()
-	defer auditQueueMu.Unlock()
-	path := filepath.Join(ev.dir, auditPendingFile)
-	var q pendingAudits
-	if err := readJSON(path, &q); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	ev.row.Time = time.Now().UTC()
-	q.Pending = append(q.Pending, pendingAudit{Node: ev.foreign, ID: ev.topic, Entry: ev.row})
-	return writeJSON(path, q)
+	return auditPending.append(ev.dir, pendingAudit{Node: ev.foreign, ID: ev.topic, Entry: ev.row})
 }
 
 // retryAudits delivers the queued foreign rows. A row the coordinator keeps refusing for good is dropped; any other
@@ -497,43 +486,10 @@ func (m *Manager) retryAudits(ctx context.Context) {
 	if !ok {
 		return
 	}
-	m.mu.Lock()
-	records := append([]*Record(nil), m.records...)
-	m.mu.Unlock()
-	for _, r := range records {
-		dir := r.Dir()
-		if trash := r.Trash(); trash != "" {
-			dir = trash
-		}
-		path := filepath.Join(dir, auditPendingFile)
-		auditQueueMu.Lock()
-		var q pendingAudits
-		err := readJSON(path, &q)
-		auditQueueMu.Unlock()
-		if err != nil {
-			continue
-		}
-		for _, item := range q.Pending {
-			_, err := recorder.RecordTopicAudit(ctx, item.Node, TopicAuditRecordParams{ID: item.ID, Entry: item.Entry})
-			if err != nil && !permanentRefusal(err) {
-				m.log(r.Name(), "topic.audit", "error", "queued topic audit not delivered", "", err)
-				continue
-			}
-			auditQueueMu.Lock()
-			var cur pendingAudits
-			if readJSON(path, &cur) == nil {
-				kept := cur.Pending[:0]
-				for _, p := range cur.Pending {
-					if p.Entry.EventID != item.Entry.EventID || p.Entry.Outcome != item.Entry.Outcome {
-						kept = append(kept, p)
-					}
-				}
-				cur.Pending = kept
-				_ = writeJSON(path, cur)
-			}
-			auditQueueMu.Unlock()
-		}
-	}
+	auditPending.drain(m, "topic.audit", func(_ *Record, item pendingAudit) (bool, error) {
+		_, err := recorder.RecordTopicAudit(ctx, item.Node, TopicAuditRecordParams{ID: item.ID, Entry: item.Entry})
+		return err == nil || permanentRefusal(err), err
+	})
 }
 
 // followAudits delivers queued rows on node start and at each state change, as the reply queue does.

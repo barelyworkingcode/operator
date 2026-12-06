@@ -7,18 +7,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	"barelyworkingcode/operator/internal/atomicfile"
 	"barelyworkingcode/operator/internal/authz"
 	"barelyworkingcode/operator/internal/cli/base"
+	"barelyworkingcode/operator/internal/cli/host"
 	"barelyworkingcode/operator/internal/cli/hostenv"
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/container"
-	"barelyworkingcode/operator/internal/container/runtimes"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/schedule"
@@ -133,18 +132,10 @@ func (s *sweepService) sweep(ctx context.Context, dry bool, older time.Duration)
 	var res sweep.Result
 	var swept []string
 	var down error
-	for _, name := range container.Known() {
-		if !runtimes.SupportsOS(name, runtime.GOOS) {
-			continue
-		}
-		rt, err := s.deps.Runtimes(name)
-		if err != nil {
-			return sweep.Result{}, err
-		}
-		inv, ok := rt.(container.Inventory)
-		if !ok {
+	err = hostenv.ForEachInventory(s.deps, func(name string, rt container.Runtime, inv container.Inventory) error {
+		if inv == nil {
 			res.Skipped = append(res.Skipped, name)
-			continue
+			return nil
 		}
 		one, err := sweep.Run(ctx, rt, inv, sweep.Options{StateDir: s.deps.StateDir, NodeID: id, OlderThan: older, DryRun: dry})
 		if errors.Is(err, container.ErrUnavailable) {
@@ -152,10 +143,10 @@ func (s *sweepService) sweep(ctx context.Context, dry bool, older time.Duration)
 				down = &protocol.Error{Code: codeRuntimeUnavailable, Message: err.Error(), Hint: rt.Advice(container.AdviceStart, "")}
 			}
 			res.Skipped = append(res.Skipped, name)
-			continue
+			return nil
 		}
 		if err != nil {
-			return sweep.Result{}, err
+			return err
 		}
 		if len(swept) == 0 {
 			one.Skipped = res.Skipped
@@ -167,6 +158,10 @@ func (s *sweepService) sweep(ctx context.Context, dry bool, older time.Duration)
 			res.Kept = append(res.Kept, one.Kept...)
 		}
 		swept = append(swept, name)
+		return nil
+	})
+	if err != nil {
+		return sweep.Result{}, err
 	}
 	if len(swept) == 0 {
 		if down != nil {
@@ -175,12 +170,75 @@ func (s *sweepService) sweep(ctx context.Context, dry bool, older time.Duration)
 		return sweep.Result{}, fmt.Errorf("no container engine on this node can list what it holds")
 	}
 	res.Runtime = strings.Join(swept, ",")
+	if !dry {
+		s.retireWorkers(ctx, &res)
+	}
 	stamp := sweepStamp{LastRun: time.Now().UTC(), DryRun: dry, Removed: res.Removed(), Kept: len(res.Kept)}
 	if err := atomicfile.WriteJSON(filepath.Join(s.deps.StateDir, sweepFile), stamp, 0o600); err != nil {
 		s.warn(err)
 	}
 	s.logItems(res)
 	return res, nil
+}
+
+// retireWorkers retires idle stopped worker rows among the kept host_row containers, moves each
+// removed worker from Kept to Containers, and drops its destroyed volumes from Kept. Errors and
+// kept-worker reasons are logged as warnings.
+func (s *sweepService) retireWorkers(ctx context.Context, res *sweep.Result) {
+	candidates := map[string]bool{}
+	for _, it := range res.Kept {
+		if it.Kind == "container" && it.Reason == sweep.HostRow {
+			candidates[it.Name] = true
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	volsByHost := map[string][]string{}
+	if file, err := hosts.Load(s.deps.StateDir); err == nil {
+		for _, h := range file.Hosts {
+			if h.Container != nil && candidates[h.Name] {
+				volsByHost[h.Name] = []string{h.Container.Volume, h.Container.NodeVolume}
+			}
+		}
+	}
+	ws, err := host.RetireIdleWorkers(ctx, s.deps, candidates)
+	if err != nil {
+		s.warn(err)
+		return
+	}
+	for _, w := range ws.Warnings {
+		s.warn(errors.New(w))
+	}
+	for _, k := range ws.Kept {
+		s.warn(fmt.Errorf("worker %s: %s", k.Host, k.Reason))
+	}
+	if len(ws.Removed) == 0 {
+		return
+	}
+	removed := map[string]bool{}
+	removedVols := map[string]bool{}
+	for _, r := range ws.Removed {
+		removed[r.Host] = true
+		for _, v := range volsByHost[r.Host] {
+			if v != "" {
+				removedVols[v] = true
+			}
+		}
+	}
+	kept := res.Kept[:0]
+	for _, it := range res.Kept {
+		if it.Kind == "container" && it.Reason == sweep.HostRow && removed[it.Name] {
+			it.Reason = ""
+			res.Containers = append(res.Containers, it)
+			continue
+		}
+		if it.Kind == "volume" && it.Reason == sweep.HostRow && removedVols[it.Name] {
+			continue
+		}
+		kept = append(kept, it)
+	}
+	res.Kept = kept
 }
 
 // logItems writes one info line per removed or would-remove item: its kind and name, never a label value.
@@ -226,7 +284,7 @@ func nodeSweepVerb(deps base.Deps) base.Verb {
 			if target == hosts.Local {
 				conn, err = link.ConnectLocal(context.Background(), deps, c.Trace)
 			} else {
-				conn, err = connectPeerHost(deps, c, target)
+				conn, err = link.ConnectPeerNamed(context.Background(), deps, target, c.Trace)
 			}
 			if err != nil {
 				return base.Result{}, err

@@ -40,7 +40,7 @@ type paneFit struct {
 func fitOf(t *testing.T, tab *page.Tab, screen string) paneFit {
 	t.Helper()
 	var f paneFit
-	tab.Eval(t, `(() => { const d = document.querySelector(`+fmt.Sprintf("%q", screen)+`).dataset, n = (k) => parseInt(d[k] || "0", 10);
+	tab.Eval(t, `(() => { const d = document.querySelector(`+page.JS(screen)+`).dataset, n = (k) => parseInt(d[k] || "0", 10);
 	  return {On: d.fit || "", FitCols: n("fitCols"), FitRows: n("fitRows"), Cols: n("cols"), Rows: n("rows"), Sends: n("fitSends")}; })()`, &f)
 	return f
 }
@@ -55,19 +55,14 @@ func TestTerminalSize(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		tool := "pts-" + v.Name
 		termToolMu.Lock()
-		r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
+		op1.AddTool(t, "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
 		termToolMu.Unlock()
-		if r.Exit != 0 {
-			t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
 		name := fx.Name(t, "ts")
 		t.Cleanup(func() { op1.Op(t, "kill", name) })
-		if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name); r.Exit != 0 {
-			t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name)
 		fx.Eventually(t, 30*time.Second, func() bool { return strings.Contains(screenOf(t, op1, name), "standin-term ready") })
 
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 		screen := pane + ` .term`
 		tab.WaitSel(t, screen+`[data-term="live"]`)
 
@@ -84,7 +79,7 @@ func TestTerminalSize(t *testing.T) {
 		}
 		// pane width: drag the gutter beside the pane until the slot's measure changes by a margin.
 		var gutter string
-		tab.Eval(t, `(() => { const p = document.querySelector(`+fmt.Sprintf("%q", pane)+`);
+		tab.Eval(t, `(() => { const p = document.querySelector(`+page.JS(pane)+`);
 		  for (const g of [p.previousElementSibling, p.nextElementSibling]) if (g && g.classList.contains("gutter")) return ".gutter[data-split='" + g.dataset.split + "'][data-index='" + g.dataset.index + "']";
 		  return ""; })()`, &gutter)
 		if gutter == "" {

@@ -398,7 +398,12 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 			return meta.MCPProject
 		}
 	}
+	mcpSvc.Dial = meshSvc.DialPeer
+	mcpSvc.ProjectReaches = func(name, device string) bool {
+		return fleet.ProjectReaches(deps.StateDir, name, strings.TrimPrefix(device, mesh.DevicePrefix))
+	}
 	mcpSvc.SetTailnet(meshSvc)
+	chiefpin.SetOnSet(func() { go mcpSvc.Reconcile() })
 	chiefpin.SetContainerNode(end.grace > 0)
 	sweepSvc := newSweepService(deps, tap)
 	meshSvc.SetWake(func() { scheduler.Wake("outbox") })
@@ -769,6 +774,10 @@ func nodeFacts(ctx context.Context, stateDir string, resolve container.Resolver)
 				}
 			}
 		}
+	}
+	if free, total, ok := sweep.DiskFree(stateDir); ok {
+		f.DiskFreeBytes = &free
+		f.DiskTotalBytes = &total
 	}
 	var held []hosts.Tool
 	if raw := chiefpin.Held().Tools; len(raw) > 0 && json.Unmarshal(raw, &held) == nil {

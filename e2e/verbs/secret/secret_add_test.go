@@ -5,9 +5,7 @@ package secret
 // owns: internal/cli/secret/secret.go, internal/cli/vault/secret.go, internal/secret/
 
 import (
-	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,41 +25,12 @@ type entry struct {
 // fake is a secret value that is unique per call and never printed by a passing test.
 func fake(t *testing.T) string { return "optest-fake-" + fx.Name(t, "v") }
 
-// opIn runs op on the node as the operator with stdin and env.
-func opIn(t *testing.T, n *fx.Node, stdin string, env []string, args ...string) fx.Result {
-	t.Helper()
-	cred, err := os.ReadFile(n.Credential)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := exec.Command(fx.Bin("op"), args...)
-	c.Env = append(os.Environ(), "HOME="+n.Home, "OP_CREDENTIAL="+strings.TrimSpace(string(cred)), "OP_SESSION=")
-	c.Env = append(c.Env, env...)
-	c.Stdin = strings.NewReader(stdin)
-	var out, errb bytes.Buffer
-	c.Stdout, c.Stderr = &out, &errb
-	r := fx.Result{}
-	if err := c.Run(); err != nil {
-		ee, ok := err.(*exec.ExitError)
-		if !ok {
-			t.Fatal(err)
-		}
-		r.Exit = ee.ExitCode()
-	}
-	r.Stdout, r.Stderr = out.String(), errb.String()
-	return r
-}
-
 func list(t *testing.T, n *fx.Node) (map[string]entry, string) {
 	t.Helper()
-	r := n.Op(t, "secret", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("secret ls: exit %d: %s", r.Exit, r.Stderr)
-	}
 	var doc struct {
 		Secrets []entry `json:"secrets"`
 	}
-	r.JSON(t, &doc)
+	r := n.MustOpJSON(t, &doc, "secret", "ls", "--json")
 	m := map[string]entry{}
 	for _, e := range doc.Secrets {
 		m[e.Name] = e
@@ -82,10 +51,7 @@ func TestSecretAddOK(t *testing.T) {
 	// Serial: the store is one file per node; parallel writers lose each other's entries.
 	op1 := fx.Load(t).Node(0)
 	name, v := fx.Name(t, "sadd"), fake(t)
-	r := opIn(t, op1, v+"\n", nil, "secret", "add", name)
-	if r.Exit != 0 {
-		t.Fatalf("secret add: exit %d: %s", r.Exit, r.Stderr)
-	}
+	r := op1.MustOpStdin(t, v+"\n", "secret", "add", name)
 	m, out := list(t, op1)
 	if _, ok := m[name]; !ok {
 		t.Fatalf("secret %s is not in secret ls", name)
@@ -97,9 +63,7 @@ func TestSecretAddOK(t *testing.T) {
 		t.Fatal(err)
 	}
 	pname := fx.Name(t, "saddp")
-	if r := opIn(t, op1, "", nil, "secret", "add", pname, "--path", src); r.Exit != 0 {
-		t.Fatalf("secret add --path: exit %d: %s", r.Exit, r.Stderr)
-	}
+	op1.MustOp(t, "secret", "add", pname, "--path", src)
 	t.Cleanup(func() { op1.Op(t, "secret", "rm", pname, "--yes") })
 	m, out = list(t, op1)
 	if m[pname].Path != src {

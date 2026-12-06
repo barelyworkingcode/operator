@@ -139,6 +139,24 @@ func (m *Manager) logMessage(rec *Record, msg Message, c protocol.Caller, to str
 	m.appendLog(msg.Topic, ln, rec.Name())
 }
 
+// afterDeliver runs once a send has been taken: the message goes in its topic's log, a worker with no topic
+// joins the topic an operator or chief message carries, and a chief notes the input for its turn.
+func (m *Manager) afterDeliver(rec *Record, msg Message, c protocol.Caller, to string) {
+	s, on := m.topics()
+	if !on {
+		return
+	}
+	m.logMessage(rec, msg, c, to)
+	if c.Role != protocol.RoleWorker { // a worker's message never binds its target into the sender's topic
+		m.joinTopic(rec, msg.Topic)
+	}
+	if isChiefRecord(rec) && msg.Topic != "" && c.Human && c.Carrier != protocol.CarrierTailnet {
+		if _, err := s.Update(msg.Topic, func(t *topic.Record) { t.WaitingOnOwner = false }); err != nil {
+			m.log(rec.Name(), "topic.wait", "error", "cannot clear owner wait for topic "+msg.Topic, "", err)
+		}
+	}
+}
+
 // joinTopic binds a worker with no topic to the topic a message to it carries.
 func (m *Manager) joinTopic(rec *Record, id string) {
 	if id == "" || isChiefRecord(rec) || rec.Meta().Topic != "" {
@@ -165,9 +183,10 @@ func chiefTurnOf(rec *Record) *chiefTurn {
 	return v.(*chiefTurn)
 }
 
-// noteChiefInput is Turn.Note for a message that reached a chief. The first one after the node starts also
-// fixes where this chief's journal is already handled, so a turn never logs the calls of an earlier one.
-func (m *Manager) noteChiefInput(rec *Record, id string) {
+// noteChiefInput is Turn.Note for a message about to be written to a chief's harness. Running before
+// stdin.Write ensures fast output cannot advance out.jsonl past the initial cursor and a turn that
+// settles inside Deliver cannot run logTurn before noted is set.
+func noteChiefInput(rec *Record, id string) {
 	ct := chiefTurnOf(rec)
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
@@ -248,7 +267,14 @@ func (m *Manager) logTurn(r *Record) {
 		}
 		ln := topic.Line{Kind: "tool", Time: time.Now().UTC(), Session: session, Tool: e.Tool, Input: firstLine(e.Text, logInputRunes)}
 		if cr, ok := a.(adapter.CallReader); ok && e.ID != "" {
-			if d, found := cr.Call(raw, e.ID); found {
+			from := raw
+			for i, l := range lines {
+				if l.off >= e.off {
+					from = raw[i:]
+					break
+				}
+			}
+			if d, found := cr.Call(from, e.ID); found {
 				ln.Input = firstLine(d.Input, logInputRunes)
 				ln.Result, ln.Truncated = capBytes(d.Output, logResultBytes)
 				ln.Failed = d.Failed
@@ -360,8 +386,85 @@ type pendingTopicReply struct {
 	Reply TopicReplyRecord `json:"reply"`
 }
 
-type pendingTopicReplies struct {
-	Pending []pendingTopicReply `json:"pending"`
+type pendingList[T any] struct {
+	Pending []T `json:"pending"`
+}
+
+// pendingQueue persists per-session items waiting to reach a coordinator node and drains them on retry.
+type pendingQueue[T any] struct {
+	mu       sync.Mutex
+	file     string
+	useTrash bool
+	same     func(a, b T) bool
+}
+
+func (q *pendingQueue[T]) append(dir string, item T) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	path := filepath.Join(dir, q.file)
+	var list pendingList[T]
+	if err := readJSON(path, &list); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	list.Pending = append(list.Pending, item)
+	return writeJSON(path, list)
+}
+
+func (q *pendingQueue[T]) drain(m *Manager, op string, send func(r *Record, item T) (drop bool, err error)) {
+	m.mu.Lock()
+	records := append([]*Record(nil), m.records...)
+	m.mu.Unlock()
+	for _, r := range records {
+		dir := r.Dir()
+		if q.useTrash {
+			if trash := r.Trash(); trash != "" {
+				dir = trash
+			}
+		}
+		path := filepath.Join(dir, q.file)
+		q.mu.Lock()
+		var list pendingList[T]
+		err := readJSON(path, &list)
+		q.mu.Unlock()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			m.log(r.Name(), op, "error", "cannot read "+q.file, "", err)
+			continue
+		}
+		for _, item := range list.Pending {
+			drop, err := send(r, item)
+			if !drop {
+				m.log(r.Name(), op, "error", "queued item was not delivered", "", err)
+				continue
+			}
+			q.mu.Lock()
+			var cur pendingList[T]
+			err = readJSON(path, &cur)
+			if err == nil {
+				kept := cur.Pending[:0]
+				for _, p := range cur.Pending {
+					if !q.same(p, item) {
+						kept = append(kept, p)
+					}
+				}
+				cur.Pending = kept
+				err = writeJSON(path, cur)
+			}
+			q.mu.Unlock()
+			if err != nil {
+				m.log(r.Name(), op, "error", "cannot update "+q.file, "", err)
+			}
+		}
+	}
+}
+
+var replyPending = pendingQueue[pendingTopicReply]{
+	file: "topic-replies.json",
+	same: func(a, b pendingTopicReply) bool {
+		return a.Node == b.Node && a.Reply.GUID == b.Reply.GUID && a.Reply.Turn == b.Reply.Turn
+	},
 }
 
 // This lock orders reply identity checks and their durable writes, and pending-file replacements.
@@ -497,18 +600,7 @@ func (m *Manager) logReply(r *Record, turn int) {
 		_, err = m.recordReply(protocol.Caller{Role: protocol.RoleChief, Internal: true}, p, bound)
 	} else {
 		p.Topic = bound
-		topicReplyMu.Lock()
-		path := filepath.Join(r.Dir(), "topic-replies.json")
-		var queue pendingTopicReplies
-		err = readJSON(path, &queue)
-		if errors.Is(err, os.ErrNotExist) {
-			err = nil
-		}
-		if err == nil {
-			queue.Pending = append(queue.Pending, pendingTopicReply{Node: meta.TopicReplyNode, Reply: p})
-			err = writeJSON(path, queue)
-		}
-		topicReplyMu.Unlock()
+		err = replyPending.append(r.Dir(), pendingTopicReply{Node: meta.TopicReplyNode, Reply: p})
 	}
 	if err != nil {
 		m.log(r.Name(), "topic.reply", "error", "cannot persist completed reply", "", err)
@@ -522,49 +614,14 @@ func (m *Manager) retryReplies(ctx context.Context) {
 	if !ok {
 		return
 	}
-	m.mu.Lock()
-	records := append([]*Record(nil), m.records...)
-	m.mu.Unlock()
-	for _, r := range records {
-		path := filepath.Join(r.Dir(), "topic-replies.json")
-		topicReplyMu.Lock()
-		var queue pendingTopicReplies
-		err := readJSON(path, &queue)
-		topicReplyMu.Unlock()
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+	replyPending.drain(m, "topic.reply", func(r *Record, item pendingTopicReply) (bool, error) {
+		result, err := recorder.RecordTopicReply(ctx, item.Node, TopicRecordParams{Reply: &item.Reply})
+		if err != nil && permanentRefusal(err) {
+			m.log(r.Name(), "topic.reply", "error", "pending reply refused by "+item.Node+"; dropped", "", err)
+			return true, nil
 		}
-		if err != nil {
-			m.log(r.Name(), "topic.reply", "error", "cannot read pending replies", "", err)
-			continue
-		}
-		for _, item := range queue.Pending {
-			result, err := recorder.RecordTopicReply(ctx, item.Node, TopicRecordParams{Reply: &item.Reply})
-			if err != nil && permanentRefusal(err) {
-				m.log(r.Name(), "topic.reply", "error", "pending reply refused by "+item.Node+"; dropped", "", err)
-			} else if err != nil || !result.Logged {
-				m.log(r.Name(), "topic.reply", "error", "pending reply was not acknowledged", "", err)
-				continue
-			}
-			topicReplyMu.Lock()
-			var current pendingTopicReplies
-			err = readJSON(path, &current)
-			if err == nil {
-				kept := current.Pending[:0]
-				for _, p := range current.Pending {
-					if p.Node != item.Node || p.Reply.GUID != item.Reply.GUID || p.Reply.Turn != item.Reply.Turn {
-						kept = append(kept, p)
-					}
-				}
-				current.Pending = kept
-				err = writeJSON(path, current)
-			}
-			topicReplyMu.Unlock()
-			if err != nil {
-				m.log(r.Name(), "topic.reply", "error", "cannot remove acknowledged reply", "", err)
-			}
-		}
-	}
+		return err == nil && result.Logged, err
+	})
 }
 
 // permanentRefusal reports an answer the receiver will give again on every retry.

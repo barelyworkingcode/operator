@@ -6,15 +6,15 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
 
-	"encoding/json"
-	"io"
-
+	"barelyworkingcode/operator/internal/owner"
 	"barelyworkingcode/operator/internal/secret"
 )
 
@@ -51,31 +51,34 @@ func (k keySignIn) Allow(r *http.Request) (bool, *http.Cookie) {
 		if !equal(given, key) {
 			return false, nil
 		}
-		return true, &http.Cookie{
-			Name: cookieName, Value: cookieValue(key), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
-			MaxAge: 365 * 24 * 3600, Expires: time.Now().Add(365 * 24 * time.Hour),
-		}
+		return true, pageCookie(cookieName, hmacCookieValue(key, "op-page-cookie"))
 	}
-	if c, err := r.Cookie(cookieName); err == nil && equal(c.Value, cookieValue(key)) {
+	if c, err := r.Cookie(cookieName); err == nil && equal(c.Value, hmacCookieValue(key, "op-page-cookie")) {
 		return true, nil
 	}
 	return false, nil
 }
 
-// cookieValue derives the cookie from the key, so the browser never holds the key itself and a new key
-// ends the old cookie. The one deliberate exception is the signed-in manifest, whose start_url carries the key.
-func cookieValue(key string) string {
+// hmacCookieValue derives a cookie value from a stored secret, so the browser never holds the secret itself
+// and replacing the secret ends the old cookie.
+func hmacCookieValue(key, label string) string {
 	m := hmac.New(sha256.New, []byte(key))
-	m.Write([]byte("op-page-cookie"))
+	m.Write([]byte(label))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+func pageCookie(name, value string) *http.Cookie {
+	return &http.Cookie{
+		Name: name, Value: value, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		MaxAge: 365 * 24 * 3600, Expires: time.Now().Add(365 * 24 * time.Hour),
+	}
 }
 
 func equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
-// mintKey returns the stored key, or stores a new one when none exists or fresh is set.
-func mintKey(store secret.Store, fresh bool) (string, error) {
+func ensureSecret(store secret.Store, name, errLabel string, fresh bool) (string, error) {
 	if !fresh {
-		key, err := store.Get(KeySecret)
+		key, err := store.Get(name)
 		if err == nil && key != "" {
 			return key, nil
 		}
@@ -85,13 +88,18 @@ func mintKey(store secret.Store, fresh bool) (string, error) {
 	}
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("make a page key: %w", err)
+		return "", fmt.Errorf("make a %s: %w", errLabel, err)
 	}
 	key := base64.RawURLEncoding.EncodeToString(b[:])
-	if err := store.Put(KeySecret, key); err != nil {
+	if err := store.Put(name, key); err != nil {
 		return "", err
 	}
 	return key, nil
+}
+
+// mintKey returns the stored key, or stores a new one when none exists or fresh is set.
+func mintKey(store secret.Store, fresh bool) (string, error) {
+	return ensureSecret(store, KeySecret, "page key", fresh)
 }
 
 const (
@@ -128,35 +136,18 @@ func (p *passkeySignIn) Allow(r *http.Request) (bool, *http.Cookie) {
 	if err != nil || key == "" {
 		return false, nil
 	}
-	return equal(c.Value, sessionCookieValue(key)), nil
+	return equal(c.Value, hmacCookieValue(key, "op-page-passkey-cookie")), nil
 }
 
 // issue returns the cookie of a verified sign-in, minting the session secret at the first one.
 func (p *passkeySignIn) issue() (*http.Cookie, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	key, err := p.store.Get(SessionSecret)
-	if err != nil && !errors.Is(err, secret.ErrNotFound) {
+	key, err := ensureSecret(p.store, SessionSecret, "page session key", false)
+	if err != nil {
 		return nil, err
 	}
-	if key == "" {
-		var b [32]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			return nil, fmt.Errorf("make a page session key: %w", err)
-		}
-		key = base64.RawURLEncoding.EncodeToString(b[:])
-		if err := p.store.Put(SessionSecret, key); err != nil {
-			return nil, err
-		}
-	}
-	return &http.Cookie{Name: passkeyCookie, Value: sessionCookieValue(key), Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, MaxAge: 365 * 24 * 3600, Expires: time.Now().Add(365 * 24 * time.Hour)}, nil
-}
-
-func sessionCookieValue(key string) string {
-	m := hmac.New(sha256.New, []byte(key))
-	m.Write([]byte("op-page-passkey-cookie"))
-	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+	return pageCookie(passkeyCookie, hmacCookieValue(key, "op-page-passkey-cookie")), nil
 }
 
 // challenges are one-shot random tokens. scope binds a token to what it may answer: "" for a sign-in, the ask id for an ask.
@@ -236,6 +227,30 @@ func (e eitherSignIn) Allow(r *http.Request) (bool, *http.Cookie) {
 	return false, nil
 }
 
+// beginCeremony sets Cache-Control: no-store and checks the request's Host against the policy.
+func (s *Service) beginCeremony(w http.ResponseWriter, r *http.Request) (rpID, origin string, ok bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	pol := s.hostPolicy()
+	rpID, origin, ok = pol.resolve(r.Host, r.TLS != nil)
+	if !ok {
+		refuseHost(w, pol, r)
+	}
+	return rpID, origin, ok
+}
+
+func (s *Service) verifyAssertion(w http.ResponseWriter, ch *challenges, body []byte, challenge string, readErr error, scope, noChallengeMsg, logOp, rpID, origin string) bool {
+	if readErr != nil || !ch.spend(challenge, scope) {
+		writeErr(w, http.StatusBadRequest, noChallengeMsg)
+		return false
+	}
+	if err := s.pk.verifier.VerifyAssertion(body, challenge, rpID, origin); err != nil {
+		s.log("warn", logOp, err)
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
+}
+
 // serveSignIn answers the sign-in screen's own requests, which need no sign-in, and reports whether it did.
 // The ceremony runs only on a host the Host policy allows: a passkey is bound to the host name it was made at.
 func (s *Service) serveSignIn(w http.ResponseWriter, r *http.Request) bool {
@@ -246,46 +261,33 @@ func (s *Service) serveSignIn(w http.ResponseWriter, r *http.Request) bool {
 	if s.pk == nil || r.Method != http.MethodPost || (r.URL.Path != "/signin/options" && r.URL.Path != "/signin/finish") {
 		return false
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	pol := s.hostPolicy()
-	rpID, origin, ok := pol.resolve(r.Host, r.TLS != nil)
+	rpID, origin, ok := s.beginCeremony(w, r)
 	if !ok {
-		refuseHost(w, pol, r)
 		return true
 	}
 	if r.URL.Path == "/signin/options" {
 		c := s.pk.ch.issue("")
 		if c == "" {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many sign-ins open; try again shortly"})
+			writeErr(w, http.StatusTooManyRequests, "too many sign-ins open; try again shortly")
 			return true
 		}
-		allow := []map[string]string{}
-		for _, id := range s.pk.verifier.PasskeyIDsFor(rpID) {
-			allow = append(allow, map[string]string{"type": "public-key", "id": id})
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"mode": "get", "challenge": c, "rpId": rpID, "allowCredentials": allow})
+		writeJSON(w, http.StatusOK, map[string]any{"mode": "get", "challenge": c, "rpId": rpID, "allowCredentials": owner.AllowCredentials(s.pk.verifier.PasskeyIDsFor(rpID))})
 		return true
 	}
 	body, challenge, err := finishChallenge(r)
-	if err != nil || !s.pk.ch.spend(challenge, "") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no open challenge: ask for options first"})
-		return true
-	}
-	if err := s.pk.verifier.VerifyAssertion(body, challenge, rpID, origin); err != nil {
-		s.log("warn", "page.signin", err)
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if !s.verifyAssertion(w, &s.pk.ch, body, challenge, err, "", "no open challenge: ask for options first", "page.signin", rpID, origin) {
 		return true
 	}
 	c, err := s.pk.issue()
 	if err != nil {
 		s.log("error", "page.signin", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not keep the sign-in"})
+		writeErr(w, http.StatusInternalServerError, "could not keep the sign-in")
 		return true
 	}
 	s.log("info", "page.signin", nil)
 	markSecure(c, r)
 	http.SetCookie(w, c)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeOK(w)
 	return true
 }
 
@@ -293,4 +295,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeOK(w http.ResponseWriter) {
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

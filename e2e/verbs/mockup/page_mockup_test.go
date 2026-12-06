@@ -14,9 +14,7 @@ import (
 func TestPageMockupOK(t *testing.T) {
 	t.Parallel()
 	n := mockupNode(t, "demo")
-	if r := n.Op(t, "page", "mockup", "demo"); r.Exit != 0 {
-		t.Fatalf("page mockup: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "page", "mockup", "demo")
 }
 
 // mockupNode is a fourth node that serves the page and records a chief folder holding mockups/<slug>/index.html.
@@ -24,13 +22,9 @@ func TestPageMockupOK(t *testing.T) {
 func mockupNode(t *testing.T, slug string) *fx.Node {
 	t.Helper()
 	n := fx.Load(t).StartNode(t, "mock")
-	if r := n.Op(t, "node", "up", "--page"); r.Exit != 0 {
-		t.Fatalf("node up --page: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "up", "--page")
 	dir := filepath.Join(n.Home, "chief")
-	if r := n.Op(t, "chief", "set", "--tool", "claude", "--dir", dir); r.Exit != 0 {
-		t.Fatalf("chief set: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "chief", "set", "--tool", "claude", "--dir", dir)
 	m := filepath.Join(dir, "mockups", slug)
 	if err := os.MkdirAll(m, 0o755); err != nil {
 		t.Fatal(err)

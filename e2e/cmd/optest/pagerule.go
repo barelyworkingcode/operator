@@ -30,6 +30,18 @@ func pageRule(changed []string) bool {
 	return false
 }
 
+func appsOnly(changed []string) bool {
+	if len(changed) == 0 {
+		return false
+	}
+	for _, c := range changed {
+		if !strings.HasPrefix(c, "apps/") {
+			return false
+		}
+	}
+	return true
+}
+
 func changedFiles() ([]string, error) {
 	out, err := exec.Command("git", "merge-base", "HEAD", "origin/main").Output()
 	if err != nil {

@@ -1,12 +1,10 @@
 package session
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"strconv"
@@ -279,23 +277,12 @@ func (lf *logFile) rotatedSince() []string {
 // readFrom gives the lines of f after off that the filter keeps, and the offset past the last
 // whole line. A last line with no newline is still being written.
 func (lf *logFile) readFrom(f *os.File, off int64) ([]string, int64, error) {
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return nil, off, err
-	}
 	var out []string
-	br := bufio.NewReaderSize(f, 64<<10)
-	for {
-		line, err := br.ReadBytes('\n')
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return out, off, nil
-			}
-			return out, off, err
-		}
-		off += int64(len(line))
-		line = line[:len(line)-1]
+	end, err := eachReaderLine(f, off, func(_ int64, line []byte) error {
 		if lf.filter.keep(line) {
 			out = append(out, string(line))
 		}
-	}
+		return nil
+	})
+	return out, end, err
 }

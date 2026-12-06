@@ -29,15 +29,14 @@ func send(t *testing.T, tab *page.Tab, sid, text string) {
 func TestTopicWindow(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		op1 := fx.Load(t).Node(0)
-		id := newTopic(t, op1, fx.Name(t, "topic"))
+		id := op1.NewTopic(t, fx.Name(t, "topic"))
 		lead := showTopic(t, op1, id).Lead
 		if lead == "" {
 			t.Fatalf("topic %s has no lead", id)
 		}
 		op1.WaitState(t, lead, "idle")
-		var sid struct{ Local string }
-		sid.Local = hostName(t, op1)
-		leadID, chiefID := sid.Local+"/"+lead, sid.Local+"/chief"
+		local := page.LocalHost(t, op1)
+		leadID, chiefID := local+"/"+lead, local+"/chief"
 		toLead, toChief := fx.Name(t, "to-lead"), fx.Name(t, "to-chief")
 
 		tab := v.Open(t)
@@ -68,17 +67,4 @@ func TestTopicWindow(t *testing.T) {
 			t.Fatalf("the line typed in the chief's window reached the lead")
 		}
 	})
-}
-
-func hostName(t *testing.T, n *fx.Node) string {
-	t.Helper()
-	var d struct{ Hosts []struct{ Name, Kind string } }
-	n.Op(t, "node", "ls", "--json").JSON(t, &d)
-	for _, h := range d.Hosts {
-		if h.Kind == "local" {
-			return h.Name
-		}
-	}
-	t.Fatalf("no local host in op node ls")
-	return ""
 }

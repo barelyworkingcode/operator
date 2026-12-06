@@ -58,18 +58,16 @@
   // The installed page's status bar takes the page background. These equal --bg of each palette in page.css.
   var BG = {light: "#eef0f2", dark: "#0f1316", contrast: "#000000"};
   var dark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-  function themeColor(theme) {
-    if (theme === "system") return dark && dark.matches ? BG.dark : BG.light;
-    return BG[theme] || BG.light;
-  }
-  function setThemeColor(theme) {
+  function syncDark(theme) {
+    var isDark = theme === "dark" || (theme === "system" && !!(dark && dark.matches));
+    if (isDark) root.setAttribute("data-dark", ""); else root.removeAttribute("data-dark");
     var m = document.querySelector('meta[name="theme-color"]');
     if (!m) { m = document.createElement("meta"); m.name = "theme-color"; document.head.appendChild(m); }
-    m.setAttribute("content", themeColor(theme));
+    m.setAttribute("content", theme === "system" ? (isDark ? BG.dark : BG.light) : (BG[theme] || BG.light));
   }
 
   function apply(prefs) {
-    setThemeColor(prefs.theme);
+    syncDark(prefs.theme);
     Object.keys(DEFAULTS).forEach(function (name) {
       if (Object.prototype.hasOwnProperty.call(RANGES, name)) {
         var prop = "--glass-" + name;
@@ -116,7 +114,7 @@
     return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   }
 
-  if (dark && dark.addEventListener) dark.addEventListener("change", function () { setThemeColor(get().theme); });
+  if (dark && dark.addEventListener) dark.addEventListener("change", function () { syncDark(get().theme); });
 
   window.opPrefs = {KEY: KEY, DEFAULTS: DEFAULTS, CHOICES: CHOICES, RANGES: RANGES, get: get, set: set, reset: reset, reduceMotion: reduceMotion};
   apply(get());

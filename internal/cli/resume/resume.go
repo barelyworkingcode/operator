@@ -1,6 +1,7 @@
 package resume
 
 import (
+	"barelyworkingcode/operator/internal/authz"
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/host"
 	"barelyworkingcode/operator/internal/cli/hostenv"
@@ -10,7 +11,6 @@ import (
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/peerworkers"
-	"barelyworkingcode/operator/internal/project"
 
 	"context"
 	"errors"
@@ -49,12 +49,13 @@ func Verb(deps base.Deps) base.Verb {
 // ResumeSession sends resume for t with its worker project's or host's bound secrets.
 func ResumeSession(deps base.Deps, t link.SessionTarget, trace string) (session.ResumeResult, error) {
 	ctx := context.Background()
+	t.Host = link.NodeHost(deps, t.Host)
 	place, placeProject, err := peerworkers.Place(deps.StateDir, t.Host)
 	if err != nil {
 		return session.ResumeResult{}, base.Failed("check hosts.json and the worker records", "%v", err)
 	}
 	if placeProject != "" {
-		if err := checkProjectHost(deps, place, placeProject, ""); err != nil {
+		if err := sessions.CheckProjectHost(deps.StateDir, place, placeProject, ""); err != nil {
 			return session.ResumeResult{}, err
 		}
 	}
@@ -94,7 +95,7 @@ func ResumeSession(deps base.Deps, t link.SessionTarget, trace string) (session.
 	}
 	for _, row := range rows.Sessions {
 		if placeProject == "" && row.Name == t.Name && row.Role == session.SessionRoleWorker && !row.Terminal {
-			if err := checkProjectHost(deps, place, row.Project, row.Dir); err != nil {
+			if err := sessions.CheckProjectHost(deps.StateDir, place, row.Project, row.Dir); err != nil {
 				return session.ResumeResult{}, err
 			}
 		}
@@ -114,27 +115,15 @@ func ResumeSession(deps base.Deps, t link.SessionTarget, trace string) (session.
 			if _, ok := file.Find(t.Host); !ok {
 				return session.ResumeResult{}, hostenv.HostNotFound(t.Host)
 			}
-			found := false
-			if tool, ok := file.ToolFor(t.Host, row.Tool); ok {
-				if row.Project != "" {
-					if pf, perr := project.Load(deps.StateDir); perr == nil {
-						if proj, ok := pf.Find(row.Project); ok {
-							tool = proj.ToolWith(tool)
-						}
-					}
-				}
-				if config, err := tool.Config(row.Config); err == nil {
-					found = true
-					configSecrets, err := session.ResolveConfigSecrets(deps.Secrets, row.Tool, config, t.Host)
-					if err != nil {
-						return session.ResumeResult{}, link.NodeCallError(t.Host, err)
-					}
-					params.ConfigSecrets = &configSecrets
-				}
-			}
-			if !found {
+			tool, ok := file.ToolFor(t.Host, row.Tool)
+			if !ok {
 				return session.ResumeResult{}, &base.Error{Code: base.CodeNotFound, Message: fmt.Sprintf("tool %s has no configuration %s on %s", row.Tool, row.Config, t.Host), Hint: "op tool ls " + t.Host}
 			}
+			_, configSecrets, err := sessions.ResolveToolConfigSecrets(deps, t.Host, row.Tool, tool, row.Project, row.Config)
+			if err != nil {
+				return session.ResumeResult{}, err
+			}
+			params.ConfigSecrets = &configSecrets
 		}
 	}
 	var res session.ResumeResult
@@ -142,17 +131,6 @@ func ResumeSession(deps base.Deps, t link.SessionTarget, trace string) (session.
 		return session.ResumeResult{}, link.NodeCallError(t.Host, err)
 	}
 	return res, nil
-}
-
-func checkProjectHost(deps base.Deps, place, name, dir string) error {
-	projects, err := project.Load(deps.StateDir)
-	if err != nil {
-		return base.Failed("check projects.json", "%v", err)
-	}
-	if r := projects.CheckHost(place, name, dir); r != nil {
-		return base.Usage(r.Hint(), "%s", r.Error())
-	}
-	return nil
 }
 
 func resumeText(target string, res session.ResumeResult) string {
@@ -188,6 +166,7 @@ func KillVerb(deps base.Deps) base.Verb {
 			if err != nil {
 				return base.Result{}, err
 			}
+			t.Host = link.NodeHost(deps, t.Host)
 			var res session.KillResult
 			var worker workerOutcome
 			if err := killNode(deps, t, c.Trace, &res, &worker); err != nil {
@@ -310,12 +289,20 @@ func retireEmptyWorker(ctx context.Context, deps base.Deps, conn *client.Conn, t
 }
 
 // releaseLocalTopic tells this node a worker of another host is gone. It is a notice: the topic stays open until an
-// explicit close. A refusal (no node) changes nothing.
+// explicit close. A caller the role table refuses does not send it; a node that does not answer changes nothing.
 func releaseLocalTopic(deps base.Deps, t link.SessionTarget, trace string) {
 	if t.Host == hosts.Local {
 		return
 	}
-	_ = link.CallNode(deps, hosts.Local, trace, "topic.release", session.TopicParams{Session: t.String()}, &struct{}{})
+	ctx := context.Background()
+	conn, err := link.ConnectLocal(ctx, deps, trace)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	if authz.Allows(conn.Hello.Caller, "topic.release") {
+		_ = conn.Call(ctx, "topic.release", session.TopicParams{Session: t.String()}, &struct{}{})
+	}
 }
 
 func killText(target string, res session.KillResult) string {

@@ -11,6 +11,7 @@ import (
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/cli/projectrun"
+	"barelyworkingcode/operator/internal/cli/sessions"
 	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/hosts"
@@ -19,7 +20,6 @@ import (
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/session"
 	"barelyworkingcode/operator/internal/topic"
-	"barelyworkingcode/operator/internal/workers"
 )
 
 const defaultLaunchHint = "the default project starts with: op start local <tool> --dir <dir>"
@@ -44,7 +44,7 @@ func launchVerb(deps base.Deps) base.Verb {
 			{Name: "--model", Value: "name", Summary: "run the session on this model; default the tool's own"},
 			{Name: "--effort", Value: "level", Summary: "run the session at this effort, such as high; default the tool's own"},
 			{Name: "--isolation", Value: "standard|vm", Summary: "standard runs a shared-kernel container, vm runs the project in its own VM and is refused where no engine gives one; default the project's own"},
-			{Name: "--topic", Value: "id", Summary: "run the worker in this topic's container on the node; only <node>/<project>"},
+			{Name: "--topic", Value: "id", Summary: "run the worker in this topic's container on the node; only <node>/<project>; id, P#N or last 6 hex"},
 		},
 		Handler: launch(deps),
 	}
@@ -74,12 +74,9 @@ func launch(deps base.Deps) func(base.Call) (base.Result, error) {
 		if err != nil {
 			return base.Result{}, err
 		}
-		projects, err := project.Load(deps.StateDir)
-		if err != nil {
-			return base.Result{}, base.Failed("check projects.json", "%v", err)
-		}
-		if r := projects.CheckHost(node, name, ""); r != nil {
-			return base.Result{}, base.Usage(r.Hint(), "%s", r.Error())
+		node = link.NodeHost(deps, node)
+		if err := sessions.CheckProjectHost(deps.StateDir, node, name, ""); err != nil {
+			return base.Result{}, err
 		}
 		params := session.ProjectStartParams{Name: name}
 		if len(c.Args) > 1 {
@@ -91,11 +88,8 @@ func launch(deps base.Deps) func(base.Call) (base.Result, error) {
 			}
 			params.SessionName = v
 		}
-		if v, ok := c.Flags["--model"]; ok {
-			if v == "" || session.ValidModel(v) != nil {
-				return base.Result{}, base.Usage("pass one model name of letters, digits and . _ : / @ [ ] -, not starting with a dash", "%q is not a model name", v)
-			}
-			params.Model = v
+		if params.Model, err = sessions.ValidModelFlag(c, ""); err != nil {
+			return base.Result{}, err
 		}
 		params.Effort = c.Flags["--effort"]
 		isolation := c.Flags["--isolation"]
@@ -133,7 +127,8 @@ func launch(deps base.Deps) func(base.Call) (base.Result, error) {
 		}
 		topicID, hasTopic := c.Flags["--topic"]
 		if hasTopic {
-			if err := checkLaunchTopic(deps, c.Trace, node, topicID); err != nil {
+			var err error
+			if topicID, err = checkLaunchTopic(deps, c.Trace, node, topicID); err != nil {
 				return base.Result{}, err
 			}
 		}
@@ -190,22 +185,14 @@ func peerStart(deps base.Deps, node, trace, name, topicID string, params session
 		return session.StartResult{}, true, err
 	}
 	p, found := (project.File{Projects: projects}).Find(name)
-	if found && p.Node != "" && p.Node != node {
-		return session.StartResult{}, true, base.Usage("run: op project launch "+p.Node+"/"+p.Name, "project %q belongs to node %s", p.Name, p.Node)
-	}
-	if !found || (p.Git == nil && p.Host == "") {
+	if !found || (p.Git == nil && p.Host == "" && (p.Node == "" || p.Node == node)) {
 		return session.StartResult{}, true, &base.Error{
 			Code: base.CodeNotFound, Message: fmt.Sprintf("project %q: %s", name, project.ErrNotFound), Hint: "run: op project ls",
 		}
 	}
-	peerMode, err := peerWorkerMode(ctx, peer, node)
+	frame, err := buildPeerFrame(deps, ctx, peer, node, p)
 	if err != nil {
 		return session.StartResult{}, true, err
-	}
-	mode := session.EffectiveWorkerMode(p.Workers, peerMode)
-	frame, perr := session.PeerStartFrame(deps.StateDir, p, mode)
-	if perr != nil {
-		return session.StartResult{}, true, link.NodeCallError(hosts.Local, perr)
 	}
 	frame["name"] = params.SessionName
 	frame["model"] = params.Model
@@ -230,23 +217,21 @@ func peerStart(deps base.Deps, node, trace, name, topicID string, params session
 }
 
 // checkLaunchTopic refuses --topic where it cannot route and an id that names no topic, before anything starts.
-func checkLaunchTopic(deps base.Deps, trace, node, id string) error {
-	if !topic.ValidID(id) {
-		return base.Usage("a topic id looks like 1a2b3c4d-5e6f70; see: op topic ls", "%q is not a topic id", id)
+func checkLaunchTopic(deps base.Deps, trace, node, id string) (string, error) {
+	id, err := link.TopicID(deps, trace, id)
+	if err != nil {
+		return "", err
 	}
 	if node == hosts.Local {
-		return base.Usage("name a project of this node as <node>/<project>, or start with: op start local <tool> --dir <dir> --topic "+id, "--topic needs <node>/<project>: a project this node holds does not run in a topic's container")
+		return "", base.Usage("name a project of this node as <node>/<project>, or start with: op start local <tool> --dir <dir> --topic "+id, "--topic needs <node>/<project>: a project this node holds does not run in a topic's container")
 	}
 	var rec topic.Record
-	return link.CallNode(deps, hosts.Local, trace, "topic.show", session.TopicParams{ID: id}, &rec)
+	return id, link.CallNode(deps, hosts.Local, trace, "topic.show", session.TopicParams{ID: id}, &rec)
 }
 
 // StartPeerWorker starts a contained project from this node's registry on the peer.
 func StartPeerWorker(deps base.Deps, node, trace string, p project.Project, projects []project.Project, params session.StartParams, beforeBrief func(session.StartResult) error) (session.StartResult, error) {
-	if p.Node != "" && p.Node != node {
-		return session.StartResult{}, base.Usage("run: op project launch "+p.Node+"/"+p.Name, "project %q belongs to node %s", p.Name, p.Node)
-	}
-	if p.Git == nil {
+	if p.Git == nil && (p.Node == "" || p.Node == node) {
 		hint := fmt.Sprintf("give it a source: op project set %s --git-url <url>, or run: op project launch %s/%s", p.Name, node, p.Name)
 		return session.StartResult{}, base.Usage(hint, "project %s runs workers in containers", p.Name)
 	}
@@ -256,14 +241,9 @@ func StartPeerWorker(deps base.Deps, node, trace string, p project.Project, proj
 		return session.StartResult{}, err
 	}
 	defer peer.Close()
-	peerMode, err := peerWorkerMode(ctx, peer, node)
+	frame, err := buildPeerFrame(deps, ctx, peer, node, p)
 	if err != nil {
 		return session.StartResult{}, err
-	}
-	mode := session.EffectiveWorkerMode(p.Workers, peerMode)
-	frame, perr := session.PeerStartFrame(deps.StateDir, p, mode)
-	if perr != nil {
-		return session.StartResult{}, link.NodeCallError(hosts.Local, perr)
 	}
 	tool := map[string]string{"name": params.Tool.Name}
 	if params.Tool.Config != "" {
@@ -276,6 +256,9 @@ func StartPeerWorker(deps base.Deps, node, trace string, p project.Project, proj
 	frame["stall_ms"] = params.StallMS
 	frame["idle_ms"] = params.IdleMS
 	frame["trust_dir"] = params.TrustDir
+	if params.Terminal {
+		frame["terminal"] = true
+	}
 	if params.Topic != "" {
 		frame["topic_route"] = params.Topic
 	}
@@ -285,21 +268,20 @@ func StartPeerWorker(deps base.Deps, node, trace string, p project.Project, proj
 	return launchPeer(deps, ctx, peer, node, trace, p.Name, projects, frame, params.Message, beforeBrief)
 }
 
-func peerWorkerMode(ctx context.Context, peer *client.Conn, node string) (workers.Mode, error) {
-	var st struct {
-		Workers string `json:"workers"`
+func buildPeerFrame(deps base.Deps, ctx context.Context, peer *client.Conn, node string, p project.Project) (map[string]any, error) {
+	if p.Node != "" && p.Node != node {
+		return nil, base.Usage("run: op project launch "+p.Node+"/"+p.Name, "project %q belongs to node %s", p.Name, p.Node)
 	}
-	if err := peer.Call(ctx, "node.stats", struct{}{}, &st); err != nil {
-		var perr *protocol.Error
-		if errors.As(err, &perr) && perr.Code == protocol.CodeUnknownMethod {
-			return workers.Host, nil
-		}
-		return "", link.NodeCallError(node, fmt.Errorf("node.stats: %w", err))
+	peerMode, err := sessions.PeerWorkerMode(ctx, peer, node)
+	if err != nil {
+		return nil, err
 	}
-	if m, err := workers.Valid(st.Workers); err == nil {
-		return m, nil
+	mode := session.EffectiveWorkerMode(p.Workers, peerMode)
+	frame, perr := session.PeerStartFrame(deps.StateDir, p, mode)
+	if perr != nil {
+		return nil, link.NodeCallError(hosts.Local, perr)
 	}
-	return workers.Host, nil
+	return frame, nil
 }
 
 func launchPeer(deps base.Deps, ctx context.Context, peer *client.Conn, node, trace, name string, projects []project.Project, frame map[string]any, message string, beforeBrief func(session.StartResult) error) (session.StartResult, error) {
@@ -337,12 +319,7 @@ func launchPeer(deps base.Deps, ctx context.Context, peer *client.Conn, node, tr
 		}
 	}
 	if brief != "" {
-		var sent session.SendResult
-		conn, err := link.ConnectPeerWait(ctx, deps, res.Host, trace)
-		if err == nil {
-			defer conn.Close()
-			err = conn.Call(ctx, "send", session.SendParams{Name: res.Name, Text: brief}, &sent)
-		}
+		sent, err := sessions.SendPeerBrief(ctx, deps, res.Host, trace, res.Name, brief, nil)
 		if err != nil {
 			if res.Container != nil && res.Host != "" {
 				_ = peerworkers.Remove(deps.StateDir, res.Host)
@@ -352,12 +329,8 @@ func launchPeer(deps base.Deps, ctx context.Context, peer *client.Conn, node, tr
 		}
 		res.MessageID = sent.MessageID
 	}
-	if c := res.Container; c != nil {
-		record := peerworkers.Record{Host: res.Host, Node: node, Name: c.Name, Image: c.Image, Runtime: c.Runtime, Mounts: c.Mounts}
-		if err := peerworkers.Put(deps.StateDir, record); err != nil {
-			target := link.SessionTarget{Host: res.Host, Name: res.Name}
-			return res, base.Failed("check that the state folder is writable", "%s started, but its container could not be recorded: %v", target, err)
-		}
+	if err := sessions.RecordPeerWorker(deps.StateDir, node, res.Host, res.Name, res.Container); err != nil {
+		return res, err
 	}
 	return res, nil
 }

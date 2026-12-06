@@ -16,10 +16,9 @@ import (
 // evidence: a topic closed with its worker's container host stopped on this node still printed pending: for that host.
 func TestTopicDoneStoppedContainerHost(t *testing.T) {
 	f := fx.Load(t)
-	n := f.StartNode(t, "op4", fx.DockerStub(t))
-	if r := n.Op(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(n.Home, "chief")); r.Exit != 0 {
-		t.Fatalf("chief set: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	net := fx.LoopNet(t.TempDir())
+	n := f.StartNode(t, "op4", fx.DockerStub(t), net)
+	n.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(n.Home, "chief"))
 	rec := newTopic(t, n, fx.Name(t, "topic"))
 	h, sess := fx.Name(t, "ch"), fx.Name(t, "w")
 
@@ -40,7 +39,7 @@ func TestTopicDoneStoppedContainerHost(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	peer, rh := f.StartNode(t, "op4", fx.DockerStub(t)), fx.Name(t, "rh")
+	peer, rh := f.StartNode(t, "op4", fx.DockerStub(t), net), fx.Name(t, "rh")
 	pb, _ := json.Marshal(map[string]any{"hosts": []any{map[string]any{"name": rh, "kind": "container", "container": map[string]any{"template": "worker", "image": "stand-in", "lifetime": "persistent", "worker": true, "topic": rec.ID, "runtime": "docker"}}}})
 	_ = os.WriteFile(filepath.Join(peer.Home, ".op", "hosts.json"), pb, 0o600)
 	pwPath := filepath.Join(state, "peer-workers.json")
@@ -52,9 +51,9 @@ func TestTopicDoneStoppedContainerHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := n.Op(t, "topic", "done", rec.ID)
-	if r.Exit != 0 || strings.Contains(r.Stdout, "pending:") {
-		t.Fatalf("topic done: exit %d, want 0 and no pending: line: %s%s", r.Exit, r.Stdout, r.Stderr)
+	r := n.MustOp(t, "topic", "done", rec.ID)
+	if strings.Contains(r.Stdout, "pending:") {
+		t.Fatalf("topic done printed pending: line: %s%s", r.Stdout, r.Stderr)
 	}
 	if ls := n.Op(t, "node", "ls", "--json"); strings.Contains(ls.Stdout, h) {
 		t.Fatalf("op node ls still lists host %s: %s", h, ls.Stdout)

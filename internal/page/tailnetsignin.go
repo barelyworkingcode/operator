@@ -10,6 +10,7 @@ import (
 
 	"barelyworkingcode/operator/internal/authz"
 	"barelyworkingcode/operator/internal/peernet"
+	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/telemetry"
 )
 
@@ -27,7 +28,7 @@ type TailnetSignInStatus struct {
 	Mode    string   `json:"mode"`
 	Devices []string `json:"devices"`
 	Active  bool     `json:"active"`         // the tailnet listener is bound and the identity source is present
-	Note    string   `json:"note,omitempty"` // e.g. "owner login not set: run op setup --owner-login <login>; no device is admitted"
+	Note    string   `json:"note,omitempty"` // e.g. "owner login not set: run op setup --owner-login <login>; only a listed tag:op-human device is admitted"
 }
 
 // tailnetStatus is nil when the mode is off. Caller holds s.mu.
@@ -42,7 +43,7 @@ func (s *Service) tailnetStatus() *TailnetSignInStatus {
 	case !ok:
 		st.Note = "the tailnet provider offers no identity: no device is admitted"
 	case src.OwnerLogin() == "":
-		st.Note = "owner login not set: run op setup --owner-login <login>; no device is admitted"
+		st.Note = "owner login not set: run op setup --owner-login <login>; only a listed " + protocol.TagHuman + " device is admitted"
 	}
 	return st
 }

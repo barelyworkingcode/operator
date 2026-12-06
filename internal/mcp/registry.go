@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ type Entry struct {
 	URL          string    `json:"url,omitempty"`
 	Secret       string    `json:"secret,omitempty"` // secret name
 	SecretHeader string    `json:"secret_header,omitempty"`
+	Node         string    `json:"node,omitempty"` // the node that runs it; empty is the chief itself
 	AddedAt      time.Time `json:"added_at"`
 }
 
@@ -73,6 +75,14 @@ func ValidName(name string) error {
 func Validate(e Entry) error {
 	if err := ValidName(e.Name); err != nil {
 		return err
+	}
+	if e.Node != "" {
+		if len(e.Node) > 253 || strings.ContainsAny(e.Node, " \t\r\n/:") {
+			return fmt.Errorf("%w: --node takes a node name", ErrInvalid)
+		}
+		if e.Secret != "" {
+			return fmt.Errorf("%w: a secret-bound HTTP MCP runs on the chief, so its secret stays there; omit --node", ErrInvalid)
+		}
 	}
 	if (len(e.Command) > 0) == (e.URL != "") {
 		return fmt.Errorf("%w: give exactly one of a command or --url", ErrInvalid)
@@ -158,15 +168,10 @@ func Remove(stateDir, name string) error {
 	if err != nil {
 		return err
 	}
-	kept := make([]Entry, 0, len(f.MCPs))
-	for _, e := range f.MCPs {
-		if e.Name != name {
-			kept = append(kept, e)
-		}
-	}
-	if len(kept) == len(f.MCPs) {
+	before := len(f.MCPs)
+	f.MCPs = slices.DeleteFunc(f.MCPs, func(e Entry) bool { return e.Name == name })
+	if len(f.MCPs) == before {
 		return fmt.Errorf("mcp %q: %w", name, ErrNotFound)
 	}
-	f.MCPs = kept
 	return atomicfile.WriteJSON(path(stateDir), f, 0o600)
 }

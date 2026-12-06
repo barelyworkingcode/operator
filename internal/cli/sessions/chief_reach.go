@@ -4,11 +4,9 @@ import (
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/link"
 
-	"context"
 	"errors"
 	"strings"
 
-	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/session"
 )
@@ -83,8 +81,8 @@ func ReachChief(deps base.Deps, t link.SessionTarget, bare bool, trace string, a
 	if _, joined, lerr := mesh.LoadConfig(deps.StateDir); lerr != nil || !joined {
 		return t, err
 	}
-	found, cerr := meshCall[mesh.ChiefsResult](deps, trace, "mesh.chiefs", struct{}{})
-	if cerr != nil {
+	var found mesh.ChiefsResult
+	if cerr := link.CallLocal(deps, base.Call{Trace: trace}, "mesh.chiefs", struct{}{}, &found); cerr != nil {
 		return t, base.Failed("run: op node ls", "%s, and the mesh did not answer: %s", session.NoChiefMessage, cerr.Error())
 	}
 	if len(found.Nodes) == 0 && found.Offline != "" {
@@ -124,19 +122,4 @@ func reachTopicPM(t link.SessionTarget, node string, first error, attempt func(l
 		return t, base.Failed(e.Hint+" when the node is back", "%s and did not answer", e.Message)
 	}
 	return t, err
-}
-
-func meshCall[R any](deps base.Deps, trace, method string, params any) (R, error) {
-	var res R
-	ctx := context.Background()
-	conn, err := link.ConnectLocal(ctx, deps, trace)
-	if err != nil {
-		return res, err
-	}
-	defer conn.Close()
-	if err := conn.Call(ctx, method, params, &res); err != nil {
-		var zero R
-		return zero, link.NodeCallError(hosts.Local, err)
-	}
-	return res, nil
 }

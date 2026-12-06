@@ -4,13 +4,11 @@ import (
 	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/link"
-	"barelyworkingcode/operator/internal/cli/ls"
 	"barelyworkingcode/operator/internal/cli/sessions"
 
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"slices"
@@ -25,9 +23,7 @@ import (
 	"barelyworkingcode/operator/internal/node"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/session"
-	"barelyworkingcode/operator/internal/state"
 	"barelyworkingcode/operator/internal/term"
-	"barelyworkingcode/operator/internal/transport"
 	"barelyworkingcode/operator/internal/workers"
 )
 
@@ -75,35 +71,12 @@ func nodeTop(deps base.Deps) func(base.Call) (base.Result, error) {
 
 var errTopNoNode = errors.New("no node is running")
 
-// attachOnly dials the running node and never starts one.
-type attachOnly struct{ transport.Transport }
-
-func (attachOnly) Dial(ctx context.Context) (io.ReadWriteCloser, error) {
-	stateDir, err := state.Dir()
-	if err != nil {
-		return nil, err
-	}
-	conn, err := node.Dial(ctx, stateDir)
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
-}
-
 // topSnapshot asks the local node. With attach it dials the running node only and returns errTopNoNode
 // when none runs. note is a problem that left part of the snapshot out.
 func topSnapshot(ctx context.Context, deps base.Deps, trace string, attach bool) (doc topDoc, note string, err error) {
 	var conn *client.Conn
 	if attach {
-		t, terr := deps.Transports(hosts.Host{Name: hosts.Local, Kind: hosts.KindLocal})
-		if terr != nil {
-			return doc, "", base.Failed("run: op help node top", "%v", terr)
-		}
-		session, serr := link.SessionEnv(deps)
-		if serr != nil {
-			return doc, "", serr
-		}
-		conn, err = client.ConnectAs(ctx, attachOnly{t}, trace, session)
+		conn, err = link.DialLocal(ctx, deps, trace)
 		if errors.Is(err, node.ErrNotRunning) {
 			return doc, "", errTopNoNode
 		}
@@ -151,7 +124,7 @@ func topText(doc topDoc) string {
 	if name == "" {
 		name = "(not joined)"
 	}
-	fmt.Fprintf(&b, "node %s  up %s  in %s  out %s\n", name, ls.SinceText(time.Since(doc.StartedAt)), byteText(doc.BytesIn), byteText(doc.BytesOut))
+	fmt.Fprintf(&b, "node %s  up %s  in %s  out %s\n", name, sessions.Age(time.Since(doc.StartedAt)), byteText(doc.BytesIn), byteText(doc.BytesOut))
 
 	w := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "\npeers")
@@ -164,7 +137,7 @@ func topText(doc topDoc) string {
 		if c.Session != "" {
 			who = strings.TrimSpace(who + " " + sessions.OneLine(c.Session))
 		}
-		fmt.Fprintf(w, "  %s\t%s\t%s in\t%s out\t%s\n", c.Carrier, who, byteText(c.BytesIn), byteText(c.BytesOut), ls.SinceText(time.Since(c.Since)))
+		fmt.Fprintf(w, "  %s\t%s\t%s in\t%s out\t%s\n", c.Carrier, who, byteText(c.BytesIn), byteText(c.BytesOut), sessions.Age(time.Since(c.Since)))
 	}
 	fmt.Fprintln(w, "\nsessions")
 	states := make([]string, 0, len(doc.Sessions))

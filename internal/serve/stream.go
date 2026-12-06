@@ -46,21 +46,11 @@ func (s *session) startStream(info reqInfo, f protocol.Frame, h StreamHandler) {
 	c := s.begin(info, false)
 	c.events = true
 	st := &Stream{s: s, c: c}
-	req := Request{ID: f.ID, Method: f.Method, Trace: f.Trace, Params: f.Params, Caller: s.caller}
+	req := s.requestOf(f)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		result, err := h(c.ctx, req, st)
-		if err != nil {
-			s.finish(c, errorFrame(c.id, asProtocolError(err)), err)
-			return
-		}
-		b, merr := json.Marshal(result)
-		if merr != nil {
-			perr := &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("encode the result: %v", merr)}
-			s.finish(c, errorFrame(c.id, perr), perr)
-			return
-		}
-		s.finish(c, protocol.Frame{ID: c.id, Type: protocol.TypeResponse, Result: b}, nil)
+		s.finishResult(c, result, err, false)
 	}()
 }

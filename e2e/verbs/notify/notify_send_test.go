@@ -10,7 +10,5 @@ import (
 func TestNotifySendOK(t *testing.T) {
 	t.Parallel()
 	n := notifyNode(t)
-	if r := n.Op(t, "notify", "send", "hello-from-test"); r.Exit != 0 {
-		t.Fatalf("notify send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "notify", "send", "hello-from-test")
 }

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -97,10 +96,7 @@ func (s *Service) tailnetBase(cfg Config) (string, error) {
 		st := refusal(err)
 		return "", &protocol.Error{Code: protocol.CodeFailed, Message: st.Error, Hint: st.Hint}
 	}
-	if port := cfg.tailnetPort(); port != 443 {
-		name += ":" + strconv.Itoa(port)
-	}
-	return "https://" + name, nil
+	return cfg.TailnetURL(name), nil
 }
 
 // serveDevice answers the device link's routes, which need no sign-in: the token is the credential.
@@ -115,9 +111,7 @@ func (s *Service) serveDevice(w http.ResponseWriter, r *http.Request) bool {
 	if dev == nil || token == "" || !strings.HasPrefix(r.URL.Path, "/device/") {
 		return false
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	if pol := s.hostPolicy(); !pol.allows(r.Host, r.TLS != nil) {
-		refuseHost(w, pol, r)
+	if _, _, ok := s.beginCeremony(w, r); !ok {
 		return true
 	}
 	switch {
@@ -126,7 +120,7 @@ func (s *Service) serveDevice(w http.ResponseWriter, r *http.Request) bool {
 	case found && r.Method == http.MethodPost && action == "options":
 		o, err := dev.DeviceOptions(token)
 		if err != nil {
-			writeJSON(w, http.StatusGone, map[string]string{"error": err.Error()})
+			writeErr(w, http.StatusGone, err.Error())
 			return true
 		}
 		writeJSON(w, http.StatusOK, o)
@@ -139,13 +133,13 @@ func (s *Service) serveDevice(w http.ResponseWriter, r *http.Request) bool {
 		switch {
 		case errors.As(err, &ve):
 			s.log("error", "page.device", ve.Err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not store the passkey"})
+			writeErr(w, http.StatusInternalServerError, "could not store the passkey")
 			return true
 		case err != nil:
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return true
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		writeOK(w)
 	default:
 		http.NotFound(w, r)
 	}

@@ -58,18 +58,3 @@ func procHolders(path string) []int {
 	sort.Ints(pids)
 	return pids
 }
-
-// commandOf returns the command line of pid, "" when it cannot be read.
-func commandOf(pid int) string {
-	if b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
-		return strings.TrimSpace(strings.ReplaceAll(string(b), "\x00", " "))
-	}
-	if runtime.GOOS == "linux" {
-		return ""
-	}
-	out, err := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}

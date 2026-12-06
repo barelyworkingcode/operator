@@ -248,9 +248,17 @@ func (m *Manager) topicNew(ctx context.Context, req serve.Request) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	rec, err := s.New(p.Title)
+	refID := ""
+	if p.Project != "" && p.Issue != 0 {
+		refID = topic.RefID(p.Project, p.Issue)
+	}
+	rec, existed, err := s.New(p.Title, refID)
 	if err != nil {
 		return nil, topicFailed(err)
+	}
+	if existed {
+		req.Params, _ = json.Marshal(TopicParams{ID: rec.ID})
+		return m.topicReopen(ctx, req)
 	}
 	if p.Issue != 0 || p.Project != "" || p.Tool != "" || p.Model != "" || p.Effort != "" {
 		rec, err = s.Update(rec.ID, func(r *topic.Record) {

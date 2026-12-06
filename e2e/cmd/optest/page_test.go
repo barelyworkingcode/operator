@@ -39,7 +39,7 @@ func TestPageLanes(t *testing.T) {
 		reason bool
 	}{
 		{"enough memory", "loop", false, 6 * gib, 2, false},
-		{"tailscale", "tailscale", false, 6 * gib, 1, true},
+		{"tailscale", "tailscale", false, 6 * gib, 2, false},
 		{"kvm", "loop", true, 6 * gib, 1, true},
 		{"low memory", "loop", false, 3 * gib, 1, true},
 	} {
@@ -47,5 +47,52 @@ func TestPageLanes(t *testing.T) {
 		if k != c.wantK || (reason != "") != c.reason {
 			t.Errorf("%s: k %d reason %q", c.name, k, reason)
 		}
+	}
+}
+
+func TestPlanInPlaceLanes(t *testing.T) {
+	const gib = int64(1 << 30)
+	for _, c := range []struct {
+		name            string
+		lanes, ncli, np int
+		kvm, wire       bool
+		mem             int64
+		cliK, pageK     int
+		parallel        bool
+	}{
+		{"two lanes parallel", 2, 51, 3, false, false, 6 * gib, 2, 2, true},
+		{"three lanes capped at 2+2", 3, 51, 3, false, false, 16 * gib, 2, 2, true},
+		{"cli only", 3, 51, 0, false, false, 6 * gib, 3, 0, false},
+		{"page only", 2, 0, 3, false, false, 6 * gib, 0, 2, false},
+		{"low memory runs sequentially", 2, 50, 3, false, false, 4 * gib, 2, 2, false},
+		{"one lane", 1, 51, 3, false, false, 16 * gib, 1, 1, false},
+		{"kvm", 2, 51, 3, true, false, 16 * gib, 1, 1, false},
+		{"wire", 2, 51, 3, false, true, 16 * gib, 1, 1, false},
+	} {
+		cliK, pageK, par, reason := planInPlaceLanes(c.lanes, c.ncli, c.np, "loop", c.kvm, c.wire, c.mem)
+		if cliK != c.cliK || pageK != c.pageK || par != c.parallel {
+			t.Errorf("%s: got %d %d %v", c.name, cliK, pageK, par)
+		}
+		if strings.HasPrefix(c.name, "low memory") && reason == "" {
+			t.Errorf("%s: no reason given", c.name)
+		}
+	}
+}
+
+func TestOrderCLI(t *testing.T) {
+	pkgs := []string{"./e2e/smoke", "./e2e/verbs/node", "./e2e/journeys", "./e2e/verbs/meta", "./e2e/verbs/host", "./e2e/verbs/goal", "./e2e/verbs/nodeupgrade"}
+	var jobs []job
+	var cli []phase
+	for i, p := range pkgs {
+		jobs = append(jobs, job{pkg: p})
+		cli = append(cli, phase{ni: i})
+	}
+	var got []string
+	for _, p := range orderCLI(cli, jobs) {
+		got = append(got, jobs[p.ni].pkg)
+	}
+	want := []string{"./e2e/journeys", "./e2e/verbs/host", "./e2e/verbs/nodeupgrade", "./e2e/verbs/node", "./e2e/verbs/goal", "./e2e/smoke", "./e2e/verbs/meta"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
 	}
 }

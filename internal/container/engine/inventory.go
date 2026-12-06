@@ -2,24 +2,21 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 
 	"barelyworkingcode/operator/internal/container"
 )
 
-var _ container.Inventory = (*Engine)(nil)
-
-func (r *Engine) decode(op string, out []byte, into any) error {
-	if err := json.Unmarshal(out, into); err != nil {
-		return &Error{prog: r.Prog, Op: op, Msg: "cannot read " + r.jsonReporter() + " JSON: " + err.Error()}
-	}
-	return nil
+// Inventory adds container.Inventory methods to an Engine for Docker-compatible CLIs.
+type Inventory struct {
+	*Engine
 }
 
+var _ container.Inventory = (*Inventory)(nil)
+
 // Containers lists the containers that carry the label key, or every container for "".
-func (r *Engine) Containers(ctx context.Context, label string) ([]container.Held, error) {
+func (r *Inventory) Containers(ctx context.Context, label string) ([]container.Held, error) {
 	args := []string{"container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}"}
 	if label != "" {
 		args = append(args, "--filter", "label="+label)
@@ -50,7 +47,7 @@ func (r *Engine) Containers(ctx context.Context, label string) ([]container.Held
 			Name string `json:"Name"`
 		} `json:"Mounts"`
 	}
-	if err := r.decode("inspect", out, &raw); err != nil {
+	if err := r.Decode("inspect", out, &raw); err != nil {
 		return nil, err
 	}
 	held := make([]container.Held, 0, len(raw))
@@ -70,7 +67,7 @@ func (r *Engine) Containers(ctx context.Context, label string) ([]container.Held
 	return held, nil
 }
 
-func (r *Engine) Volumes(ctx context.Context) ([]container.HeldVolume, error) {
+func (r *Inventory) Volumes(ctx context.Context) ([]container.HeldVolume, error) {
 	out, err := r.Run(ctx, "volume ls", "volume", "ls", "--quiet")
 	if err != nil {
 		return nil, err
@@ -88,7 +85,7 @@ func (r *Engine) Volumes(ctx context.Context) ([]container.HeldVolume, error) {
 		Labels    map[string]string `json:"Labels"`
 		CreatedAt string            `json:"CreatedAt"`
 	}
-	if err := r.decode("volume inspect", out, &raw); err != nil {
+	if err := r.Decode("volume inspect", out, &raw); err != nil {
 		return nil, err
 	}
 	held := make([]container.HeldVolume, 0, len(raw))
@@ -100,7 +97,7 @@ func (r *Engine) Volumes(ctx context.Context) ([]container.HeldVolume, error) {
 	return held, nil
 }
 
-func (r *Engine) Images(ctx context.Context) ([]container.HeldImage, error) {
+func (r *Inventory) Images(ctx context.Context) ([]container.HeldImage, error) {
 	out, err := r.Run(ctx, "image ls", "image", "ls", "--all", "--no-trunc", "--quiet")
 	if err != nil {
 		return nil, err
@@ -127,7 +124,7 @@ func (r *Engine) Images(ctx context.Context) ([]container.HeldImage, error) {
 			Labels map[string]string `json:"Labels"`
 		} `json:"Config"`
 	}
-	if err := r.decode("image inspect", out, &raw); err != nil {
+	if err := r.Decode("image inspect", out, &raw); err != nil {
 		return nil, err
 	}
 	held := make([]container.HeldImage, 0, len(raw))
@@ -144,7 +141,7 @@ func (r *Engine) Images(ctx context.Context) ([]container.HeldImage, error) {
 	return held, nil
 }
 
-func (r *Engine) RemoveImageID(ctx context.Context, id string) error {
+func (r *Inventory) RemoveImageID(ctx context.Context, id string) error {
 	_, err := r.Run(ctx, "image rm", "image", "rm", "--", id)
 	return err
 }

@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -33,28 +31,9 @@ func agyStoreDir() string {
 
 func agyFile(id string) string { return filepath.Join(agyStoreDir(), id) }
 
-func agyRemember(id, line string) {
-	if os.MkdirAll(agyStoreDir(), 0o700) != nil {
-		return
-	}
-	f, err := os.OpenFile(agyFile(id), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.WriteString(line + "\n")
-}
+func agyRemember(id, line string) { appendLine(agyFile(id), line) }
 
-func agyEarlier(id string) []string {
-	b, _ := os.ReadFile(agyFile(id))
-	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
-		if l != "" {
-			out = append(out, l)
-		}
-	}
-	return out
-}
+func agyEarlier(id string) []string { return readLines(agyFile(id)) }
 
 func loadAddDirInstructions(dir string) {
 	b, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
@@ -156,24 +135,18 @@ func runAgy(args []string) {
 		"init":            initObj,
 	})
 
-	r := bufio.NewReader(os.Stdin)
-	for {
-		line, err := r.ReadBytes('\n')
-		if len(strings.TrimSpace(string(line))) > 0 {
-			var m struct {
-				Event   string `json:"event"`
-				Message struct {
-					Content string `json:"content"`
-				} `json:"message"`
-			}
-			if json.Unmarshal(line, &m) == nil && m.Event == "user" {
-				s.turn(unwrap(m.Message.Content))
-			}
+	eachLine(os.Stdin, func(line []byte) {
+		var m struct {
+			Event   string `json:"event"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
 		}
-		if err != nil {
-			os.Exit(0)
+		if json.Unmarshal(line, &m) == nil && m.Event == "user" {
+			s.turn(unwrap(m.Message.Content))
 		}
-	}
+	})
+	os.Exit(0)
 }
 
 func (s *agyState) nextStep() int {
@@ -238,15 +211,8 @@ func (s *agyState) turn(text string) {
 		case "sh":
 			reply += " " + runShell(c.arg)
 		case "usage":
-			f := strings.Fields(c.arg)
-			n := func(i int) int {
-				if i < len(f) {
-					v, _ := strconv.Atoi(f[i])
-					return v
-				}
-				return 0
-			}
-			u = agyStandinUsage{in: n(0), out: n(1), cacheRead: n(2)}
+			v := parseInts(c.arg, 3)
+			u = agyStandinUsage{in: v[0], out: v[1], cacheRead: v[2]}
 		case "tool":
 			fifo, cmdLine, _ := strings.Cut(c.arg, " ")
 			cmdLine = strings.TrimSpace(cmdLine)
@@ -344,6 +310,7 @@ func (s *agyState) turn(text string) {
 		},
 	})
 
+	agyLog(s.id, [2]string{"USER_INPUT", text}, [2]string{"PLANNER_RESPONSE", reply})
 	s.mu.Lock()
 	s.cumUsage.in += u.in
 	s.cumUsage.out += u.out
@@ -360,4 +327,41 @@ func (s *agyState) turn(text string) {
 			"usage":           agyUsageMap(usage),
 		},
 	})
+}
+
+// agyLogPath is where agy keeps its own log of a conversation, in stream-json and in its terminal.
+func agyLogPath(id string) string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript.jsonl")
+}
+
+// agyLog appends steps, each a type and its content, numbered after the log's highest step.
+func agyLog(id string, steps ...[2]string) {
+	path := agyLogPath(id)
+	next := 0
+	for _, l := range readLines(path) {
+		var s struct {
+			StepIndex int `json:"step_index"`
+		}
+		if json.Unmarshal([]byte(l), &s) == nil && s.StepIndex >= next {
+			next = s.StepIndex + 1
+		}
+	}
+	for _, st := range steps {
+		source := "MODEL"
+		if st[0] == "USER_INPUT" {
+			source = "USER_EXPLICIT"
+		}
+		b, _ := json.Marshal(map[string]any{"step_index": next, "source": source, "type": st[0], "status": "DONE", "content": st[1]})
+		appendLine(path, string(b))
+		next++
+	}
+}
+
+// agyTyped logs each line of standin-typed in the working folder as a turn typed in the terminal, with a
+// tool result between the input and the reply.
+func agyTyped(id string) {
+	for _, l := range readLines("standin-typed") {
+		agyLog(id, [2]string{"USER_INPUT", l}, [2]string{"GENERIC", "tool output: " + l}, [2]string{"PLANNER_RESPONSE", "typed: " + l})
+	}
 }

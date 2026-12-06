@@ -10,10 +10,12 @@
 <p id="msg" role="status"></p>
 <script>
 const mode = "__MODE__";
+const pairName = __PAIR__;
 const isGet = mode === "login" || mode === "release_grant";
 const isGrant = mode === "release_grant";
 document.getElementById("h").textContent = isGrant ? "Approve release grant" : (isGet ? "Log in" : "Enrol a passkey");
 document.getElementById("lead").textContent = isGrant ? "Tap the button, then use your passkey to sign a 12-hour standing grant for op release add (up to 6 clean origin/main releases)." : (isGet ? "Tap the button, then use your passkey." : "Tap the button, then use this device to create the passkey.");
+if (pairName) document.getElementById("lead").textContent = "Pair the op app on " + pairName;
 document.getElementById("go").textContent = isGrant ? "Sign with passkey" : (isGet ? "Use passkey" : "Create passkey");
 const msg = document.getElementById("msg"), go = document.getElementById("go");
 const say = (t, cls) => { msg.textContent = t; msg.className = cls || ""; };

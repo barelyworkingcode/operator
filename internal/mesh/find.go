@@ -3,7 +3,6 @@ package mesh
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"sync"
 
 	"barelyworkingcode/operator/internal/protocol"
@@ -51,33 +50,25 @@ func (s *Service) Holders(ctx context.Context, name string) ([]string, bool) {
 	return nodes, true
 }
 
-// holders asks each online, unduplicated peer for its sessions. A peer that does not answer within
-// peerTimeout is left out.
+// holders asks each online, unduplicated peer for its sessions. The probe of the peers and each peer's own
+// dial and ps get a peerTimeout of their own, so a peer that does not answer is left out and does not
+// take the answers of the others with it.
 func (s *Service) holders(ctx context.Context, trace, name string) ([]string, error) {
-	_, _, tn, err := s.upTailnet(ctx)
+	_, _, probed, err := s.probedPeers(ctx, peerTimeout)
 	if err != nil {
+		logListErr(s, "mesh.find", trace, err)
 		return nil, err
 	}
-	list, err := tn.Peers(ctx)
-	if err != nil {
-		s.log("error", "mesh.find", trace, err)
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("list the tailnet peers: %v", err)}
-	}
-	pctx, cancel := context.WithTimeout(ctx, peerTimeout)
-	defer cancel()
-	var peers []PeerInfo
-	for _, peer := range probePeers(pctx, tn, list) {
-		if peer.State == "online" && !peer.Duplicate {
-			peers = append(peers, peer)
-		}
-	}
+	peers := onlinePeers(probed, "")
 	holds := make([]bool, len(peers))
 	var wg sync.WaitGroup
 	for i, peer := range peers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			conn, err := s.dialPeer(pctx, telemetry.NewTrace(), peer.Name)
+			pctx, cancel := context.WithTimeout(ctx, peerTimeout)
+			defer cancel()
+			conn, err := s.dialPeer(pctx, telemetry.NewTrace(), peer)
 			if err != nil {
 				return
 			}
@@ -98,7 +89,7 @@ func (s *Service) holders(ctx context.Context, trace, name string) ([]string, er
 	nodes := []string{}
 	for i, peer := range peers {
 		if holds[i] {
-			nodes = append(nodes, peer.Name)
+			nodes = append(nodes, peer)
 		}
 	}
 	return nodes, nil

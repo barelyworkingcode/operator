@@ -17,9 +17,16 @@ func Through(local transport.Transport, host, session, trace string) transport.T
 	return through{local: local, host: host, session: session, trace: trace}
 }
 
+// ThroughCred is Through whose first hop says hello with the peer login cred: the owner's proof, checked by the node
+// that minted it. The session is none.
+func ThroughCred(local transport.Transport, host, cred, trace string) transport.Transport {
+	return through{local: local, host: host, cred: cred, trace: trace}
+}
+
 type through struct {
 	local                transport.Transport
 	host, session, trace string
+	cred                 string // the credential of the first hop's hello
 }
 
 func (through) Kind() string { return "tailnet" }
@@ -44,7 +51,7 @@ func (e *LocalNodeError) Error() string { return e.Err.Error() }
 func (e *LocalNodeError) Unwrap() error { return e.Err }
 
 func (t through) Dial(ctx context.Context) (io.ReadWriteCloser, error) {
-	conn, err := ConnectAs(ctx, t.local, t.trace, t.session)
+	conn, err := ConnectHello(ctx, t.local, t.trace, protocol.Hello{Session: t.session, Credential: t.cred})
 	if err != nil {
 		return nil, &LocalNodeError{err}
 	}

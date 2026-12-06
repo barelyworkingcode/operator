@@ -115,6 +115,8 @@ owner recovery
 owner approve
 page link
 page focus
+page apps
+page apps rm
 page mockup
 notify test
 notify send

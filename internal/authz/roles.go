@@ -1,6 +1,10 @@
 package authz
 
-import "barelyworkingcode/operator/internal/protocol"
+import (
+	"slices"
+
+	"barelyworkingcode/operator/internal/protocol"
+)
 
 // The role table: one row per method, and the only place that says who may call it. Three kinds of caller reach
 // it. The chief, and the owner at a terminal or on the page, may call every method (a few ask for the owner's
@@ -14,7 +18,7 @@ const (
 	kindLead   = "lead"
 	// kindWorkerNode is a tag:op-worker node's own call: no session in the hello.
 	kindWorkerNode = "worker-node"
-	// kindHostNode is a pinned host node's own call (tagged, neither tag:op-worker nor tag:op-chief): no session in the hello.
+	// kindHostNode is a pinned host node's own call (tags exactly tag:op): no session in the hello.
 	kindHostNode = "host-node"
 )
 
@@ -25,12 +29,7 @@ type Rule struct {
 }
 
 func (r Rule) allows(kind string) bool {
-	for _, k := range r.Roles {
-		if k == kind {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(r.Roles, kind)
 }
 
 var (
@@ -49,6 +48,8 @@ var (
 	// hostNodeOnly: a pinned host node's own pull of its config.
 	hostNodeOnly = Rule{Roles: []string{kindHostNode}}
 	// leadOrNode: a lead's own-topic write, or a worker or host node's own call; the scope binds a lead only.
+	// leadOrHost: a lead's own-topic write, or a pinned host node's own call; the handler binds a host node to the topics it coordinates.
+	leadOrHost = Rule{Roles: []string{kindLead, kindHostNode}, Scope: "own-topic"}
 	leadOrNode = Rule{Roles: []string{kindLead, kindWorkerNode, kindHostNode}, Scope: "own-topic"}
 )
 
@@ -74,16 +75,18 @@ var roles = map[string]Rule{
 	"start": leadStart, "resume": leadOwn, "stop": leadOwn, "kill": leadOwn, "cancel": leadOwn, "answer": leadOwn,
 	"topic.new": leadStart, "topic.done": leadOwn, "topic.log": leadOwn, "topic.record": leadOrNode, "topic.join": leadOwn,
 	// A lead's node tells the peer that holds its worker to bind, stop, reap and audit it: the topic coordinator's calls.
-	"topic.bind": leadOwn, "topic.stop": leadOwn, "topic.reap": leadOwn, "topic.audit.record": leadOrNode,
+	"topic.bind": leadOwn, "topic.stop": leadOrHost, "topic.reap": leadOrHost, "topic.audit.record": leadOrNode,
 	"worker.retire": leadOwn,
 
 	// The chief and the owner: everything else.
 	"echo": chiefOnly, "probe": chiefOnly, "attach": chiefOnly, "terminal": chiefOnly, "slash": chiefOnly, "clear": chiefOnly,
 	"shell": chiefOnly, "project.start": chiefOnly, "project.put": chiefOnly, "project.rm": chiefOnly,
 	"mesh.join": chiefOnly, "mesh.leave": chiefOnly, "mesh.check": chiefOnly, "notify.start": chiefOnly, "notify.test": chiefOnly,
-	"notify.send": chiefOnly, "page.start": chiefOnly, "page.focus": chiefOnly, "page.link": chiefOnly, "mockup.open": chiefOnly,
+	"notify.send": chiefOnly, "page.start": chiefOnly, "page.focus": chiefOnly, "page.link": chiefOnly, "page.apps": chiefOnly, "page.apps.rm": chiefOnly, "mockup.open": chiefOnly,
 	"topic.reopen": chiefOnly, "topic.release": chiefOnly, "topic.rename": chiefOnly,
-	"mcp.hold": chiefOnly, "mcp.put": chiefOnly, "mcp.rm": chiefOnly,
+	"mcp.hold": chiefOnly, "mcp.put": chiefOnly, "mcp.rm": chiefOnly, "mcp.run": chiefOnly,
+	// A pinned node relays its project sessions' MCP lists and calls to the chief, which checks and records them.
+	"mcp.relay.tools": hostNodeOnly, "mcp.relay.call": hostNodeOnly,
 	"service.submit": chiefOnly, "service.put": chiefOnly, "service.cancel": chiefOnly,
 	"config.pull": hostNodeOnly, "config.facts": chiefOnly, "config.sync": chiefOnly, "config.nudge": chiefOnly, "config.get": chiefOnly, "secret.get": chiefOnly, "credential.get": nodeOnly, "credential.put": nodeOnly,
 	"tool.config.put": chiefOnly, "tool.config.rm": chiefOnly, "tool.config.default": chiefOnly,

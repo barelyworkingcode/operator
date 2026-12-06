@@ -153,14 +153,10 @@ func readEntry(path, id string) (Entry, error) {
 }
 
 func (s *Store) writeRefused(r Refused) error {
-	data, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return err
-	}
 	if err := s.ensureDirs(); err != nil {
 		return err
 	}
-	return atomicfile.Write(filepath.Join(s.refusedDir(), r.ID+".json"), data, 0o600)
+	return atomicfile.WriteJSONIndent(filepath.Join(s.refusedDir(), r.ID+".json"), r, 0o600)
 }
 
 // quarantine moves a pending file that cannot be read into refused/.

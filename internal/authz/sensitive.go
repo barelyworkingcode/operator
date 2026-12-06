@@ -1,6 +1,9 @@
 package authz
 
-import "barelyworkingcode/operator/internal/protocol"
+import (
+	"barelyworkingcode/operator/internal/chiefpin"
+	"barelyworkingcode/operator/internal/protocol"
+)
 
 // sensitive is true for the few requests that need the owner's own word: a login or the page, or the owner's
 // Allow on a pending ask. This one table is the list; Authorize reads nothing else.
@@ -39,17 +42,33 @@ func (m *Manager) decideSensitive(c protocol.Caller, p Proof, method string, t T
 		return Decision{Outcome: Refuse, Code: protocol.CodeForbidden, Reason: "peer chief",
 			Message: "This needs the owner.", Hint: "sensitive verbs ask the owner on the chief node: run it there"}
 	case c.Role == protocol.RoleChief:
-		if m.owner.HoldsPasskey() {
+		if m.passkeyHere() {
 			return Decision{Outcome: AskOwner, Reason: "owner allow"}
 		}
 		return Decision{Outcome: LoginNeeded, Code: protocol.CodeLoginNeeded, Reason: "no passkey to answer with",
 			Message: "This needs the owner.", Hint: "no passkey to answer with: the owner runs op owner passkey at this node's console"}
 	case method == "owner.allow" && terminalOwnerVerbs[t.Command] && !c.Remote():
 		return Decision{}
-	case m.owner.HoldsPasskey():
+	case m.passkeyHere():
 		d := m.loginNeeded()
 		d.Reason = "needs a login"
 		return d
 	}
 	return Decision{}
+}
+
+// pinnedTo names the chief node this node takes its configuration from. Such a node runs no passkey ceremony:
+// the owner's passkeys and logins are the chief's.
+func (m *Manager) pinnedTo() (string, bool) {
+	chief, pinned, err := chiefpin.Pinned(m.stateDir)
+	return chief, err == nil && pinned
+}
+
+// passkeyHere is true when this node asks its own passkeys. A pinned node holds none, whatever its passkeys.json
+// says, so its console is the owner as on a node with no passkey.
+func (m *Manager) passkeyHere() bool {
+	if _, pinned := m.pinnedTo(); pinned {
+		return false
+	}
+	return m.owner.HoldsPasskey()
 }

@@ -38,19 +38,18 @@ func (m *Manager) wakeTick(now time.Time) {
 		live[name] = true
 		m.notices.mu.Lock()
 		seen, ok := m.notices.runs[name]
-		m.notices.mu.Unlock()
 		if ok && !seen.since.Equal(st.Since) {
-			m.notices.mu.Lock()
 			delete(m.notices.runs, name)
-			m.notices.mu.Unlock()
 			seen, ok = runSeen{}, false
 		}
+		m.notices.mu.Unlock()
 		switch {
 		case m.newChildRuns(name, st.PID, table):
-			if !ok {
-				seen = runSeen{since: st.Since}
-				m.log(name, "session.run", "info", "a background run started under "+name, "", nil)
+			if ok {
+				continue
 			}
+			seen = runSeen{since: st.Since}
+			m.log(name, "session.run", "info", "a background run started under "+name, "", nil)
 		case ok && !seen.woke:
 			body := fmt.Sprintf("local/%s: a process that ran under this session after its turn has ended, and no turn followed. If you were waiting on it, look at its result now.", name)
 			if _, _, err := m.noticeTarget(name, NoticeWake, body); err != nil {
@@ -58,7 +57,7 @@ func (m *Manager) wakeTick(now time.Time) {
 				continue
 			}
 			seen.woke = true
-		case !ok:
+		default:
 			continue
 		}
 		m.notices.mu.Lock()

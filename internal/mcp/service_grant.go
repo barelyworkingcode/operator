@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/serve"
 )
@@ -143,7 +144,10 @@ func (s *Service) projectKnown(name string) error {
 	return nil
 }
 
-func (s *Service) grantPut(_ context.Context, req serve.Request) (any, error) {
+func (s *Service) grantPut(ctx context.Context, req serve.Request) (any, error) {
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
 	var wire struct {
 		GrantPutParams
 		Tools   json.RawMessage `json:"tools"`
@@ -207,7 +211,7 @@ func (s *Service) grantPut(_ context.Context, req serve.Request) (any, error) {
 	if !registered {
 		return nil, registryErr(fmt.Errorf("mcp %q: %w", p.MCP, ErrNotFound))
 	}
-	st, ok := s.sup.Status(p.MCP)
+	st, ok := s.status(ctx, p.MCP)
 	if !ok || st.State != StateReady {
 		return nil, grantErr(fmt.Errorf("mcp %q: %w", p.MCP, ErrDown))
 	}
@@ -237,11 +241,15 @@ func (s *Service) grantPut(_ context.Context, req serve.Request) (any, error) {
 	if err != nil {
 		return nil, grantErr(err)
 	}
+	chiefpin.Changed()
 	s.logLine("info", fmt.Sprintf("grant %s to project %s (%s)", p.MCP, p.Project, p.Access), nil)
 	return GrantPutResult{Project: p.Project, MCP: p.MCP, Before: ch.Before, After: ch.After, Credential: ch.Credential}, nil
 }
 
 func (s *Service) grantRm(_ context.Context, req serve.Request) (any, error) {
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
 	var p GrantRmParams
 	if err := json.Unmarshal(req.Params, &p); err != nil || p.Project == "" || p.MCP == "" {
 		return nil, badParams(`grant.rm params are {"project": "<project>", "mcp": "<mcp>"}`)
@@ -257,11 +265,15 @@ func (s *Service) grantRm(_ context.Context, req serve.Request) (any, error) {
 		s.logLine("error", "record revoke", err)
 	}
 	s.closeConns(p.Project)
+	chiefpin.Changed()
 	s.logLine("info", fmt.Sprintf("revoke %s from project %s", p.MCP, p.Project), nil)
 	return GrantRmResult{Project: p.Project, MCP: p.MCP, Before: ch.Before, After: ch.After}, nil
 }
 
 func (s *Service) grantLs(_ context.Context, req serve.Request) (any, error) {
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
 	var p GrantLsParams
 	if err := json.Unmarshal(req.Params, &p); err != nil || p.Project == "" {
 		return nil, badParams(`grant.ls params are {"project": "<project>"}`)
@@ -274,6 +286,9 @@ func (s *Service) grantLs(_ context.Context, req serve.Request) (any, error) {
 }
 
 func (s *Service) credentialRotate(_ context.Context, req serve.Request) (any, error) {
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
 	var p RotateParams
 	if err := json.Unmarshal(req.Params, &p); err != nil {
 		return nil, badParams(`credential.rotate params are {"project": "<project>"}`)
@@ -318,19 +333,27 @@ func (s *Service) Tools(_ context.Context, p ToolsParams) (ToolsResult, error) {
 	return s.tools(p, "")
 }
 
-func (s *Service) tools(p ToolsParams, project string) (ToolsResult, error) {
-	gate.RLock()
-	defer gate.RUnlock()
+func (s *Service) resolveGrants(project, cred string, unauth RecordEntry) (string, []Rule, error) {
 	if project == "" {
 		var ok bool
-		project, ok = Resolve(s.stateDir, p.Credential)
+		project, ok = Resolve(s.stateDir, cred)
 		if !ok {
-			return ToolsResult{}, s.refuse(RecordEntry{Kind: KindList, Outcome: OutcomeUnauthorized}, unauthorized())
+			return "", nil, s.refuse(unauth, unauthorized())
 		}
 	}
 	rules, err := Grants(s.stateDir, project)
 	if err != nil {
-		return ToolsResult{}, grantErr(err)
+		return "", nil, grantErr(err)
+	}
+	return project, rules, nil
+}
+
+func (s *Service) tools(p ToolsParams, project string) (ToolsResult, error) {
+	gate.RLock()
+	defer gate.RUnlock()
+	project, rules, err := s.resolveGrants(project, p.Credential, RecordEntry{Kind: KindList, Outcome: OutcomeUnauthorized})
+	if err != nil {
+		return ToolsResult{}, err
 	}
 	out := ToolsResult{MCPs: []GrantedTools{}}
 	if p.MCP != "" {
@@ -343,7 +366,7 @@ func (s *Service) tools(p ToolsParams, project string) (ToolsResult, error) {
 			continue
 		}
 		g := GrantedTools{Name: r.MCP, Tools: []json.RawMessage{}}
-		if st, ok := s.sup.Status(r.MCP); ok && st.State == StateReady {
+		if st, ok := s.status(context.Background(), r.MCP); ok && st.State == StateReady {
 			for _, t := range st.Tools {
 				if Check(rules, r.MCP, toolName(t), t, st.Schema) == "" {
 					g.Tools = append(g.Tools, t)
@@ -372,18 +395,25 @@ func (s *Service) call(ctx context.Context, p CallParams, project string) (json.
 	if string(args) == "null" {
 		args = nil
 	}
-	res, err := s.sup.Call(ctx, p.MCP, p.Tool, args, meta)
+	res, err := s.exec(ctx, p.MCP, p.Tool, args, meta)
 	if err != nil {
-		var rpc *RPCError
-		switch {
-		case errors.As(err, &rpc):
-			return nil, &protocol.Error{Code: protocol.CodeFailed, Message: rpc.Error()}
-		case errors.Is(err, ErrNotFound):
-			return nil, &protocol.Error{Code: protocol.CodeNotFound, Message: err.Error()}
-		}
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: err.Error()}
+		return nil, callErr(err)
 	}
 	return res, nil
+}
+
+func callErr(err error) error {
+	var rpc *RPCError
+	var pe *protocol.Error
+	switch {
+	case errors.As(err, &pe):
+		return pe
+	case errors.As(err, &rpc):
+		return &protocol.Error{Code: protocol.CodeFailed, Message: rpc.Error()}
+	case errors.Is(err, ErrNotFound):
+		return &protocol.Error{Code: protocol.CodeNotFound, Message: err.Error()}
+	}
+	return &protocol.Error{Code: protocol.CodeFailed, Message: err.Error()}
 }
 
 // admit is the check and its record. It holds the gate for reading, so a revoke that returned before the
@@ -391,18 +421,11 @@ func (s *Service) call(ctx context.Context, p CallParams, project string) (json.
 func (s *Service) admit(p CallParams, project string) (map[string][]string, error) {
 	gate.RLock()
 	defer gate.RUnlock()
-	if project == "" {
-		var ok bool
-		project, ok = Resolve(s.stateDir, p.Credential)
-		if !ok {
-			return nil, s.refuse(RecordEntry{Kind: KindCall, MCP: p.MCP, Tool: p.Tool, Outcome: OutcomeUnauthorized}, unauthorized())
-		}
-	}
-	rules, err := Grants(s.stateDir, project)
+	project, rules, err := s.resolveGrants(project, p.Credential, RecordEntry{Kind: KindCall, MCP: p.MCP, Tool: p.Tool, Outcome: OutcomeUnauthorized})
 	if err != nil {
-		return nil, grantErr(err)
+		return nil, err
 	}
-	st, ok := s.sup.Status(p.MCP)
+	st, ok := s.status(context.Background(), p.MCP)
 	i := slices.IndexFunc(rules, func(r Rule) bool { return r.MCP == p.MCP })
 	if i >= 0 && slices.Contains(rules[i].Tools, p.Tool) {
 		if !ok {

@@ -24,19 +24,13 @@ func TestContainerLsOK(t *testing.T) {
 		return r.Exit == 0 && json.Unmarshal([]byte(r.Stdout), &doc) == nil && doc.Built
 	})
 	w := f.HostName(t)
-	if r := op2.Op(t, "container", "add", "container", w, "--template", template); r.Exit != 0 {
-		t.Fatalf("container add on %s: exit %d: %s%s", op2.Name, r.Exit, r.Stdout, r.Stderr)
-	}
+	op2.MustOp(t, "container", "add", "container", w, "--template", template)
 	t.Cleanup(func() { op2.Op(t, "container", "rm", w, "--destroy", "--yes") })
 
 	type hostList struct {
 		Hosts []struct {
 			Name string `json:"name"`
 		} `json:"hosts"`
-	}
-	r := op1.Op(t, "container", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("container ls on %s: exit %d: %s%s", op1.Name, r.Exit, r.Stdout, r.Stderr)
 	}
 	var all struct {
 		Nodes []struct {
@@ -45,7 +39,7 @@ func TestContainerLsOK(t *testing.T) {
 			Result hostList `json:"result"`
 		} `json:"nodes"`
 	}
-	r.JSON(t, &all)
+	r := op1.MustOpJSON(t, &all, "container", "ls", "--json")
 	hasHost := func(list hostList) bool {
 		for _, h := range list.Hosts {
 			if h.Name == w {
@@ -64,16 +58,10 @@ func TestContainerLsOK(t *testing.T) {
 		t.Fatalf("container ls on %s does not list %s under %s: %s", op1.Name, w, op2.Name, r.Stdout)
 	}
 	for _, verb := range []string{"show", "rm"} {
-		if r := op1.Op(t, "container", verb, w); r.Exit != 0 {
-			t.Fatalf("container %s on %s: exit %d: %s%s", verb, op1.Name, r.Exit, r.Stdout, r.Stderr)
-		}
-	}
-	r = op2.Op(t, "container", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("container ls on %s after rm: exit %d: %s%s", op2.Name, r.Exit, r.Stdout, r.Stderr)
+		op1.MustOp(t, "container", verb, w)
 	}
 	var local hostList
-	r.JSON(t, &local)
+	r = op2.MustOpJSON(t, &local, "container", "ls", "--json")
 	if hasHost(local) {
 		t.Fatalf("container ls on %s still lists %s after rm: %s", op2.Name, w, r.Stdout)
 	}

@@ -16,9 +16,7 @@ func TestTemplateAddOK(t *testing.T) {
 	t.Parallel()
 	name := newTemplate(t)
 	before := showTemplate(t, name)
-	if r := fx.Load(t).Node(0).Op(t, "template", "add", name, "pi"); r.Exit != 0 {
-		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	fx.Load(t).Node(0).MustOp(t, "template", "add", name, "pi")
 	after := showTemplate(t, name)
 	if !after.has("pi") || after.Revision == before.Revision {
 		t.Fatalf("after add: %+v (before %s)", after, before.Revision)
@@ -42,9 +40,7 @@ func TestTemplateAddCommandRecipe(t *testing.T) {
 		"env": map[string]string{"PLAYWRIGHT_BROWSERS_PATH": "/opt/pwb"}, "check": "test -f /opt/pwb/f",
 	}}
 	setRecipe(t, n, name, []string{}, alias)
-	if r := n.Op(t, "template", "add", name, "pwb"); r.Exit != 0 {
-		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "template", "add", name, "pwb")
 	file := filepath.Join(n.Home, ".op", "templates", name+".Containerfile")
 	b, err := os.ReadFile(file)
 	if err != nil {

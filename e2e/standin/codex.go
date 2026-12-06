@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -193,28 +192,21 @@ func (c *codexState) nextItem() string {
 
 // codexRead answers each request line. A line that is not JSON gets no reply (R6).
 func codexRead(in *os.File, msgs chan<- string) {
-	r := bufio.NewReader(in)
-	for {
-		line, err := r.ReadBytes('\n')
-		if len(strings.TrimSpace(string(line))) > 0 {
-			var req struct {
-				ID     json.RawMessage `json:"id"`
-				Method string          `json:"method"`
-				Params json.RawMessage `json:"params"`
-			}
-			if json.Unmarshal(line, &req) != nil {
-				fmt.Fprintln(os.Stderr, "standin: cannot parse the request line:", strings.TrimSpace(string(line)))
-			} else if len(req.ID) > 0 && req.Method == "turn/interrupt" {
-				codexInterrupt(line, req.ID, req.Params)
-			} else if len(req.ID) > 0 {
-				codexRequest(req.ID, req.Method, req.Params, msgs)
-			}
+	eachLine(in, func(line []byte) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
-		if err != nil {
-			close(msgs)
-			return
+		if json.Unmarshal(line, &req) != nil {
+			fmt.Fprintln(os.Stderr, "standin: cannot parse the request line:", strings.TrimSpace(string(line)))
+		} else if len(req.ID) > 0 && req.Method == "turn/interrupt" {
+			codexInterrupt(line, req.ID, req.Params)
+		} else if len(req.ID) > 0 {
+			codexRequest(req.ID, req.Method, req.Params, msgs)
 		}
-	}
+	})
+	close(msgs)
 }
 
 type threadParams struct {

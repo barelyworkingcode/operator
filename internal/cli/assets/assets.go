@@ -5,7 +5,6 @@ import (
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/cli/sessions"
 
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -52,7 +51,7 @@ func Verb(deps base.Deps) base.Verb {
 				return base.Result{}, err
 			}
 			var res session.AssetsResult
-			if err := callAsset(deps, t, c.Trace, "assets", session.AssetsParams{Name: t.Name, Limit: limit}, &res); err != nil {
+			if err := link.CallNode(deps, t.Host, c.Trace, "assets", session.AssetsParams{Name: t.Name, Limit: limit}, &res); err != nil {
 				return base.Result{}, err
 			}
 			if res.Assets == nil {
@@ -130,7 +129,7 @@ func readAsset(deps base.Deps) func(base.Call) (base.Result, error) {
 			}
 		}
 		var res session.AssetResult
-		if err := callAsset(deps, t, c.Trace, "asset", session.AssetParams{Name: t.Name, ID: id, Download: true}, &res); err != nil {
+		if err := link.CallNode(deps, t.Host, c.Trace, "asset", session.AssetParams{Name: t.Name, ID: id, Download: true}, &res); err != nil {
 			return base.Result{}, err
 		}
 		if err := assetStateError(t, id, res); err != nil {
@@ -164,7 +163,7 @@ func readAsset(deps base.Deps) func(base.Call) (base.Result, error) {
 // assetIDByName finds the newest asset with the given name; the node lists oldest first.
 func assetIDByName(deps base.Deps, t link.SessionTarget, trace, name string) (string, error) {
 	var list session.AssetsResult
-	if err := callAsset(deps, t, trace, "assets", session.AssetsParams{Name: t.Name, Limit: session.MaxAssetRows}, &list); err != nil {
+	if err := link.CallNode(deps, t.Host, trace, "assets", session.AssetsParams{Name: t.Name, Limit: session.MaxAssetRows}, &list); err != nil {
 		return "", err
 	}
 	for i := len(list.Assets) - 1; i >= 0; i-- {
@@ -192,20 +191,6 @@ func assetStateError(t link.SessionTarget, id string, res session.AssetResult) *
 		return base.Failed(hint, "asset %s of %s is not available: %s", id, t, why)
 	}
 	return base.Failed(hint, "asset %s of %s has the state %q, which this op does not know", id, t, sessions.OneLine(res.State))
-}
-
-// callAsset calls the node on the session's host.
-func callAsset(deps base.Deps, t link.SessionTarget, trace, method string, params, result any) error {
-	ctx := context.Background()
-	conn, err := link.ConnectHost(ctx, deps, t.Host, trace)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := conn.Call(ctx, method, params, result); err != nil {
-		return link.NodeCallError(t.Host, fmt.Errorf("%s: %w", method, err))
-	}
-	return nil
 }
 
 // writeNewFile creates path with O_EXCL: an existing file, symlink or special file is never opened, so

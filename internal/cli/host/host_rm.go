@@ -191,7 +191,8 @@ func hostRemove(deps base.Deps, ctx context.Context, h hosts.Host, destroyVolume
 	}
 	gone := hostGone{Host: name, Destroyed: hostDestroyed{RegistryEntry: true}}
 	var text strings.Builder
-	if dev := h.Container.DeviceID; destroyVolume && dev != "" {
+	dropIdentity := destroyVolume || (verb == "rm" && h.Container.Worker)
+	if dev := h.Container.DeviceID; dropIdentity && dev != "" {
 		// First: a failure here removes nothing, and the entry keeps the id for the next try.
 		if err := vault.HostDeleteDevice(ctx, deps, h.Name, h.Container.DeviceID); err != nil {
 			return base.Result{}, err
@@ -222,17 +223,18 @@ func hostRemove(deps base.Deps, ctx context.Context, h hosts.Host, destroyVolume
 	}
 	for _, v := range []struct {
 		name      string
+		destroy   bool
 		destroyed **string
 		kept      **string
 	}{
-		{h.Container.Volume, &gone.Destroyed.Volume, &gone.Kept.Volume},
-		{h.Container.NodeVolume, &gone.Destroyed.NodeVolume, &gone.Kept.NodeVolume},
+		{h.Container.Volume, destroyVolume, &gone.Destroyed.Volume, &gone.Kept.Volume},
+		{h.Container.NodeVolume, dropIdentity, &gone.Destroyed.NodeVolume, &gone.Kept.NodeVolume},
 	} {
 		vol := v.name
 		if vol == "" {
 			continue
 		}
-		if !destroyVolume {
+		if !v.destroy {
 			*v.kept = &vol
 			fmt.Fprintf(&text, "kept volume %s\n", vol)
 			continue

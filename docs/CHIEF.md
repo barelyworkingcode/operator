@@ -153,6 +153,18 @@ Ask the chief for a role: "open a Codex session with the planner agent". The chi
 
 A project names a folder, a tool and the secrets the tool gets (`op project`, [CLI.md](CLI.md)). The chief's skill ends with `Finding tools and projects`, directing it to query `op tool ls <host>`, `op tool show <host> <tool>` and `op project ls`. Topic PM prompts use the same builder. No tool or project lists are appended. Tell the chief "ask acme to update mail" and it runs `op project launch acme "update mail"`, or `op send` to the project's live session. The chief may run every `op project` verb, `create`, `set` and `rm` included, with no page directive; no verb returns a stored secret's value (only `op project rotate` prints a newly rotated MCP credential, after the owner's Allow).
 
+## MCP servers
+
+The chief keeps every MCP server and grant; a node only runs the MCPs that name it. Register one on the chief with `op mcp add <name> --node <node> -- <command>` (omit `--node` to run it on the chief), wait for `ready` in `op mcp ls`, then grant it: `op project grant add <project> <name>`. The same verbs typed on another node are refused with the chief's name.
+
+To move a node's old MCPs to the chief: the node's first pull moves its `mcp.json` and `mcp-grants.json` to `~/.op/*.pre-chiefpin`. Read them there, then on the chief add each entry with `--node <that node>` and each rule with `op project grant add` ([CLI.md](CLI.md#op-mcp)). For example, for a Mac node `mac1` with a local program and a remote proxy:
+
+```
+op mcp add macmcp --node mac1 -- /Users/<user>/.local/bin/macmcp
+op mcp add krisp --node mac1 -- npx -y mcp-remote https://mcp.krisp.ai/mcp
+op project grant add <project> krisp
+```
+
 ## Verbs that need the owner
 
 A chief may run every verb, and so may a terminal session the chief started on its own node (a chief shell). A topic's lead may run its row of [The role table](SECURITY-MODEL.md#the-role-table) only. For the calls that wait for the owner's Allow, see [The sensitive list](SECURITY-MODEL.md#the-sensitive-list). The command prints `asked the owner: <id> …` and waits (an hour at most); you may not answer it yourself, and `op owner approve <id>` exits 13 for you. Withdraw it with `op owner approve <id> --no`. The rest run at once.

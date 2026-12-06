@@ -79,8 +79,6 @@ type Options struct {
 	Listen     []string // addresses the node binds at start besides page.json's; saved after they bind
 	// TLS supplies the tailnet name, certificate and listener when page.json sets "tls":"tailnet".
 	TLS TLSProvider
-	// After is the daily certificate refresh timer; default time.After.
-	After func(time.Duration) <-chan time.Time
 	// Clock is the time every mockup token is minted and checked against; default the system clock.
 	Clock func() time.Time
 }
@@ -132,8 +130,8 @@ type Service struct {
 	cfg     Config
 	addr    string
 	http    *http.Server
-	sockets map[*wsConn]struct{}
-	lns     map[string]bool // the listen addresses already bound
+	sockets map[*wsConn]string // the paired app's device id per socket, "" for a browser
+	lns     map[string]bool    // the listen addresses already bound
 	tls     tlsHosts
 	tlsRun  tlsRun
 	tlsUp   atomic.Bool // the HTTPS listener is bound; read per request, so not under mu
@@ -144,7 +142,7 @@ func NewService(opts Options) *Service {
 	if opts.Clock == nil {
 		opts.Clock = time.Now
 	}
-	s := &Service{opts: opts, ctx: ctx, cancel: cancel, sockets: map[*wsConn]struct{}{}, mockups: newMockupStore()}
+	s := &Service{opts: opts, ctx: ctx, cancel: cancel, sockets: map[*wsConn]string{}, mockups: newMockupStore()}
 	s.source = opts.Source
 	if s.source == nil {
 		src := NewLocalSource(opts.StateDir, opts.DialNode)
@@ -195,6 +193,8 @@ func (s *Service) Register(srv *serve.Server) {
 	srv.Handle("page.link", s.linkHandler)
 	srv.Handle("page.start", s.startHandler)
 	srv.Handle("passkey.add", s.deviceHandler)
+	srv.Handle("page.apps", s.appsHandler)
+	srv.Handle("page.apps.rm", s.appsRmHandler)
 	srv.Handle("mockup.list", s.mockupListHandler)
 	srv.Handle("mockup.open", s.mockupOpenHandler)
 	srv.Handle("page.focus", s.focusHandler)
@@ -221,21 +221,30 @@ func (s *Service) Register(srv *serve.Server) {
 	}
 }
 
-func (s *Service) Close(context.Context) error {
-	s.cancel()
-	s.mu.Lock()
-	hs := s.http
+// snapshotSocketsLocked copies the open WebSocket connections. Caller holds s.mu.
+func (s *Service) snapshotSocketsLocked() []*wsConn {
 	socks := make([]*wsConn, 0, len(s.sockets))
 	for w := range s.sockets {
 		socks = append(socks, w)
 	}
-	s.mu.Unlock()
+	return socks
+}
+
+func closeTransport(hs *http.Server, socks []*wsConn) {
 	if hs != nil {
 		_ = hs.Close()
 	}
 	for _, w := range socks {
 		w.close(closeNormal)
 	}
+}
+
+func (s *Service) Close(context.Context) error {
+	s.cancel()
+	s.mu.Lock()
+	hs, socks := s.http, s.snapshotSocketsLocked()
+	s.mu.Unlock()
+	closeTransport(hs, socks)
 	s.wg.Wait()
 	return nil
 }
@@ -423,10 +432,22 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveMockup(w, r)
 		return
 	}
-	if s.serveDevice(w, r) || s.serveLogin(w, r) || s.serveSignIn(w, r) {
+	if s.serveDevice(w, r) || s.serveLogin(w, r) || s.serveSignIn(w, r) || s.serveAppPair(w, r) || s.serveAppAsk(w, r) {
+		return
+	}
+	if dev, handled := s.deviceSignIn(w, r); handled {
+		if dev != "" {
+			s.logRoute(r, "")
+			s.serveWS(w, r, dev, false)
+		}
 		return
 	}
 	ok, set := s.signIn.Allow(r)
+	human := false
+	if !ok {
+		_, human = s.tailnetHuman(r)
+		ok = human
+	}
 	if !ok {
 		s.logRoute(r, "refused")
 		h.Set("Content-Type", "text/html; charset=utf-8")
@@ -457,7 +478,7 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.logRoute(r, "")
 	switch {
 	case r.URL.Path == "/ws":
-		s.serveWS(w, r)
+		s.serveWS(w, r, "", human)
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/asks/"):
 		s.serveAsk(w, r)
 	case r.Method != http.MethodGet && r.Method != http.MethodHead:
@@ -512,13 +533,13 @@ func (s *Service) serveManifest(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
-func (s *Service) serveWS(w http.ResponseWriter, r *http.Request) {
+func (s *Service) serveWS(w http.ResponseWriter, r *http.Request, device string, human bool) {
 	if !sameOrigin(r) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
-	ownerVerified := false
-	if s.pk != nil {
+	ownerVerified := device != "" || human
+	if s.pk != nil && !ownerVerified {
 		ownerVerified, _ = s.pk.Allow(r)
 	}
 	ws, err := upgrade(w, r)
@@ -531,13 +552,13 @@ func (s *Service) serveWS(w http.ResponseWriter, r *http.Request) {
 		ws.close(closeNormal)
 		return
 	}
-	s.sockets[ws] = struct{}{}
+	s.sockets[ws] = device
 	s.wg.Add(1)
 	s.mu.Unlock()
 	defer s.wg.Done()
 
 	ctx, cancel := context.WithCancel(s.ctx)
-	rel := newRelay(s, ws, ctx, ownerVerified)
+	rel := newRelay(s, ws, ctx, ownerVerified, device)
 	done := make(chan struct{})
 	go ws.keepAlive(done)
 	for {

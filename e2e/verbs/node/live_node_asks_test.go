@@ -21,9 +21,7 @@ func TestLiveNodeAsks(t *testing.T) {
 	t.Run("restart", func(t *testing.T) {
 		p := n.AsSessionStartEnv(t, "chief", live, "node", "restart", "--live")
 		id := n.WaitAsk(t, "chief", "op node restart --live")
-		if r := n.Op(t, "owner", "approve", id); r.Exit != 0 {
-			t.Fatalf("owner approve %s: exit %d: %s%s", id, r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, "owner", "approve", id)
 		if r := p.Wait(t); r.Exit != 0 {
 			t.Fatalf("the chief's node restart --live after the owner's yes: exit %d, want 0: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}
@@ -37,9 +35,7 @@ func TestLiveNodeAsks(t *testing.T) {
 	t.Run("down", func(t *testing.T) {
 		p := n.AsSessionStartEnv(t, "chief", live, "node", "down")
 		id := n.WaitAsk(t, "chief", "op node down")
-		if r := n.Op(t, "owner", "approve", id); r.Exit != 0 {
-			t.Fatalf("owner approve %s: exit %d: %s%s", id, r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, "owner", "approve", id)
 		if r := p.Wait(t); r.Exit != 0 {
 			t.Fatalf("the chief's node down after the owner's yes: exit %d, want 0: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}

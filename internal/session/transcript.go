@@ -4,17 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"barelyworkingcode/operator/internal/adapter"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/serve"
+	"barelyworkingcode/operator/internal/topic"
 )
 
 const (
@@ -110,30 +113,18 @@ func (m *Manager) transcript(_ context.Context, req serve.Request) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	a, err := adapterOf(rec)
-	if err != nil {
-		return nil, err
-	}
-	path := filepath.Join(rec.Dir(), outFile)
-	b := newEntryBuilder(a, m.nodeName(), rec.Dir())
-	var track adapter.SubagentTrack
-	if st, ok := a.(adapter.SubagentTracker); ok && (p.FoldSubagents || p.Parent != "") {
-		track = st.NewSubagentTrack()
-	}
-	if _, err := eachLine(path, 0, func(off int64, line []byte) error {
-		b.add(off, line)
-		if track != nil {
-			track.Add(line)
+	x := &rec.transcript
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if err := x.catchUp(rec, m.nodeName()); err != nil {
+		var perr *protocol.Error
+		if errors.As(err, &perr) {
+			return nil, perr
 		}
-		return nil
-	}); err != nil {
 		return nil, readFailed(rec, err)
 	}
-	all := b.all
-	stampReplies(all)
-	for i := range all {
-		all[i].N = i + 1
-	}
+	a, track, all := x.a, x.track, x.b.all
+	path := filepath.Join(rec.Dir(), outFile)
 	total := len(all)
 	state := rec.Status().State
 	if p.Call != nil {
@@ -174,6 +165,8 @@ func (m *Manager) transcript(_ context.Context, req serve.Request) (any, error) 
 	if len(limited) > p.Limit {
 		limited = limited[len(limited)-p.Limit:]
 	}
+	// The window is a copy: the entries belong to the session's transcript index.
+	limited = slices.Clone(limited)
 	if !p.Raw {
 		for i := range limited {
 			limited[i].Raw = ""
@@ -637,4 +630,79 @@ func readTimes(path string) map[int64]string {
 		}
 	}
 	return times
+}
+
+// stampReplies gives each entry that answers input the topic of that input. Consecutive user entries form
+// a burst; the entries after it, up to the next user entry, take topic.Common of the burst. An entry before
+// any user entry has none.
+func stampReplies(entries []TranscriptEntry) {
+	var burst []string
+	inBurst := false
+	common := ""
+	for i := range entries {
+		e := &entries[i]
+		switch e.Kind {
+		case "user":
+			if !inBurst {
+				burst, inBurst = burst[:0], true
+			}
+			burst = append(burst, e.Topic)
+		case "assistant", "tool", "result", "skill":
+			if inBurst {
+				common, inBurst = topic.Common(burst), false
+			}
+			e.Topic = common
+		}
+	}
+}
+
+// transcriptIndex is the entries of out.jsonl read so far, so a transcript call reads only the lines added since.
+type transcriptIndex struct {
+	mu       sync.Mutex
+	node     string                // the node name the entries were built with; a change rebuilds them
+	a        adapter.Adapter       // kept so the adapter's open turn and PendingText carry across reads
+	b        *entryBuilder         // nil until the first read
+	track    adapter.SubagentTrack // nil when the adapter tracks no subagents
+	outEnd   int64                 // the byte after the last whole line read from out.jsonl
+	timesEnd int64                 // the same for out.times
+}
+
+// catchUp reads the whole lines added to out.times and out.jsonl since the last call. The caller holds x.mu.
+func (x *transcriptIndex) catchUp(rec *Record, node string) error {
+	if x.b == nil || x.node != node {
+		a, err := adapterOf(rec)
+		if err != nil {
+			return err
+		}
+		t, ok := a.(adapter.Transcriber)
+		x.node, x.a, x.outEnd, x.timesEnd, x.track = node, a, 0, 0, nil
+		x.b = &entryBuilder{t: t, hasEntries: ok, node: node, times: map[int64]string{}}
+		if st, ok := a.(adapter.SubagentTracker); ok {
+			x.track = st.NewSubagentTrack()
+		}
+	}
+	// A time row is written before its line, so every whole line read below has its row. A missing or
+	// damaged out.times costs only the times.
+	x.timesEnd, _ = eachLine(filepath.Join(rec.Dir(), timesFile), x.timesEnd, func(_ int64, row []byte) error {
+		var off, ms int64
+		if n, _ := fmt.Sscanf(string(row), "%d %d", &off, &ms); n == 2 {
+			x.b.times[off] = time.UnixMilli(ms).UTC().Format(time.RFC3339)
+		}
+		return nil
+	})
+	from := len(x.b.all)
+	end, err := eachLine(filepath.Join(rec.Dir(), outFile), x.outEnd, func(off int64, line []byte) error {
+		x.b.add(off, line)
+		delete(x.b.times, off)
+		if x.track != nil {
+			x.track.Add(line)
+		}
+		return nil
+	})
+	x.outEnd = end
+	for i := from; i < len(x.b.all); i++ {
+		x.b.all[i].N = i + 1
+	}
+	stampReplies(x.b.all)
+	return err
 }

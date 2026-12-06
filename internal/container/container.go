@@ -2,10 +2,14 @@ package container
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,13 +26,28 @@ var (
 	ErrImageMissing = errors.New("image not built")
 )
 
-type imageMissing struct{ ref string }
+type kindError struct {
+	msg   string
+	kinds []error
+}
 
-func (e imageMissing) Error() string        { return fmt.Sprintf("image %s is not built", e.ref) }
-func (e imageMissing) Is(target error) bool { return target == ErrImageMissing }
+func (e kindError) Error() string        { return e.msg }
+func (e kindError) Is(target error) bool { return slices.Contains(e.kinds, target) }
+
+// Unavailable returns an error wrapping ErrUnavailable with msg.
+func Unavailable(msg string) error {
+	return kindError{msg: msg, kinds: []error{ErrUnavailable}}
+}
+
+// NotInstalledWith returns an error matching ErrNotInstalled and ErrUnavailable with msg.
+func NotInstalledWith(msg string) error {
+	return kindError{msg: msg, kinds: []error{ErrNotInstalled, ErrUnavailable}}
+}
 
 // ImageMissing is the error of Create for an image the engine lacks. It matches ErrImageMissing.
-func ImageMissing(ref string) error { return imageMissing{ref} }
+func ImageMissing(ref string) error {
+	return kindError{msg: fmt.Sprintf("image %s is not built", ref), kinds: []error{ErrImageMissing}}
+}
 
 // The engines op drives.
 const (
@@ -100,17 +119,10 @@ const (
 	NetLoopbackPort Net = "loopback-port" // one port published on 127.0.0.1 (CreateSpec.NetPort)
 )
 
-type notInstalled struct{ bin string }
-
-func (e notInstalled) Error() string {
-	return fmt.Sprintf("%v: the %s binary is not on PATH", ErrUnavailable, e.bin)
-}
-func (e notInstalled) Is(target error) bool {
-	return target == ErrNotInstalled || target == ErrUnavailable
-}
-
 // NotInstalled is the error for a missing runtime binary. It matches ErrNotInstalled and ErrUnavailable.
-func NotInstalled(bin string) error { return notInstalled{bin} }
+func NotInstalled(bin string) error {
+	return NotInstalledWith(fmt.Sprintf("%v: the %s binary is not on PATH", ErrUnavailable, bin))
+}
 
 // Resolver returns the runtime of that name.
 // A name op does not drive wraps ErrUnknownRuntime.
@@ -392,4 +404,121 @@ func (k *keepWriter) String() string {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	return strings.TrimSpace(strings.ToValidUTF8(string(k.buf), ""))
+}
+
+const (
+	drainWait  = 5 * time.Second
+	answerWait = 10 * time.Second
+	lineMax    = 256
+)
+
+// NewToken returns a 32-byte random hex-encoded channel token.
+func NewToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// NewConnChannel wraps a connected stream as a Channel. Close ends the outbound stream
+// so the peer exits, drains remaining input up to 5s, then closes the connection.
+func NewConnChannel(c net.Conn) Channel { return &connChannel{conn: c} }
+
+type connChannel struct {
+	conn net.Conn
+	once sync.Once
+}
+
+func (c *connChannel) Read(b []byte) (int, error)  { return c.conn.Read(b) }
+func (c *connChannel) Write(b []byte) (int, error) { return c.conn.Write(b) }
+
+func (c *connChannel) Close() error {
+	c.once.Do(func() {
+		if cw, ok := c.conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		_ = c.conn.SetReadDeadline(time.Now().Add(drainWait))
+		_, _ = io.Copy(io.Discard, c.conn)
+		_ = c.conn.Close()
+	})
+	return nil
+}
+
+func (c *connChannel) Exit() (int, string, error) { return 0, "", nil }
+
+// ReadLine reads one newline-terminated line a byte at a time so trailing bytes remain unread.
+func ReadLine(r io.Reader) (string, error) {
+	var line strings.Builder
+	one := make([]byte, 1)
+	for line.Len() <= lineMax {
+		if _, err := io.ReadFull(r, one); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = errors.New("closed without an answer")
+			}
+			return "", err
+		}
+		if one[0] == '\n' {
+			return line.String(), nil
+		}
+		line.WriteByte(one[0])
+	}
+	return "", errors.New("the answer is too long")
+}
+
+// ExchangeToken sends token and reads the "ok <next>" response from the channel.
+func ExchangeToken(rw io.ReadWriter, token string) (string, error) {
+	if _, err := io.WriteString(rw, token+"\n"); err != nil {
+		return "", err
+	}
+	line, err := ReadLine(rw)
+	if err != nil {
+		return "", fmt.Errorf("the node did not answer on its channel: %w", err)
+	}
+	next, ok := strings.CutPrefix(line, "ok ")
+	if !ok || next == "" {
+		return "", errors.New("the channel answer is not ok")
+	}
+	return next, nil
+}
+
+// DialConn dials network/addr and runs handshake under a 10s deadline.
+func DialConn(ctx context.Context, network, addr string, handshake func(io.ReadWriter) (string, error)) (net.Conn, string, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, "", err
+	}
+	_ = conn.SetDeadline(time.Now().Add(answerWait))
+	next, err := handshake(conn)
+	if err != nil {
+		conn.Close()
+		return nil, "", err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn, next, nil
+}
+
+// DialWithRetry retries dial until it succeeds, ctx is cancelled, or wait elapses.
+func DialWithRetry(ctx context.Context, wait, minStep, maxStep time.Duration, dial func(context.Context) (net.Conn, string, error)) (net.Conn, string, error) {
+	deadline := time.Now().Add(wait)
+	pause := minStep
+	for {
+		conn, next, err := dial(ctx)
+		if err == nil {
+			return conn, next, nil
+		}
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return nil, "", err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		case <-time.After(pause):
+		}
+		pause = min(2*pause, maxStep)
+	}
 }

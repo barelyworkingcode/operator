@@ -76,4 +76,7 @@ type NodeFacts struct {
 	ReportedAt string     `json:"reported_at,omitempty"`
 	// DiskBytes is what this node's own op containers, volumes and images hold; absent when it could not measure.
 	DiskBytes *int64 `json:"disk_bytes,omitempty"`
+	// DiskFreeBytes and DiskTotalBytes are the available and total bytes on the filesystem holding this node's state dir.
+	DiskFreeBytes  *int64 `json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes *int64 `json:"disk_total_bytes,omitempty"`
 }

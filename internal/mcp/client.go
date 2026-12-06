@@ -3,7 +3,6 @@ package mcp
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -103,14 +102,14 @@ func (s *Service) hold(_ context.Context, req serve.Request) (any, error) {
 	if err := validEndpoint(p.Node1); err != nil {
 		return nil, badParams("mcp.hold: " + err.Error())
 	}
-	if p.Credential != "" && (!strings.HasPrefix(p.Credential, CredentialPrefix) || len(p.Credential) > credMax || strings.ContainsAny(p.Credential, " \t\r\n\"\\")) {
-		return nil, badParams("mcp.hold: the credential is not an MCP credential")
-	}
 	if p.Credential == "" {
 		return nil, badParams("mcp.hold: a hold carries the credential; one without it changes nothing")
 	}
+	if !strings.HasPrefix(p.Credential, CredentialPrefix) || len(p.Credential) > credMax || strings.ContainsAny(p.Credential, " \t\r\n\"\\") {
+		return nil, badParams("mcp.hold: the credential is not an MCP credential")
+	}
 	s.via.hold(p)
-	return HoldResult{Held: s.via.held()}, nil
+	return HoldResult{Held: true}, nil
 }
 
 func validEndpoint(e EndpointResult) error {
@@ -169,6 +168,9 @@ func (s *Service) viaTools(ctx context.Context, req serve.Request) (any, error) 
 	}
 	if s.SessionProject != nil {
 		if project := s.SessionProject(req.Caller); project != "" {
+			if chief, ok := s.pinnedChief(); ok {
+				return s.relay(ctx, chief, "mcp.relay.tools", RelayToolsParams{Project: project, ViaToolsParams: p})
+			}
 			return s.tools(ToolsParams{MCP: p.MCP}, project)
 		}
 	}
@@ -186,6 +188,9 @@ func (s *Service) viaCall(ctx context.Context, req serve.Request) (any, error) {
 	}
 	if s.SessionProject != nil {
 		if project := s.SessionProject(req.Caller); project != "" {
+			if chief, ok := s.pinnedChief(); ok {
+				return s.relay(ctx, chief, "mcp.relay.call", RelayCallParams{Project: project, ViaCallParams: p})
+			}
 			return s.call(ctx, CallParams{MCP: p.MCP, Tool: p.Tool, Arguments: p.Arguments}, project)
 		}
 	}
@@ -204,12 +209,6 @@ func (v *viaClient) hold(p HoldParams) {
 		_ = c.c.Close()
 	}
 	v.idle = nil
-}
-
-func (v *viaClient) held() bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.node1 != nil && v.cred != ""
 }
 
 func (v *viaClient) snapshotEndpoint() (*EndpointResult, bool) {
@@ -261,7 +260,7 @@ func alive(c *viaConn) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-func (v *viaClient) dialNode1(ctx context.Context, d Dialer, plain bool, n EndpointResult, cred string) (*viaConn, error) {
+func (v *viaClient) dialNode1(ctx context.Context, d Dialer, n EndpointResult, cred string) (*viaConn, error) {
 	addr, err := netip.ParseAddr(n.Addr)
 	if err != nil {
 		return nil, err
@@ -272,26 +271,17 @@ func (v *viaClient) dialNode1(ctx context.Context, d Dialer, plain bool, n Endpo
 	if err != nil {
 		return nil, err
 	}
-	var tc net.Conn = raw
 	_ = raw.SetDeadline(time.Now().Add(v.dial))
-	if !plain {
-		tlsc := tls.Client(raw, &tls.Config{ServerName: n.Name, MinVersion: tls.VersionTLS12})
-		if err := tlsc.HandshakeContext(dctx); err != nil {
-			_ = raw.Close()
-			return nil, err
-		}
-		tc = tlsc
-	}
 	first, _ := json.Marshal(struct {
 		V          int    `json:"v"`
 		Credential string `json:"credential"`
 	}{1, cred})
-	if _, err := tc.Write(append(first, '\n')); err != nil {
+	if _, err := raw.Write(append(first, '\n')); err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
 	_ = raw.SetDeadline(time.Time{})
-	return &viaConn{c: tc, br: bufio.NewReaderSize(tc, 64<<10)}, nil
+	return &viaConn{c: raw, br: bufio.NewReaderSize(raw, 64<<10)}, nil
 }
 
 func unreachable(n EndpointResult, within time.Duration, cause error) error {
@@ -306,10 +296,8 @@ func unreachable(n EndpointResult, within time.Duration, cause error) error {
 // call is never retried after its frame was written, because the tool may have run.
 func (v *viaClient) roundTrip(ctx context.Context, lis *listener, op string, rq frameReq, within time.Duration, retry bool) (json.RawMessage, bool, error) {
 	var d Dialer
-	plain := false
 	if lis != nil {
 		d, _ = lis.p.(Dialer)
-		_, plain = lis.p.Plain()
 	}
 	if d == nil {
 		return nil, false, &protocol.Error{Code: protocol.CodeFailed, Message: "this node has no tailnet to reach node1", Hint: "run: op node show"}
@@ -327,7 +315,7 @@ func (v *viaClient) roundTrip(ctx context.Context, lis *listener, op string, rq 
 		fresh := c == nil
 		if fresh {
 			var err error
-			if c, err = v.dialNode1(ctx, d, plain, n, cred); err != nil {
+			if c, err = v.dialNode1(ctx, d, n, cred); err != nil {
 				return nil, false, unreachable(n, v.dial, err)
 			}
 		}

@@ -25,14 +25,10 @@ func TestAskCard(t *testing.T) {
 			}
 			base := "http://localhost:" + pu.Port()
 
-			r := op1.Op(t, "owner", "passkey", "--base", base, "--json")
-			if r.Exit != 0 {
-				t.Fatalf("passkey add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
 			var doc struct {
 				URL string `json:"url"`
 			}
-			r.JSON(t, &doc)
+			op1.MustOpJSON(t, &doc, "owner", "passkey", "--base", base, "--json")
 			tab := v.OpenURLClocked(t, doc.URL)
 			tab.WebAuthn(t)
 			tab.WaitSel(t, `#go[data-ready="1"]`)
@@ -44,16 +40,12 @@ func TestAskCard(t *testing.T) {
 			tab.WaitSel(t, "#ws")
 
 			has := func(name string) bool {
-				r := op1.Op(t, "secret", "ls", "--json")
-				if r.Exit != 0 {
-					t.Fatalf("secret ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-				}
 				var d struct {
 					Secrets []struct {
 						Name string `json:"name"`
 					} `json:"secrets"`
 				}
-				r.JSON(t, &d)
+				op1.MustOpJSON(t, &d, "secret", "ls", "--json")
 				for _, s := range d.Secrets {
 					if s.Name == name {
 						return true
@@ -63,10 +55,7 @@ func TestAskCard(t *testing.T) {
 			}
 			card := func(t *testing.T, act string) (*fx.Pending, string, string) {
 				name := fx.Name(t, "card")
-				if r := op1.OpStdin(t, "card-value\n", "secret", "add", name); r.Exit != 0 {
-					t.Fatalf("secret add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-				}
-				t.Cleanup(func() { op1.Op(t, "secret", "rm", name) })
+				op1.AddSecret(t, name, "card-value")
 				p := op1.AsSessionStart(t, "chief", "secret", "rm", name, "--yes")
 				id := op1.WaitAsk(t, "chief", "op secret rm")
 				sel := `[data-part="ask"][data-ask-id="` + id + `"] [data-act="` + act + `"]`
@@ -126,7 +115,7 @@ func TestAskCard(t *testing.T) {
 					var d struct {
 						G *struct{ Active bool } `json:"release_grant"`
 					}
-					op1.Op(t, "owner", "approve", "--json").JSON(t, &d)
+					op1.MustOpJSON(t, &d, "owner", "approve", "--json")
 					return d.G != nil && d.G.Active
 				}
 				if !active() {
@@ -139,9 +128,7 @@ func TestAskCard(t *testing.T) {
 				if n := tab.Count(t, `[data-part="release-grant"]`); n != 0 {
 					t.Fatalf("active grant renders %d page cards, want 0", n)
 				}
-				if r := op1.Op(t, "owner", "approve", "--release-grant", "--no"); r.Exit != 0 {
-					t.Fatalf("revoke: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-				}
+				op1.MustOp(t, "owner", "approve", "--release-grant", "--no")
 				fx.Eventually(t, 20*time.Second, func() bool { return !active() })
 			})
 		})

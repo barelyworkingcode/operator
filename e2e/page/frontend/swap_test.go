@@ -5,14 +5,11 @@
 package frontend
 
 import (
-	"encoding/json"
 	"testing"
 
 	"barelyworkingcode/operator/e2e/fx"
 	"barelyworkingcode/operator/e2e/page"
 )
-
-func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
 
 // order is the data-sid of the session panes in document order.
 func order(t *testing.T, tab *page.Tab) []string {
@@ -31,22 +28,18 @@ func TestSwapPanes(t *testing.T) {
 		}
 		op1 := fx.Load(t).Node(0)
 		tool := "swap-term-" + v.Name
-		if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "terminal", "--path", "/bin/sh", "--arg", "-c", "--arg", "sleep 600"); r.Exit != 0 {
-			t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.AddTool(t, "local", tool, "--adapter", "terminal", "--path", "/bin/sh", "--arg", "-c", "--arg", "sleep 600")
 		term := fx.Name(t, "sw")
 		t.Cleanup(func() { op1.Op(t, "kill", term) })
-		if r := op1.Op(t, "start", "local", tool, "--dir", t.TempDir(), "--name", term); r.Exit != 0 {
-			t.Fatalf("start: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", term)
 		chat := op1.Session(t)
 		op1.WaitState(t, term, "running")
 		op1.WaitState(t, chat, "idle")
-		host := localHost(t, op1)
+		host := page.LocalHost(t, op1)
 		a, b := host+"/"+term, host+"/"+chat
 
 		tab := v.Open(t)
-		openPanes(t, tab, a, b)
+		tab.OpenPanes(t, a, b)
 		head := func(id string) string { return `.pane[data-sid="` + id + `"] .phead` }
 		tab.WaitSel(t, head(a))
 		want := func(first, second string) {
@@ -65,7 +58,7 @@ func TestSwapPanes(t *testing.T) {
 
 		var c struct{ DX, DY float64 }
 		tab.Eval(t, `(() => { const r = (s) => { const b = document.querySelector(s).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; };
-		  const x = r(`+js(head(a))+`), y = r(`+js(head(b))+`); return {DX: y[0] - x[0], DY: y[1] - x[1]}; })()`, &c)
+		  const x = r(`+page.JS(head(a))+`), y = r(`+page.JS(head(b))+`); return {DX: y[0] - x[0], DY: y[1] - x[1]}; })()`, &c)
 		tab.DragStart(t, head(a))
 		tab.DragMove(t, int(c.DX), int(c.DY))
 		tab.DragEnd(t)

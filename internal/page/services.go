@@ -12,7 +12,6 @@ import (
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/service"
-	"barelyworkingcode/operator/internal/telemetry"
 )
 
 const (
@@ -226,13 +225,10 @@ func nonNil(s []string) []string {
 func (r *relay) servicesFrame(req request) {
 	prefer, perr := servicesParams(req.Params)
 	if perr != nil {
-		r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
+		r.failWire(req.ID, perr)
 		return
 	}
-	trace := req.Trace
-	if !traceRe.MatchString(trace) {
-		trace = telemetry.NewTrace()
-	}
+	trace := validTrace(req.Trace)
 	cfg, _, err := LoadConfig(r.svc.opts.StateDir)
 	if err != nil {
 		r.svc.logAction(req.Method, hosts.Local, trace, err)

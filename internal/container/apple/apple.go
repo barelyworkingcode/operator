@@ -3,16 +3,10 @@
 package apple
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"os/exec"
 	"runtime"
-	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"barelyworkingcode/operator/internal/container"
@@ -20,16 +14,26 @@ import (
 )
 
 const (
-	maxErrBytes  = 1024
-	waitDelay    = 5 * time.Second
 	startTimeout = 30 * time.Second
 	startPoll    = 100 * time.Millisecond
 	bin          = "container"
 )
 
-type Runtime struct{ bin string }
+type Runtime struct {
+	*engine.Engine
+}
 
-func New() *Runtime { return &Runtime{bin: bin} }
+func New() *Runtime {
+	return &Runtime{Engine: &engine.Engine{
+		Bin:             bin,
+		Prog:            bin,
+		Classify:        classify,
+		PassUnavailable: true,
+		NotInstalled: func(b string) error {
+			return container.NotInstalledWith("Apple container is not running: the " + b + " binary is not on PATH")
+		},
+	}}
+}
 
 func (r *Runtime) Name() string { return container.Apple }
 
@@ -59,54 +63,12 @@ func (r *Runtime) Advice(a container.Advice, arg string) string {
 	return "run: container system start"
 }
 
-type Error struct {
-	Op   string
-	Msg  string
-	kind error
-}
-
-func (e *Error) Error() string { return fmt.Sprintf("container %s: %s", e.Op, e.Msg) }
-func (e *Error) Unwrap() error { return e.kind }
-
-// unavailable is the error of Check: it matches ErrUnavailable and words itself for Apple.
-type unavailable struct{ why string }
-
-func (e unavailable) Error() string {
-	if e.why == "" {
-		return "Apple container is not running"
-	}
-	return "Apple container is not running: " + e.why
-}
-func (e unavailable) Is(target error) bool { return target == container.ErrUnavailable }
-
-type notInstalled struct{}
-
-func (notInstalled) Error() string {
-	return "Apple container is not running: the " + bin + " binary is not on PATH"
-}
-func (notInstalled) Is(target error) bool {
-	return target == container.ErrNotInstalled || target == container.ErrUnavailable
-}
-
-func lastLine(stderr string) string {
-	lines := strings.FieldsFunc(stderr, func(r rune) bool { return r == '\n' || r == '\r' })
-	for i := len(lines) - 1; i >= 0; i-- {
-		if l := strings.TrimSpace(lines[i]); l != "" {
-			if len(l) > maxErrBytes {
-				l = strings.ToValidUTF8(l[:maxErrBytes], "")
-			}
-			return l
-		}
-	}
-	return ""
-}
-
 // classify reads all of stderr for "unavailable" (the XPC line and the start hint are on separate
 // lines) and only the last line for "not found", so a build log cannot say it about anything.
 func classify(stderr, msg string) error {
 	low := strings.ToLower(stderr)
 	if strings.Contains(low, "xpc connection error") || strings.Contains(low, "container system start") {
-		return unavailable{}
+		return container.Unavailable("Apple container is not running")
 	}
 	m := strings.ToLower(msg)
 	if strings.Contains(m, "not found") || strings.Contains(m, "notfound") || strings.Contains(m, "no such") {
@@ -115,49 +77,13 @@ func classify(stderr, msg string) error {
 	return nil
 }
 
-func (r *Runtime) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
-	path, err := exec.LookPath(r.bin)
-	if err != nil {
-		return nil, notInstalled{}
-	}
-	cmd := exec.CommandContext(ctx, path, args...)
-	// A grandchild holding a pipe open must not keep Wait blocked after ctx ends.
-	cmd.WaitDelay = waitDelay
-	return cmd, nil
-}
-
-func fail(op, stderr string, err error) error {
-	msg := lastLine(stderr)
-	if msg == "" {
-		msg = err.Error()
-	}
-	kind := classify(stderr, msg)
-	if errors.Is(kind, container.ErrUnavailable) {
-		return kind
-	}
-	return &Error{Op: op, Msg: msg, kind: kind}
-}
-
-func (r *Runtime) run(ctx context.Context, op string, args ...string) ([]byte, error) {
-	cmd, err := r.command(ctx, args...)
-	if err != nil {
-		return nil, err
-	}
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		return nil, fail(op, errb.String(), err)
-	}
-	return out.Bytes(), nil
-}
-
 // Check never starts Apple's services: that changes the machine, so a person does it.
 func (r *Runtime) Check(ctx context.Context) error {
-	_, err := r.run(ctx, "list", "list", "--all", "--quiet")
+	_, err := r.Run(ctx, "list", "list", "--all", "--quiet")
 	if err == nil || errors.Is(err, container.ErrUnavailable) {
 		return err
 	}
-	return unavailable{why: err.Error()}
+	return container.Unavailable("Apple container is not running: " + err.Error())
 }
 
 type rawMount struct {
@@ -200,24 +126,16 @@ func (c rawContainer) toContainer() container.Container {
 	}
 }
 
-func decodeContainers(op string, out []byte) ([]rawContainer, error) {
-	var raw []rawContainer
-	if err := json.Unmarshal(out, &raw); err != nil {
-		return nil, &Error{Op: op, Msg: "cannot read the runtime's JSON: " + err.Error()}
-	}
-	return raw, nil
-}
-
 func (r *Runtime) List(ctx context.Context, names []string) ([]container.Container, error) {
-	out, err := r.run(ctx, "list", "list", "--all", "--format", "json")
+	out, err := r.Run(ctx, "list", "list", "--all", "--format", "json")
 	if err != nil {
 		return nil, err
 	}
-	raw, err := decodeContainers("list", out)
-	if err != nil {
+	var raw []rawContainer
+	if err := r.Decode("list", out, &raw); err != nil {
 		return nil, err
 	}
-	want := set(names)
+	want := engine.Set(names)
 	var list []container.Container
 	for _, c := range raw {
 		if want[c.ID] {
@@ -228,12 +146,12 @@ func (r *Runtime) List(ctx context.Context, names []string) ([]container.Contain
 }
 
 func (r *Runtime) inspectRaw(ctx context.Context, name string) (rawContainer, error) {
-	out, err := r.run(ctx, "inspect", "inspect", "--", name)
+	out, err := r.Run(ctx, "inspect", "inspect", "--", name)
 	if err != nil {
 		return rawContainer{}, err
 	}
-	raw, err := decodeContainers("inspect", out)
-	if err != nil {
+	var raw []rawContainer
+	if err := r.Decode("inspect", out, &raw); err != nil {
 		return rawContainer{}, err
 	}
 	for _, c := range raw {
@@ -241,7 +159,7 @@ func (r *Runtime) inspectRaw(ctx context.Context, name string) (rawContainer, er
 			return c, nil
 		}
 	}
-	return rawContainer{}, &Error{Op: "inspect", Msg: "no container " + name, kind: container.ErrNotFound}
+	return rawContainer{}, r.Err("inspect", "no container "+name, container.ErrNotFound)
 }
 
 func (r *Runtime) Inspect(ctx context.Context, name string) (container.Container, error) {
@@ -257,7 +175,7 @@ func (r *Runtime) Usage(ctx context.Context, names []string) ([]container.Usage,
 		return nil, nil
 	}
 	args := append([]string{"stats", "--no-stream", "--format", "json"}, names...)
-	out, err := r.run(ctx, "stats", args...)
+	out, err := r.Run(ctx, "stats", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -267,10 +185,10 @@ func (r *Runtime) Usage(ctx context.Context, names []string) ([]container.Usage,
 		MemoryUsageBytes int64  `json:"memoryUsageBytes"`
 		MemoryLimitBytes int64  `json:"memoryLimitBytes"`
 	}
-	if err := json.Unmarshal(out, &raw); err != nil {
-		return nil, &Error{Op: "stats", Msg: "cannot read the runtime's JSON: " + err.Error()}
+	if err := r.Decode("stats", out, &raw); err != nil {
+		return nil, err
 	}
-	want := set(names)
+	want := engine.Set(names)
 	var list []container.Usage
 	for _, u := range raw {
 		if want[u.ID] {
@@ -285,79 +203,10 @@ func (r *Runtime) Usage(ctx context.Context, names []string) ([]container.Usage,
 	return list, nil
 }
 
-func mountArg(m container.Mount) (string, error) {
-	if strings.Contains(m.Source, ":") || strings.Contains(m.Target, ":") {
-		return "", &Error{Op: "create", Msg: fmt.Sprintf("the mount %s:%s holds a colon, which op does not pass to container", m.Source, m.Target)}
-	}
-	arg := m.Source + ":" + m.Target
-	if m.ReadOnly {
-		arg += ":ro"
-	}
-	return arg, nil
-}
-
-// createArgs words the flags of the spec in a fixed order, only for what is set. PidsLimit and
-// NoNewPrivs have no Apple flag: Capabilities says so and the host lists them as not applied.
-func createArgs(spec container.CreateSpec) ([]string, error) {
-	if spec.Net == container.NetLoopbackPort && (spec.NetPort < 1 || spec.NetPort > 65535) {
-		return nil, &Error{Op: "create", Msg: fmt.Sprintf("net loopback-port needs a port from 1 to 65535, not %d", spec.NetPort)}
-	}
-	args := []string{"create", "--name", spec.Name}
-	if spec.Init {
-		args = append(args, "--init")
-	}
-	if spec.CPUs > 0 {
-		args = append(args, "--cpus", fmt.Sprint(spec.CPUs))
-	}
-	if spec.Memory != "" {
-		args = append(args, "--memory", spec.Memory)
-	}
-	keys := make([]string, 0, len(spec.Labels))
-	for k := range spec.Labels {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		args = append(args, "--label", k+"="+spec.Labels[k])
-	}
-	if spec.AutoRemove {
-		args = append(args, "--rm")
-	}
-	if spec.CapDropAll {
-		args = append(args, "--cap-drop", "ALL")
-	}
-	if spec.TZ != "" {
-		args = append(args, "--env", "TZ="+spec.TZ)
-	}
-	if spec.HostKeySum != "" {
-		args = append(args, "--env", "OP_HOST_KEY_SHA256="+spec.HostKeySum)
-	}
-	switch spec.Net {
-	case container.NetNone:
-		args = append(args, "--network", "none")
-	case container.NetLoopbackPort:
-		args = append(args, "--publish", fmt.Sprintf("127.0.0.1:%d:%d", spec.NetPort, spec.NetPort))
-	}
-	for _, m := range spec.Mounts {
-		v, err := mountArg(m)
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, "--volume", v)
-	}
-	args = append(args, spec.Image)
-	switch {
-	case len(spec.Cmd) > 0:
-		args = append(args, spec.Cmd...)
-	case !spec.Init:
-		args = append(args, "tail", "-f", "/dev/null")
-	}
-	return args, nil
-}
-
 // Create checks the image first: Apple has no --pull never, and a missing image would be fetched.
+// PidsLimit and NoNewPrivs have no Apple flag: Capabilities says so and the host lists them as not applied.
 func (r *Runtime) Create(ctx context.Context, spec container.CreateSpec) error {
-	args, err := createArgs(spec)
+	args, err := r.CreateArgs(spec, engine.CreateOptions{SkipLimits: true, PublishFlag: "--publish", VolumeFlag: true})
 	if err != nil {
 		return err
 	}
@@ -366,20 +215,15 @@ func (r *Runtime) Create(ctx context.Context, spec container.CreateSpec) error {
 	} else if !ok {
 		return container.ImageMissing(spec.Image)
 	}
-	_, err = r.run(ctx, "create", args...)
+	_, err = r.Run(ctx, "create", args...)
 	return err
 }
-
-const (
-	workDir  = "/work"
-	workUser = "dev"
-)
 
 // Start returns once inspect reports the container running: `container start` may return earlier
 // and the runtime has no event hook, so the wait polls. A volume mounted at /work has a root-owned
 // top folder, so Start hands it to dev, as the Docker adapter does.
 func (r *Runtime) Start(ctx context.Context, name string) error {
-	if _, err := r.run(ctx, "start", "start", "--", name); err != nil {
+	if _, err := r.Run(ctx, "start", "start", "--", name); err != nil {
 		return err
 	}
 	pctx, cancel := context.WithTimeout(ctx, startTimeout)
@@ -394,8 +238,8 @@ func (r *Runtime) Start(ctx context.Context, name string) error {
 		}
 		if c.Status.State == "running" {
 			for _, m := range c.Configuration.Mounts {
-				if _, isVol := m.Type["volume"]; isVol && m.Destination == workDir {
-					return r.ownWork(ctx, name)
+				if _, isVol := m.Type["volume"]; isVol && m.Destination == engine.WorkDir {
+					return r.OwnWork(ctx, name)
 				}
 			}
 			return nil
@@ -405,36 +249,16 @@ func (r *Runtime) Start(ctx context.Context, name string) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return &Error{Op: "start", Msg: "container " + name + " is not running after start"}
+			return r.Err("start", "container "+name+" is not running after start", nil)
 		case <-time.After(startPoll):
 		}
 	}
-	return &Error{Op: "start", Msg: "container " + name + " is not running after start"}
-}
-
-func (r *Runtime) ownWork(ctx context.Context, name string) error {
-	var errb bytes.Buffer
-	code, err := r.Exec(ctx, name, container.ExecSpec{
-		Args: []string{"chown", workUser + ":" + workUser, workDir},
-		User: "root", Stdout: &errb, Stderr: &errb,
-	})
-	if err != nil {
-		return err
-	}
-	if code != 0 {
-		return &Error{Op: "start", Msg: fmt.Sprintf("cannot give %s to %s in %s (exit %d): %s", workDir, workUser, name, code, lastLine(errb.String()))}
-	}
-	return nil
-}
-
-func (r *Runtime) Stop(ctx context.Context, name string) error {
-	_, err := r.run(ctx, "stop", "stop", "--", name)
-	return err
+	return r.Err("start", "container "+name+" is not running after start", nil)
 }
 
 // Destroy deletes the container. A name that is already gone is ErrNotFound, as `delete` says.
 func (r *Runtime) Destroy(ctx context.Context, name string) error {
-	_, err := r.run(ctx, "delete", "delete", "--force", "--", name)
+	_, err := r.Run(ctx, "delete", "delete", "--force", "--", name)
 	return err
 }
 
@@ -442,105 +266,8 @@ func (r *Runtime) Open(ctx context.Context, name string, spec container.OpenSpec
 	return container.OpenWithExec(ctx, r, name, spec)
 }
 
-func (r *Runtime) Exec(ctx context.Context, name string, spec container.ExecSpec) (int, error) {
-	args := []string{"exec"}
-	if spec.Interactive {
-		args = append(args, "--interactive")
-	}
-	if spec.TTY {
-		args = append(args, "--tty")
-	}
-	if spec.User != "" {
-		args = append(args, "--user", spec.User)
-	}
-	if spec.Dir != "" {
-		args = append(args, "--workdir", spec.Dir)
-	}
-	for _, n := range spec.EnvNames {
-		// A bare key makes the runtime inherit the value from this process's
-		// environment; a NAME=value here would put the value in argv.
-		if n == "" || strings.Contains(n, "=") {
-			return 0, errors.New("exec: an environment entry must be a bare variable name")
-		}
-		args = append(args, "--env", n)
-	}
-	args = append(append(args, name), spec.Args...)
-	cmd, err := r.command(ctx, args...)
-	if err != nil {
-		return 0, err
-	}
-	cmd.Stdin, cmd.Stdout = spec.Stdin, spec.Stdout
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
-	if spec.Stderr != nil {
-		cmd.Stderr = spec.Stderr
-	}
-	err = cmd.Run()
-	var exit *exec.ExitError
-	switch {
-	case err == nil:
-		return 0, nil
-	case errors.As(err, &exit):
-		if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			return 128 + int(ws.Signal()), nil // the shell convention for a killed command
-		}
-		return exit.ExitCode(), nil
-	}
-	return 0, fail("exec", errb.String(), err)
-}
-
-func (r *Runtime) Build(ctx context.Context, spec container.BuildSpec) error {
-	args := []string{"build", "--file", spec.File, "--tag", spec.Tag}
-	if spec.NoCache {
-		args = append(args, "--no-cache")
-	}
-	keys := make([]string, 0, len(spec.Labels))
-	for key := range spec.Labels {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		args = append(args, "--label", key+"="+spec.Labels[key])
-	}
-	args = append(args, spec.ContextDir)
-	cmd, err := r.command(ctx, args...)
-	if err != nil {
-		return err
-	}
-	var errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = spec.Output, &errb
-	if spec.Output != nil {
-		cmd.Stderr = tee{spec.Output, &errb}
-	}
-	if err := cmd.Run(); err != nil {
-		return fail("build", errb.String(), err)
-	}
-	return nil
-}
-
-type tee struct {
-	out interface{ Write([]byte) (int, error) }
-	buf *bytes.Buffer
-}
-
-func (t tee) Write(p []byte) (int, error) {
-	t.buf.Write(p)
-	return t.out.Write(p)
-}
-
-func (r *Runtime) ImageExists(ctx context.Context, ref string) (bool, error) {
-	_, err := r.run(ctx, "image inspect", "image", "inspect", "--", ref)
-	switch {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, container.ErrNotFound):
-		return false, nil
-	}
-	return false, err
-}
-
 func (r *Runtime) ImageLabels(ctx context.Context, ref string) (map[string]string, error) {
-	out, err := r.run(ctx, "image inspect", "image", "inspect", "--", ref)
+	out, err := r.Run(ctx, "image inspect", "image", "inspect", "--", ref)
 	if err != nil {
 		return nil, err
 	}
@@ -557,8 +284,8 @@ func (r *Runtime) ImageLabels(ctx context.Context, ref string) (map[string]strin
 			} `json:"config"`
 		} `json:"variants"`
 	}
-	if err := json.Unmarshal(out, &images); err != nil {
-		return nil, &Error{Op: "image inspect", Msg: "cannot read image JSON: " + err.Error()}
+	if err := r.Decode("image inspect", out, &images); err != nil {
+		return nil, err
 	}
 	for _, image := range images {
 		for _, variant := range image.Variants {
@@ -567,11 +294,11 @@ func (r *Runtime) ImageLabels(ctx context.Context, ref string) (map[string]strin
 			}
 		}
 	}
-	return nil, &Error{Op: "image inspect", Msg: "no image " + ref + " for linux/" + runtime.GOARCH, kind: container.ErrNotFound}
+	return nil, r.Err("image inspect", "no image "+ref+" for linux/"+runtime.GOARCH, container.ErrNotFound)
 }
 
 func (r *Runtime) ImageRefs(ctx context.Context) ([]string, error) {
-	out, err := r.run(ctx, "image list", "image", "list", "--quiet")
+	out, err := r.Run(ctx, "image list", "image", "list", "--quiet")
 	if err != nil {
 		return nil, err
 	}
@@ -585,12 +312,12 @@ func (r *Runtime) ImageRefs(ctx context.Context) ([]string, error) {
 }
 
 func (r *Runtime) RemoveImage(ctx context.Context, ref string) error {
-	_, err := r.run(ctx, "image delete", "image", "delete", "--", ref)
+	_, err := r.Run(ctx, "image delete", "image", "delete", "--", ref)
 	return err
 }
 
 func (r *Runtime) Volume(ctx context.Context, name string) (container.VolumeState, error) {
-	out, err := r.run(ctx, "volume ls", "volume", "ls", "--format", "json")
+	out, err := r.Run(ctx, "volume ls", "volume", "ls", "--format", "json")
 	if err != nil {
 		return container.VolumeAbsent, err
 	}
@@ -600,8 +327,8 @@ func (r *Runtime) Volume(ctx context.Context, name string) (container.VolumeStat
 			Labels map[string]string `json:"labels"`
 		} `json:"configuration"`
 	}
-	if err := json.Unmarshal(out, &raw); err != nil {
-		return container.VolumeAbsent, &Error{Op: "volume ls", Msg: "cannot read the runtime's JSON: " + err.Error()}
+	if err := r.Decode("volume ls", out, &raw); err != nil {
+		return container.VolumeAbsent, err
 	}
 	for _, v := range raw {
 		if v.ID != name {
@@ -613,22 +340,4 @@ func (r *Runtime) Volume(ctx context.Context, name string) (container.VolumeStat
 		return container.VolumeForeign, nil
 	}
 	return container.VolumeAbsent, nil
-}
-
-func (r *Runtime) CreateVolume(ctx context.Context, name string, labels map[string]string) error {
-	_, err := r.run(ctx, "volume create", engine.VolumeCreateArgs(name, labels)...)
-	return err
-}
-
-func (r *Runtime) RemoveVolume(ctx context.Context, name string) error {
-	_, err := r.run(ctx, "volume rm", "volume", "rm", "--", name)
-	return err
-}
-
-func set(names []string) map[string]bool {
-	m := make(map[string]bool, len(names))
-	for _, n := range names {
-		m[n] = true
-	}
-	return m
 }

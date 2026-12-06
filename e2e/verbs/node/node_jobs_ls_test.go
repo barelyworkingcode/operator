@@ -21,14 +21,10 @@ type jobStatus struct {
 func TestNodeJobsLsOK(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).StartNode(t, "op1", fx.NoJoin())
-	r := n.Op(t, "node", "jobs", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node jobs ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d struct {
 		Jobs []jobStatus `json:"jobs"`
 	}
-	r.JSON(t, &d)
+	n.MustOpJSON(t, &d, "node", "jobs", "ls", "--json")
 	for name, every := range map[string]string{"sweep": "24h0m0s", "trash": "24h0m0s", "sync": "10m0s", "outbox": "30s", "usage": "5m0s", "reap": "2m0s", "replies": "2m0s", "watch": "1s", "watchdog": "10s"} {
 		found := false
 		for _, j := range d.Jobs {

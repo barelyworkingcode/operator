@@ -58,11 +58,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	chiefpin.SetSource(func(ctx context.Context) (*chiefpin.Bundle, error) {
 		// Ask a node that runs; reading config never starts one.
-		probe, err := node.Dial(ctx, stateDir)
-		if err != nil {
+		if err := probeNode(ctx, stateDir); err != nil {
 			return nil, err
 		}
-		_ = probe.Close()
 		conn, err := link.ConnectLocal(ctx, deps, telemetry.NewTrace())
 		if err != nil {
 			return nil, err
@@ -87,12 +85,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 func nudgePeers(deps base.Deps) {
 	ctx, cancel := context.WithTimeout(context.Background(), nudgeWait)
 	defer cancel()
-	probe, err := node.Dial(ctx, deps.StateDir)
-	if err != nil {
+	if probeNode(ctx, deps.StateDir) != nil {
 		return
 	}
-	_ = probe.Close()
 	_ = callLocalNode(ctx, deps, "config.nudge", map[string]string{"node": ""}, nil)
+}
+
+func probeNode(ctx context.Context, stateDir string) error {
+	probe, err := node.Dial(ctx, stateDir)
+	if err != nil {
+		return err
+	}
+	_ = probe.Close()
+	return nil
 }
 
 // chiefSecrets reads the values of a pinned node from its copy: the node process holds it, and any other

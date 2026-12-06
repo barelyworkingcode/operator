@@ -47,11 +47,7 @@ func (p hostPolicy) allows(host string, secure bool) bool {
 // address is what a refused caller is told to use.
 func (p hostPolicy) address(secure bool) string {
 	if secure && p.tls.name != "" {
-		a := "https://" + strings.ToLower(p.tls.name)
-		if p.tls.tailnetPort != 443 && p.tls.tailnetPort != 0 {
-			a += ":" + strconv.Itoa(p.tls.tailnetPort)
-		}
-		return a
+		return tailnetURL(strings.ToLower(p.tls.name), p.tls.tailnetPort)
 	}
 	return "http://localhost:" + p.port
 }
@@ -67,5 +63,5 @@ func (s *Service) hostPolicy() hostPolicy {
 func markSecure(c *http.Cookie, r *http.Request) { c.Secure = r.TLS != nil }
 
 func refuseHost(w http.ResponseWriter, p hostPolicy, r *http.Request) {
-	writeJSON(w, http.StatusForbidden, map[string]string{"error": "wrong host: use " + p.address(r.TLS != nil)})
+	writeErr(w, http.StatusForbidden, "wrong host: use "+p.address(r.TLS != nil))
 }

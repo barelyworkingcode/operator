@@ -44,6 +44,7 @@ func pairSub(deps base.Deps, sub, method, summary string) base.Verb {
 			if err != nil {
 				return base.Result{}, err
 			}
+			ta.Host, tb.Host = link.NodeHost(deps, ta.Host), link.NodeHost(deps, tb.Host)
 			if ta.Host != hosts.Local && tb.Host != hosts.Local && ta.Host != tb.Host {
 				return base.Result{}, base.Usage("a pair is between two sessions on one node, or one here and one on a peer", "%q and %q are on two different other nodes", c.Args[0], c.Args[1])
 			}

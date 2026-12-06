@@ -30,14 +30,10 @@ type status struct {
 // list is op mcp ls --json on the node.
 func list(t *testing.T, n *fx.Node) map[string]status {
 	t.Helper()
-	r := n.Op(t, "mcp", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("mcp ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		MCPs []status `json:"mcps"`
 	}
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "mcp", "ls", "--json")
 	m := map[string]status{}
 	for _, s := range doc.MCPs {
 		m[s.Name] = s
@@ -48,10 +44,7 @@ func list(t *testing.T, n *fx.Node) map[string]status {
 // add registers the stand-in MCP under name, waits until it is ready and removes it when the test ends.
 func add(t *testing.T, n *fx.Node, name string) {
 	t.Helper()
-	r := n.Op(t, "mcp", "add", name, "--", fx.Bin("claude"), "mcp")
-	if r.Exit != 0 {
-		t.Fatalf("mcp add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "mcp", "add", name, "--", fx.Bin("claude"), "mcp")
 	t.Cleanup(func() { n.Op(t, "mcp", "rm", name) })
 	fx.Eventually(t, 30*time.Second, func() bool { return list(t, n)[name].State == "ready" })
 }
@@ -70,9 +63,7 @@ func TestMcpAddOK(t *testing.T) {
 		p := op1.AsSessionStart(t, "chief", "mcp", "add", cname, "--", fx.Bin("claude"), "mcp")
 		id := op1.WaitAsk(t, "chief", "op mcp add")
 		t.Cleanup(func() { op1.Op(t, "mcp", "rm", cname) })
-		if r := op1.Op(t, "owner", "approve", id); r.Exit != 0 {
-			t.Fatalf("owner approve %s: exit %d: %s%s", id, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "owner", "approve", id)
 		if r := p.Wait(t); r.Exit != 0 {
 			t.Fatalf("the chief's mcp add after the owner's yes: exit %d, want 0: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}

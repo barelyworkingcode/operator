@@ -3,6 +3,7 @@ package mesh
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -74,21 +75,67 @@ func VisiblePeers(peers []PeerInfo, known func(name string) bool, now time.Time)
 
 // peers answers once the tailnet runs, or after upWait with a failure.
 func (s *Service) peers(ctx context.Context, req serve.Request) (any, error) {
-	att, cfg, tn, err := s.upTailnet(ctx)
+	att, cfg, probed, err := s.probedPeers(ctx, 0)
 	if err != nil {
+		logListErr(s, "mesh.peers", req.Trace, err)
 		return nil, err
-	}
-	list, err := tn.Peers(ctx)
-	if err != nil {
-		s.log("error", "mesh.peers", req.Trace, err)
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("list the tailnet peers: %v", err)}
 	}
 	res := PeersResult{
 		Self:  PeersSelf{Name: cfg.Name, Device: att.identity.Device, Login: att.identity.Login, Tags: nonNil(att.identity.Tags)},
-		Peers: probePeers(ctx, tn, list),
+		Peers: probed,
 	}
 	s.log("info", "mesh.peers", req.Trace, nil)
 	return res, nil
+}
+
+func logListErr(s *Service, op, trace string, err error) {
+	var perr *protocol.Error
+	if errors.As(err, &perr) && perr.Hint == "" {
+		s.log("error", op, trace, err)
+	}
+}
+
+func (s *Service) probedPeers(ctx context.Context, within time.Duration) (*attempt, Config, []PeerInfo, error) {
+	att, cfg, tn, err := s.upTailnet(ctx)
+	if err != nil {
+		return nil, cfg, nil, err
+	}
+	list, err := tn.Peers(ctx)
+	if err != nil {
+		return nil, cfg, nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("list the tailnet peers: %v", err)}
+	}
+	if within > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, within)
+		defer cancel()
+	}
+	return att, cfg, probePeers(ctx, tn, list), nil
+}
+
+func opPeerName(p peernet.Peer) (string, bool) {
+	name, ok := strings.CutPrefix(p.Device, DevicePrefix)
+	return name, ok && ValidName(name) == nil
+}
+
+func peerOnline(p peernet.Peer) bool {
+	return p.Addr.IsValid() && (p.Online == nil || *p.Online)
+}
+
+func peerID(p peernet.Peer) string {
+	if p.ID != "" {
+		return p.ID
+	}
+	return p.Device
+}
+
+func onlinePeers(peers []PeerInfo, role string) []string {
+	names := []string{}
+	for _, p := range peers {
+		if p.State == "online" && !p.Duplicate && (role == "" || slices.Contains(p.Roles, role)) {
+			names = append(names, p.Name)
+		}
+	}
+	return names
 }
 
 // upTailnet waits for the tailnet to run, up to upWait, and returns it with the attempt and the config.
@@ -124,18 +171,15 @@ func probePeers(ctx context.Context, tn peernet.Network, list []peernet.Peer) []
 	var dial []int
 	var dialed []peernet.Peer
 	for _, p := range list {
-		if !strings.HasPrefix(p.Device, DevicePrefix) {
-			continue
-		}
-		name := strings.TrimPrefix(p.Device, DevicePrefix)
-		if ValidName(name) != nil { // a device called op-local is not a peer called local
+		name, ok := opPeerName(p)
+		if !ok { // a device called op-local is not a peer called local
 			continue
 		}
 		info := PeerInfo{
 			ID: p.ID, Name: name, Device: p.Device, State: "offline",
 			Tags: nonNil(p.Tags), Login: p.Login, LastSeen: p.LastSeen,
 		}
-		if p.Addr.IsValid() && (p.Online == nil || *p.Online) {
+		if peerOnline(p) {
 			dial = append(dial, len(peers))
 			dialed = append(dialed, p)
 		}

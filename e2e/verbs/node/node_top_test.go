@@ -18,15 +18,11 @@ import (
 func TestNodeTopOK(t *testing.T) {
 	t.Parallel()
 	f := fx.Load(t)
-	r := f.Node(0).Op(t, "node", "top", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d struct {
 		Peers   []struct{ Name string }
 		Workers string
 	}
-	r.JSON(t, &d)
+	r := f.Node(0).MustOpJSON(t, &d, "node", "top", "--json")
 	if d.Workers != "host" {
 		t.Fatalf("workers %q, want host in %s", d.Workers, r.Stdout)
 	}
@@ -46,14 +42,6 @@ func TestNodeTopMemLargeJournalOK(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).StartNode(t, "op4", fx.NoJoin())
 	n.StartChief(t)
-	must := func(what string, args ...string) fx.Result {
-		t.Helper()
-		r := n.Op(t, args...)
-		if r.Exit != 0 {
-			t.Fatalf("%s: exit %d: %s%s", what, r.Exit, r.Stdout, r.Stderr)
-		}
-		return r
-	}
 	readMem := func() (uint64, uint64, uint64) {
 		t.Helper()
 		var d struct {
@@ -63,7 +51,7 @@ func TestNodeTopMemLargeJournalOK(t *testing.T) {
 				AllocBytesTotal uint64 `json:"alloc_bytes_total"`
 			} `json:"mem"`
 		}
-		must("node top", "node", "top", "--json").JSON(t, &d)
+		n.MustOpJSON(t, &d, "node", "top", "--json")
 		return d.Mem.HeapBytes, d.Mem.SysBytes, d.Mem.AllocBytesTotal
 	}
 	toolPair := func(id, cmd, out string) string {
@@ -77,8 +65,8 @@ func TestNodeTopMemLargeJournalOK(t *testing.T) {
 	if err := os.WriteFile(padPath, []byte(toolPair("tu-pad", "echo pad", "pad")+strings.Repeat(padLine, 1600)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	must("send pad", "send", "chief", "standin journal "+padPath)
-	must("wait pad", "wait", "chief", "--timeout", "60s")
+	n.MustOp(t, "send", "chief", "standin journal "+padPath)
+	n.MustOp(t, "wait", "chief", "--timeout", "60s")
 	heap, sys, allocA := readMem()
 	if heap == 0 || sys == 0 || allocA == 0 {
 		t.Fatalf("node top mem has zero field: heap=%d sys=%d alloc=%d", heap, sys, allocA)
@@ -88,9 +76,9 @@ func TestNodeTopMemLargeJournalOK(t *testing.T) {
 	if err := os.WriteFile(turn2Path, []byte(toolPair("tu-g", "echo g", "done")), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	must("send turn 2", "send", "chief", "standin journal "+turn2Path)
+	n.MustOp(t, "send", "chief", "standin journal "+turn2Path)
 	var waitDoc struct{ Reply string }
-	must("wait turn 2", "wait", "chief", "--json", "--timeout", "60s").JSON(t, &waitDoc)
+	n.MustOpJSON(t, &waitDoc, "wait", "chief", "--json", "--timeout", "60s")
 	if strings.TrimSpace(waitDoc.Reply) == "" {
 		t.Fatalf("wait turn 2 reply empty")
 	}
@@ -102,7 +90,7 @@ func TestNodeTopMemLargeJournalOK(t *testing.T) {
 	}
 
 	toolCount := 0
-	for dec := json.NewDecoder(strings.NewReader(must("topic log", "topic", "log", "general", "--json").Stdout)); dec.More(); {
+	for dec := json.NewDecoder(strings.NewReader(n.MustOp(t, "topic", "log", "general", "--json").Stdout)); dec.More(); {
 		var row struct{ Kind string }
 		if err := dec.Decode(&row); err != nil {
 			t.Fatalf("topic log json: %v", err)
@@ -119,27 +107,13 @@ func TestNodeTopMemLargeJournalOK(t *testing.T) {
 		N          int
 		ID, Output string
 	}
-	pipeTranscript := func(paramsJSON string) []trEntry {
+	pipeTranscript := func(params map[string]any) []trEntry {
 		t.Helper()
-		reqs := `{"id":"1","type":"request","method":"hello","params":{"proto":9,"min_proto":9,"op_version":"","commit":""}}` + "\n" +
-			`{"id":"2","type":"request","method":"transcript","params":` + paramsJSON + "}\n"
-		r := n.OpStdin(t, reqs, "node", "pipe")
-		if r.Exit != 0 {
-			t.Fatalf("node pipe transcript: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		for dec := json.NewDecoder(strings.NewReader(r.Stdout)); dec.More(); {
-			var f struct {
-				ID, Type string
-				Result   struct{ Entries []trEntry }
-			}
-			if dec.Decode(&f) == nil && f.ID == "2" && f.Type == "response" {
-				return f.Result.Entries
-			}
-		}
-		t.Fatalf("node pipe transcript failed: %s", r.Stdout)
-		return nil
+		var res struct{ Entries []trEntry }
+		n.PipeRPC(t, "transcript", params, &res)
+		return res.Entries
 	}
-	entries := pipeTranscript(`{"name":"chief","limit":200,"raw":true,"fold_subagents":true}`)
+	entries := pipeTranscript(map[string]any{"name": "chief", "limit": 200, "raw": true, "fold_subagents": true})
 	toolN := 0
 	for _, e := range entries {
 		if e.ID == "tu-g" {
@@ -150,7 +124,7 @@ func TestNodeTopMemLargeJournalOK(t *testing.T) {
 	if toolN == 0 {
 		t.Fatalf("transcript poll missing entry with id tu-g: %+v", entries)
 	}
-	callEntries := pipeTranscript(fmt.Sprintf(`{"name":"chief","call":%d}`, toolN))
+	callEntries := pipeTranscript(map[string]any{"name": "chief", "call": toolN})
 	if len(callEntries) != 1 || strings.TrimSpace(callEntries[0].Output) == "" {
 		t.Fatalf("transcript call %d output empty: %+v", toolN, callEntries)
 	}

@@ -26,9 +26,7 @@ func TestSignedOut(t *testing.T) {
 		op1.WaitState(t, "chief", "idle")
 		p := op1.AsSessionStart(t, "chief", "page", "link", "--new", "--json")
 		id := op1.WaitAsk(t, "chief", "op page link")
-		if r := op1.Op(t, "owner", "approve", id); r.Exit != 0 {
-			t.Fatalf("owner approve %s: exit %d: %s%s", id, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "owner", "approve", id)
 		if r := p.Wait(t); r.Exit != 0 {
 			t.Fatalf("chief page link --new after the owner's yes: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}

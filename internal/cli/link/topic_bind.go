@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"barelyworkingcode/operator/internal/cli/base"
@@ -72,4 +74,37 @@ func peerNotReady(err error) bool {
 	}
 	var be *base.Error
 	return errors.As(err, &be) && be.Code == base.CodeNotFound
+}
+
+var topicTail = regexp.MustCompile(`^[0-9a-f]{6}$`)
+
+// TopicID gives the full id for a full id, "P#N", or the last 6 hex of a random id (matched against topic.ls,
+// exactly one match). Anything else is a usage error.
+func TopicID(deps base.Deps, trace, arg string) (string, error) {
+	if topic.ValidID(arg) {
+		return arg, nil
+	}
+	if id, ok := topic.ParseRef(arg); ok {
+		return id, nil
+	}
+	if !topicTail.MatchString(arg) {
+		return "", base.Usage("a topic id looks like <project>-<n>, <project>#<n> or the last 6 hex of a random id; see: op topic ls", "%q is not a topic id", arg)
+	}
+	var res session.TopicsResult
+	if err := CallNode(deps, hosts.Local, trace, "topic.ls", struct{}{}, &res); err != nil {
+		return "", err
+	}
+	var found []string
+	for _, r := range res.Topics {
+		if topic.Short(r.ID) == r.ID && strings.HasSuffix(r.ID, arg) {
+			found = append(found, r.ID)
+		}
+	}
+	switch len(found) {
+	case 1:
+		return found[0], nil
+	case 0:
+		return "", &base.Error{Message: "no such topic: " + arg, Hint: "run: op topic ls", Code: base.CodeNotFound}
+	}
+	return "", base.Usage("pass the full id; see: op topic ls", "%d topics end in %s", len(found), arg)
 }

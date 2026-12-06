@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -123,29 +124,38 @@ func WireSecret(t testing.TB) string {
 	return secret
 }
 
+// ReadWireSecret reads the dev tailnet OAuth secret.
 func ReadWireSecret() (string, error) {
-	return readWireSecret("OPTEST_WIRE_SECRET_FILE", "OPTEST_WIRE_SECRET", "secret",
+	return readWireSecret("OPTEST_WIRE_SECRET_FILE", "OPTEST_WIRE_SECRET", Root(), "secret",
 		"no dev tailnet credential; run with --net tailscale and bind TS_DEV_KEY, TS_DEV_CLIENT_ID and TS_DEV_TAILNET with op project set <p> --secret <name>=env:<binding>")
 }
 
 // WireChiefSecret reads the dev tailnet chief OAuth secret (tag:op-chief) for a wire test.
 func WireChiefSecret(t testing.TB) string {
 	t.Helper()
-	secret, err := readWireSecret("OPTEST_WIRE_CHIEF_SECRET_FILE", "OPTEST_WIRE_CHIEF_SECRET", "chief-secret",
-		"no dev tailnet chief credential; run with --net tailscale and bind TS_DEV_CHIEF_KEY with op project set <p> --secret <name>=env:<binding>")
+	secret, err := ReadWireChiefSecret(Root())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return secret
 }
 
-func readWireSecret(fileEnv, valEnv, name, errMsg string) (string, error) {
+// ReadWireChiefSecret reads the dev tailnet chief OAuth secret from env or <root>/wire/chief-secret.
+func ReadWireChiefSecret(root string) (string, error) {
+	if root == "" {
+		root = Root()
+	}
+	return readWireSecret("OPTEST_WIRE_CHIEF_SECRET_FILE", "OPTEST_WIRE_CHIEF_SECRET", root, "chief-secret",
+		"no dev tailnet chief credential; run with --net tailscale and bind TS_DEV_CHIEF_KEY with op project set <p> --secret <name>=env:<binding>")
+}
+
+func readWireSecret(fileEnv, valEnv, root, name, errMsg string) (string, error) {
 	path := os.Getenv(fileEnv)
 	if path == "" {
 		if value, ok := os.LookupEnv(valEnv); ok {
 			return strings.TrimSpace(value), nil
 		}
-		path = filepath.Join(Root(), "wire", name)
+		path = filepath.Join(root, "wire", name)
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -179,6 +189,7 @@ type Node struct {
 	Credential string   `json:"credential"`
 	cliEnv     []string // set for every op call on the node, from DockerStub
 	noRecord   bool     // a container node (OP_CONTAINER=1) reads host, and a node on a net of its own has no chief row
+	netDir     string   // the loop network the node joined by hand, when it is not the fixture's
 }
 
 type Result struct {
@@ -314,43 +325,56 @@ func (n *Node) OpStdin(t testing.TB, stdin string, args ...string) Result {
 	return n.runIn(t, n.credential(t), stdin, nil, args...)
 }
 
+func (n *Node) must(t testing.TB, r Result, args ...string) Result {
+	t.Helper()
+	if r.Exit != 0 {
+		t.Fatalf("op %s: exit %d\nstdout: %s\nstderr: %s", strings.Join(args, " "), r.Exit, r.Stdout, r.Stderr)
+	}
+	return r
+}
+
+// MustOp runs Op and fails t if exit != 0.
+func (n *Node) MustOp(t testing.TB, args ...string) Result {
+	t.Helper()
+	return n.must(t, n.Op(t, args...), args...)
+}
+
+// MustOpStdin runs OpStdin and fails t if exit != 0.
+func (n *Node) MustOpStdin(t testing.TB, stdin string, args ...string) Result {
+	t.Helper()
+	return n.must(t, n.OpStdin(t, stdin, args...), args...)
+}
+
+// MustOpEnv runs OpEnv and fails t if exit != 0.
+func (n *Node) MustOpEnv(t testing.TB, env []string, args ...string) Result {
+	t.Helper()
+	return n.must(t, n.OpEnv(t, env, args...), args...)
+}
+
+// MustOpJSON runs MustOp and decodes stdout JSON into dst (when non-nil).
+func (n *Node) MustOpJSON(t testing.TB, dst any, args ...string) Result {
+	t.Helper()
+	r := n.MustOp(t, args...)
+	if dst != nil {
+		r.JSON(t, dst)
+	}
+	return r
+}
+
+// MustAsWorker runs AsWorker and fails t if exit != 0.
+func (n *Node) MustAsWorker(t testing.TB, session string, args ...string) Result {
+	t.Helper()
+	return n.must(t, n.AsWorker(t, session, args...), args...)
+}
+
 // HoldMCP gives the node the project's MCP credential and this node as node1, as a container launch does, so
 // `op mcp bridge` on the node reaches the node's own MCPs. The credential goes in on stdin, never in an argument.
 func (n *Node) HoldMCP(t testing.TB, credential string) {
 	t.Helper()
-	if Load(t).Tailscale() {
-		n.waitMCPListener(t, 90*time.Second)
-	}
 	c := exec.Command(Bin("fixture"), "hold", "--home", n.Home)
 	c.Stdin = strings.NewReader(credential)
 	if out, err := c.CombinedOutput(); err != nil {
 		t.Fatalf("fixture hold: %v: %s", err, out)
-	}
-}
-
-// waitMCPListener polls mcp ls until the listener is listening. On the tailnet it stays pending until the
-// node's HTTPS certificate is prewarmed (about 35 s observed).
-func (n *Node) waitMCPListener(t testing.TB, deadline time.Duration) {
-	t.Helper()
-	end := time.Now().Add(deadline)
-	var state, errText string
-	for {
-		r := n.Op(t, "mcp", "ls", "--json")
-		var doc struct {
-			Listener struct{ State, Error string } `json:"listener"`
-		}
-		if err := json.Unmarshal([]byte(r.Stdout), &doc); err != nil {
-			state, errText = "unreadable", fmt.Sprintf("mcp ls exit %d", r.Exit)
-		} else {
-			state, errText = doc.Listener.State, doc.Listener.Error
-		}
-		if state == "listening" {
-			return
-		}
-		if time.Now().After(end) {
-			t.Fatalf("the MCP listener is %q after %s (error %q)", state, deadline, errText)
-		}
-		time.Sleep(2 * time.Second)
 	}
 }
 
@@ -546,7 +570,7 @@ func DockerStub(t testing.TB) NodeOpt {
 }
 
 // StartNode starts a fourth node of this run at /t/<name>-<rand> on the run's loop registry, with the
-// stand-in tool and an operator login (on a Tailscale run it joins the dev tailnet as optest-<run>-<dir>), and stops it and removes its folder when the test ends.
+// stand-in tool and, unless it pins to op1's chief, an operator login (on a Tailscale run it joins the dev tailnet as optest-<run>-<dir>), and stops it and removes its folder when the test ends.
 // It is the node a test may restart, upgrade or take down; op1-op3 are never touched.
 func (f *Fixture) StartNode(t testing.TB, name string, opts ...NodeOpt) *Node {
 	t.Helper()
@@ -557,7 +581,7 @@ func (f *Fixture) StartNode(t testing.TB, name string, opts ...NodeOpt) *Node {
 	sum := sha1.Sum([]byte(t.Name() + fmt.Sprint(counter.Add(1))))
 	dir := name + "-" + hex.EncodeToString(sum[:])[:4]
 	n := &Node{Name: dir, Home: filepath.Join(Root(), dir), cliEnv: cfg.cliEnv, noRecord: cfg.loopNet != "" || slices.Contains(cfg.env, "OP_CONTAINER=1")}
-	if f.Tailscale() {
+	if f.Tailscale() && cfg.loopNet == "" {
 		n.Name = "optest-" + f.Run + "-" + dir
 	}
 	n.Credential = filepath.Join(n.Home, ".optest", "credential")
@@ -575,7 +599,17 @@ func (f *Fixture) StartNode(t testing.TB, name string, opts ...NodeOpt) *Node {
 		if b, err := os.ReadFile(n.Credential); err == nil {
 			cred = strings.TrimSpace(string(b))
 		}
+		onTailnet := f.Tailscale() && cfg.loopNet == ""
+		if onTailnet {
+			n.run(t, cred, nil, "node", "leave")
+		}
 		n.run(t, cred, nil, "node", "down")
+		if onTailnet {
+			// The control plane lists a dead ephemeral device online for a while; peers would dial it until it expires.
+			if out, err := exec.Command(Bin("fixture"), "rmdev", "op-"+n.Name).CombinedOutput(); err != nil {
+				t.Logf("fixture rmdev op-%s: %v: %s", n.Name, err, out)
+			}
+		}
 		os.RemoveAll(n.Home)
 	})
 	// Two joins at once can be handed the same loop address (MERGE-CHECKLIST), so joins go one at a time.
@@ -606,10 +640,20 @@ func (f *Fixture) StartNode(t testing.TB, name string, opts ...NodeOpt) *Node {
 			t.Fatalf("op node join: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}
 	}
-	c := exec.Command(Bin("fixture"), "login", "--home", n.Home, "--key", filepath.Join(n.Home, ".optest", "passkey.json"))
-	c.Env = append(os.Environ(), n.cliEnv...)
-	if out, err := c.CombinedOutput(); err != nil {
-		t.Fatalf("login %s: %v: %s", dir, err, out)
+	if !cfg.noJoin && cfg.loopNet == "" {
+		// It pins to op1's chief and runs no passkey ceremony: its console needs no login.
+		if err := os.MkdirAll(filepath.Dir(n.Credential), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(n.Credential, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		c := exec.Command(Bin("fixture"), "login", "--home", n.Home, "--key", filepath.Join(n.Home, ".optest", "passkey.json"))
+		c.Env = append(os.Environ(), n.cliEnv...)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("login %s: %v: %s", dir, err, out)
+		}
 	}
 	if !cfg.noJoin {
 		n.record(t, f)
@@ -631,31 +675,75 @@ func (n *Node) Bg(t testing.TB, args ...string) {
 	})
 }
 
-// Row is one session of op ps --json.
-type Row struct {
-	Name   string `json:"name"`
-	State  string `json:"state"`
-	Reason string `json:"reason"`
-	Role   string `json:"role"`
+// LaunchBrief is the launch section of an op ps --launch --json row.
+type LaunchBrief struct {
+	Argv        []string `json:"argv"`
+	PromptHead  string   `json:"prompt_head"`
+	PromptBytes int      `json:"prompt_bytes"`
 }
 
-// Ps returns the row of the session in op ps local --json, and false when it is not listed.
-func (n *Node) Ps(t testing.TB, name string) (Row, bool) {
+// Row is one session of op ps --json.
+type Row struct {
+	Name      string       `json:"name"`
+	State     string       `json:"state"`
+	Reason    string       `json:"reason"`
+	Role      string       `json:"role"`
+	Title     string       `json:"title"`
+	LastLine  string       `json:"last_line"`
+	Tool      string       `json:"tool"`
+	Config    string       `json:"config"`
+	Dir       string       `json:"dir"`
+	Project   string       `json:"project"`
+	Topic     string       `json:"topic"`
+	LeadOf    string       `json:"lead_of"`
+	Agent     string       `json:"agent"`
+	Revision  string       `json:"agent_revision"`
+	Model     string       `json:"model"`
+	Effort    string       `json:"effort"`
+	OpenCall  string       `json:"open_call"`
+	CanCancel bool         `json:"can_cancel"`
+	Launch    *LaunchBrief `json:"launch"`
+}
+
+// PsRows runs `op ps <args...> --json` and returns its sessions.
+func (n *Node) PsRows(t testing.TB, args ...string) []Row {
 	t.Helper()
-	r := n.Op(t, "ps", "local", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("ps: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	cmd := append([]string{"ps"}, args...)
+	if !slices.Contains(cmd, "--json") {
+		cmd = append(cmd, "--json")
 	}
 	var doc struct {
 		Sessions []Row `json:"sessions"`
 	}
-	r.JSON(t, &doc)
-	for _, s := range doc.Sessions {
+	n.MustOpJSON(t, &doc, cmd...)
+	return doc.Sessions
+}
+
+// PsRow returns the named session row from `op ps <args...> --json`, and false when absent.
+func (n *Node) PsRow(t testing.TB, name string, args ...string) (Row, bool) {
+	t.Helper()
+	for _, s := range n.PsRows(t, args...) {
 		if s.Name == name {
 			return s, true
 		}
 	}
 	return Row{}, false
+}
+
+// MustPsRow returns the named session row from `op ps <args...> --json` or fails t.
+func (n *Node) MustPsRow(t testing.TB, name string, args ...string) Row {
+	t.Helper()
+	row, ok := n.PsRow(t, name, args...)
+	if !ok {
+		t.Fatalf("op ps %s does not list %s", strings.Join(args, " "), name)
+	}
+	return row
+}
+
+// Ps returns the row of the session in op ps local --json, and false when it is not listed.
+func (n *Node) Ps(t testing.TB, name string) (Row, bool) {
+	t.Helper()
+	return n.PsRow(t, name, "local")
 }
 
 // WaitState polls op ps until the session is in state.
@@ -671,26 +759,31 @@ func (n *Node) WaitState(t testing.TB, name, state string) Row {
 }
 
 // Hold makes the session busy on `standin hold <fifo>` and returns once ps says busy. The turn ends when
-// the test ends, because the session is killed then.
+// the test ends, because the session is killed and the FIFO is unblocked then.
 func (n *Node) Hold(t testing.TB, session string) {
 	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	fifo := filepath.Join(dir, "hold")
-	if out, err := exec.Command("mkfifo", "-m", "666", fifo).CombinedOutput(); err != nil {
-		t.Fatalf("mkfifo: %v: %s", err, out)
-	}
-	if r := n.Op(t, "send", session, "standin hold "+fifo); r.Exit != 0 {
-		t.Fatalf("op send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	fifo := MkFIFO(t, "", "hold")
+	n.MustOp(t, "send", session, "standin hold "+fifo)
 	n.WaitState(t, session, "busy")
 }
 
 // RunPty runs op args on the node as the operator on a pty (script -qec) and types ctrl-] until op exits,
 // the key that detaches op start --attach and op attach. It returns op's exit and what it wrote.
 func (n *Node) RunPty(t testing.TB, args ...string) Result {
+	t.Helper()
+	return n.runPty(t, nil, args)
+}
+
+// RunPtyTap is RunPty for a command that prints a `url: <flow>` line and waits for the owner's passkey tap:
+// tap is called once with that url, while op waits.
+func (n *Node) RunPtyTap(t testing.TB, tap func(url string) error, args ...string) Result {
+	t.Helper()
+	return n.runPty(t, tap, args)
+}
+
+var flowURL = regexp.MustCompile(`url: (\S+)`)
+
+func (n *Node) runPty(t testing.TB, tap func(url string) error, args []string) Result {
 	t.Helper()
 	q := []string{quote(opBin)}
 	for _, a := range args {
@@ -702,8 +795,13 @@ func (n *Node) RunPty(t testing.TB, args ...string) Result {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
-	c.Stdout, c.Stderr = &out, &out
+	of, err := os.CreateTemp(t.TempDir(), "pty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer of.Close()
+	out := func() string { b, _ := os.ReadFile(of.Name()); return string(b) }
+	c.Stdout, c.Stderr = of, of
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -712,10 +810,11 @@ func (n *Node) RunPty(t testing.TB, args ...string) Result {
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
 	timeout := time.After(60 * time.Second)
+	started := false
 	for {
 		select {
 		case err := <-done:
-			r := Result{Stdout: out.String()}
+			r := Result{Stdout: out()}
 			if ee, ok := err.(*exec.ExitError); ok {
 				r.Exit = ee.ExitCode()
 			} else if err != nil {
@@ -723,10 +822,18 @@ func (n *Node) RunPty(t testing.TB, args ...string) Result {
 			}
 			return r
 		case <-tick.C:
+			if m := flowURL.FindStringSubmatch(out()); m != nil && tap != nil && !started {
+				started = true
+				go func() {
+					if err := tap(m[1]); err != nil {
+						t.Error("tap:", err)
+					}
+				}()
+			}
 			in.Write([]byte{0x1d})
 		case <-timeout:
 			c.Process.Kill()
-			t.Fatalf("op %s on a pty did not exit in 60s: %s", strings.Join(args, " "), out.String())
+			t.Fatalf("op %s on a pty did not exit in 60s: %s", strings.Join(args, " "), out())
 		}
 	}
 }
@@ -815,7 +922,11 @@ func (n *Node) loopDialHello(t testing.TB, from *Node, hello string) (net.Conn, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(filepath.Join(Root(), "net", "op-"+n.Name+".json"))
+	dir := n.netDir
+	if dir == "" {
+		dir = filepath.Join(Root(), "net")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "op-"+n.Name+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -932,3 +1043,6 @@ func (n *Node) record(t testing.TB, f *Fixture) {
 		return r.Exit == 0 && strings.Contains(r.Stdout, `"isolation":{`)
 	})
 }
+
+// OnLoopNet records the loop network folder a node joined by hand (op node join --loop dir), for LoopHello and LoopCallHello to dial it.
+func (n *Node) OnLoopNet(dir string) { n.netDir = dir }

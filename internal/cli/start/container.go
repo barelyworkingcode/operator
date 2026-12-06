@@ -19,6 +19,7 @@ import (
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/cli/projectrun"
 	"barelyworkingcode/operator/internal/cli/sessions"
+	tmplcli "barelyworkingcode/operator/internal/cli/template"
 	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/container"
@@ -63,23 +64,13 @@ type workerStart struct {
 // workerConfig picks the configuration from this machine's own record of the tool.
 // A configuration that binds secrets is refused: no secret reaches a container worker by this door.
 func workerConfig(deps base.Deps, tool, name string) (hosts.ToolConfig, error) {
-	f, err := hostenv.HostLoad(deps)
+	rec, err := sessions.HostToolOrBlank(deps, hosts.Local, tool)
 	if err != nil {
 		return hosts.ToolConfig{}, err
 	}
-	rec := hosts.Tool{Name: tool}
-	if h, ok := f.Find(hosts.Local); ok {
-		for _, t := range h.Tools {
-			if t.Name == tool {
-				rec = t
-				break
-			}
-		}
-	}
-	cfg, err := rec.Config(name)
+	cfg, err := sessions.ResolveToolConfig(deps.StateDir, hosts.Local, tool, rec, "", name)
 	if err != nil {
-		return hosts.ToolConfig{}, &base.Error{Code: base.CodeNotFound, Hint: "op tool ls local",
-			Message: fmt.Sprintf("tool %s has no configuration %s on local", tool, name)}
+		return hosts.ToolConfig{}, err
 	}
 	if len(cfg.Secrets) > 0 {
 		return hosts.ToolConfig{}, base.Usage("start with a configuration that binds no secrets, or run: op tool config default "+tool+" <config>",
@@ -100,7 +91,7 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 	}
 	var rt container.Runtime
 	if mode == workers.VM {
-		rt, err = workerRuntime(deps, mode)
+		rt, err = hostenv.NodeRuntime(deps, mode)
 		if err != nil {
 			return SessionStarted{}, err
 		}
@@ -218,7 +209,7 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 		}
 	}
 	if rt == nil {
-		rt, err = workerRuntime(deps, mode)
+		rt, err = hostenv.NodeRuntime(deps, mode)
 		if err != nil {
 			return SessionStarted{}, err
 		}
@@ -464,11 +455,9 @@ func resolveWorkerDir(deps base.Deps, dir string) (string, error) {
 	if err != nil {
 		return "", base.Failed("pass an absolute --dir", "cannot find the home folder: %v", err)
 	}
-	switch {
-	case dir == "~":
-		dir = home
-	case strings.HasPrefix(dir, "~/"):
-		dir = filepath.Join(home, dir[2:])
+	dir, err = project.ExpandDir(home, dir)
+	if err != nil {
+		return "", base.Usage("pass the git folder the worker works on", "%v", err)
 	}
 	resolved, err := projecthost.CheckDir(home, deps.StateDir, dir)
 	var de *projecthost.DirError
@@ -490,12 +479,6 @@ func runtimeUnavailable(name, hint string) *base.Error {
 		Message: fmt.Sprintf("no container runtime for workers: %s is not available", name),
 		Hint:    hint, Code: base.CodeRuntimeUnavailable,
 	}
-}
-
-// workerRuntime is the engine for a worker at the level mode, which is already the stronger of the
-// project's and the node's minimum. A level the node does not offer is refused before anything is made.
-func workerRuntime(deps base.Deps, mode workers.Mode) (container.Runtime, error) {
-	return hostenv.NodeRuntime(deps, mode)
 }
 
 func vmRuntimeUnavailable(reason, hint string) *base.Error {
@@ -536,29 +519,13 @@ func prepareWorkerImage(ctx context.Context, deps base.Deps, rt container.Runtim
 		fmt.Fprintf(os.Stderr, "worker template lacks built-in software: %s; run: op template add %s %s, then op template build %s\n",
 			strings.Join(missing, ", "), name, strings.Join(missing, " "), name)
 	}
-	arch, err := rt.Arch(ctx)
-	if err != nil {
-		return t, "", "", hostenv.HostRuntimeError(rt, err)
-	}
-	cf, err := template.Containerfile(deps.StateDir, t, arch)
-	if err != nil {
-		return t, "", "", base.Failed("run: op template show "+name, "%v", err)
-	}
-	rev = template.Revision(t, cf)
-	image = template.Image(t.Name, rev)
-	built, err := rt.ImageExists(ctx, image)
-	if err != nil {
-		return t, "", "", hostenv.HostRuntimeError(rt, err)
-	}
-	if built {
-		return t, rev, image, nil
-	}
-	if err := projectrun.BuildImage(ctx, deps, rt, t, arch, image, "start", func(err error) error {
+	img, err := tmplcli.EnsureBuilt(ctx, deps, rt, t, "start", func(err error) error {
 		return base.Failed("run: op template show "+name, "%v", err)
-	}); err != nil {
+	})
+	if err != nil {
 		return t, "", "", err
 	}
-	return t, rev, image, nil
+	return t, img.Rev, img.Image, nil
 }
 
 // prepareCache makes the project's cache where the engine keeps storage: a labelled volume, a 0700 folder
@@ -687,24 +654,17 @@ func (w *workerStart) probeTool(conn *client.Conn, plan StartPlan, templateName 
 	if plan.record.Adapter == "terminal" && name == "shell" {
 		return hosts.Tool{Name: "shell", Adapter: "terminal"}, nil // the container's node resolves its login shell
 	}
-	var res protocol.ProbeResult
-	q := protocol.ProbeParams{Tools: []protocol.ToolQuery{{Name: name}}}
-	if err := conn.Call(w.ctx, "probe", q, &res); err != nil {
-		return hosts.Tool{}, base.Failed("run: op container show "+w.host, "cannot look for tool %q in host %q: %v", name, w.host, err)
+	rec, err := projectrun.ProbeTool(w.ctx, conn, w.host, templateName, name, "", fmt.Sprintf("tool %s is not in template %s", name, templateName))
+	if err != nil {
+		return hosts.Tool{}, err
 	}
-	if len(res.Tools) != 1 || !res.Tools[0].Present {
-		return hosts.Tool{}, &base.Error{
-			Message: fmt.Sprintf("tool %s is not in template %s", name, templateName),
-			Hint:    fmt.Sprintf("run: op template add %s %s, then op template build %s", templateName, name, templateName),
-			Code:    base.CodeNotFound,
-		}
-	}
-	found := res.Tools[0]
 	adapterName := plan.record.Adapter
 	if known, ok := tools.Lookup(name); ok && adapterName == "" {
 		adapterName = known.Adapter
 	}
-	return hosts.Tool{Name: name, Path: found.Path, Version: found.Version, Adapter: adapterName, Args: tools.DefaultArgs(name), AddedAt: time.Now().UTC().Truncate(time.Second)}, nil
+	rec.Adapter = adapterName
+	rec.Args = tools.DefaultArgs(name)
+	return rec, nil
 }
 
 // clone makes /work in the container from the read-only mirror, through its node's host door.
@@ -857,8 +817,7 @@ func (l *launchLock) release() {
 	}
 }
 
-// locked runs fn under the lock and leaves it as it found it. hosts.json has no lock of its own, so
-// every write of a start that has released the lock goes through here.
+// locked runs fn under the launch lock and leaves it as it found it, serializing worker row updates with slot state.
 func (l *launchLock) locked(ctx context.Context, fn func() error) error {
 	held := l.unlock != nil
 	if err := l.acquire(ctx); err != nil {

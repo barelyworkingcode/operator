@@ -10,8 +10,5 @@ func TestPageFocusOK(t *testing.T) {
 	n := pageNode(t)
 	startChief(t, n)
 	w := n.Session(t)
-	r := n.AsWorker(t, "chief", "page", "focus", w)
-	if r.Exit != 0 {
-		t.Fatalf("page focus: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustAsWorker(t, "chief", "page", "focus", w)
 }

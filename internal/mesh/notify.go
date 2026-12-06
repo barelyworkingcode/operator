@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -28,8 +27,8 @@ type NotifyPeer struct {
 // roles of their hello, skipping any peer whose ID is in skip. internal/notify imports this
 // package, so the notify.Source that wraps it lives where both can be imported.
 func (s *Service) NotifyPeers(ctx context.Context, skip map[string]bool) ([]NotifyPeer, error) {
-	tn, ok := s.readyTailnet(ctx)
-	if !ok {
+	_, _, tn, err := s.upTailnet(ctx)
+	if err != nil {
 		return []NotifyPeer{}, nil
 	}
 	list, err := tn.Peers(ctx)
@@ -38,14 +37,7 @@ func (s *Service) NotifyPeers(ctx context.Context, skip map[string]bool) ([]Noti
 	}
 	var cands []peernet.Peer
 	for _, p := range list {
-		if strings.HasPrefix(p.Device, DevicePrefix) && p.Addr.IsValid() && (p.Online == nil || *p.Online) {
-			id := p.ID
-			if id == "" {
-				id = p.Device
-			}
-			if skip[id] {
-				continue
-			}
+		if _, ok := opPeerName(p); ok && peerOnline(p) && !skip[peerID(p)] {
 			cands = append(cands, p)
 		}
 	}
@@ -61,19 +53,12 @@ func (s *Service) NotifyPeers(ctx context.Context, skip map[string]bool) ([]Noti
 			}
 			name := h.Name
 			if name == "" {
-				name = strings.TrimPrefix(p.Device, DevicePrefix)
-				if ValidName(name) != nil {
-					return
-				}
+				name, _ = opPeerName(p)
 			}
 			if s.deniesEvents(ctx, tn, p, name) {
 				return
 			}
-			id := p.ID
-			if id == "" {
-				id = p.Device
-			}
-			found[i] = &NotifyPeer{ID: id, Name: name, Roles: slices.Clone(h.Roles)}
+			found[i] = &NotifyPeer{ID: peerID(p), Name: name, Roles: slices.Clone(h.Roles)}
 		}()
 	}
 	wg.Wait()
@@ -89,23 +74,7 @@ func (s *Service) NotifyPeers(ctx context.Context, skip map[string]bool) ([]Noti
 // DialPeer opens an operator connection to the online peer called name. The hello carries this
 // node's own assertion, so the peer can tell the notifier from a worker.
 func (s *Service) DialPeer(ctx context.Context, name string) (*client.Conn, error) {
-	tn, ok := s.readyTailnet(ctx)
-	if !ok {
-		return nil, errors.New("this node is not on the tailnet")
-	}
-	peer, err := resolvePeer(ctx, tn, name)
-	if err != nil {
-		return nil, err
-	}
-	return s.connectOperator(ctx, tn, peer)
-}
-
-func (s *Service) connectOperator(ctx context.Context, tn peernet.Network, p peernet.Peer) (*client.Conn, error) {
-	s.mu.Lock()
-	self := s.cfg.Name
-	s.mu.Unlock()
-	hello := protocol.Hello{Role: protocol.RoleChief, Node: self}
-	return client.ConnectHello(ctx, tailnetDialer{tn: tn, addr: p.Addr}, telemetry.NewTrace(), hello)
+	return s.dialPeer(ctx, telemetry.NewTrace(), name)
 }
 
 // deniedLog remembers which peers were already logged as denied, until one follows again.
@@ -116,7 +85,7 @@ var deniedLog sync.Map
 func (s *Service) deniesEvents(ctx context.Context, tn peernet.Network, p peernet.Peer, name string) bool {
 	dctx, cancel := context.WithTimeout(ctx, peerTimeout)
 	defer cancel()
-	conn, err := s.connectOperator(dctx, tn, p)
+	conn, err := s.connectHello(dctx, tn, p.Addr, telemetry.NewTrace(), protocol.Hello{Role: protocol.RoleChief})
 	if err != nil {
 		return false // the follow reports a peer that cannot be dialed
 	}
@@ -139,10 +108,3 @@ func (s *Service) deniesEvents(ctx context.Context, tn peernet.Network, p peerne
 }
 
 func (s *Service) denyKey(name string) string { return s.stateDir + "\x00" + name }
-
-// readyTailnet returns the running tailnet, waiting up to upWait for a join in progress. A node
-// that never joined has none.
-func (s *Service) readyTailnet(ctx context.Context) (peernet.Network, bool) {
-	_, _, tn, err := s.upTailnet(ctx)
-	return tn, err == nil
-}

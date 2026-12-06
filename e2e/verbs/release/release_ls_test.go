@@ -24,20 +24,14 @@ func TestReleaseLsOK(t *testing.T) {
 	if err := os.WriteFile(file, b, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if r := n.Op(t, "release", "add", file); r.Exit != 0 {
-		t.Fatalf("release add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r := n.Op(t, "release", "ls", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("release ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "release", "add", file)
 	var d struct {
 		Releases []struct {
 			Platform, Version, SHA256, AddedAt string
 			Size                               int64
 		} `json:"releases"`
 	}
-	r.JSON(t, &d)
+	r := n.MustOpJSON(t, &d, "release", "ls", "--json")
 	if len(d.Releases) != 1 || d.Releases[0].Platform != platform || len(d.Releases[0].SHA256) != 64 || d.Releases[0].Size != int64(len(b)) || d.Releases[0].Version == "" {
 		t.Fatalf("release ls --json: %s", r.Stdout)
 	}

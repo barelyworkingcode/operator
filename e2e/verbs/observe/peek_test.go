@@ -29,48 +29,34 @@ func TestPeekOK(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := op1.Session(t, fx.Message("standin journal "+path))
-	if r := op1.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 0 {
-		t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "wait", name, "--timeout", "30s")
 	peek := func(args ...string) []string {
 		t.Helper()
-		r := op1.Op(t, append([]string{"peek", name, "--json"}, args...)...)
-		if r.Exit != 0 {
-			t.Fatalf("peek %v: exit %d: %s%s", args, r.Exit, r.Stdout, r.Stderr)
-		}
 		var doc struct {
 			Target string   `json:"target"`
 			Lines  []string `json:"lines"`
 		}
-		r.JSON(t, &doc)
+		op1.MustOpJSON(t, &doc, append([]string{"peek", name, "--json"}, args...)...)
 		if doc.Target != "local/"+name {
 			t.Fatalf("peek %v: target %q", args, doc.Target)
 		}
 		return doc.Lines
 	}
-	own := op1.Op(t, "peek", op1.Name+"/"+name, "--json")
-	if own.Exit != 0 {
-		t.Fatalf("peek %s/%s: exit %d: %s%s", op1.Name, name, own.Exit, own.Stdout, own.Stderr)
-	}
 	var ownDoc struct {
 		Target string   `json:"target"`
 		Lines  []string `json:"lines"`
 	}
-	own.JSON(t, &ownDoc)
+	op1.MustOpJSON(t, &ownDoc, "peek", op1.Name+"/"+name, "--json")
 	if ownDoc.Target != "local/"+name || len(ownDoc.Lines) == 0 {
 		t.Fatalf("peek by the node's own name: target %q, %d lines", ownDoc.Target, len(ownDoc.Lines))
 	}
 	// A bare name held only on another node is found on the mesh.
 	op2 := fx.Load(t).Node(1)
 	remote := op2.Session(t)
-	found := op1.Op(t, "peek", remote, "--json")
-	if found.Exit != 0 {
-		t.Fatalf("peek %s held on %s: exit %d: %s%s", remote, op2.Name, found.Exit, found.Stdout, found.Stderr)
-	}
 	var foundDoc struct {
 		Target string `json:"target"`
 	}
-	found.JSON(t, &foundDoc)
+	op1.MustOpJSON(t, &foundDoc, "peek", remote, "--json")
 	if foundDoc.Target != op2.Name+"/"+remote {
 		t.Fatalf("peek of a remote bare name: target %q, want %s/%s", foundDoc.Target, op2.Name, remote)
 	}
@@ -103,9 +89,7 @@ func TestPeekOK(t *testing.T) {
 		t.Fatalf("peek --follow returned before the session stopped: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 	case <-time.After(time.Second):
 	}
-	if r := op1.Op(t, "stop", live); r.Exit != 0 {
-		t.Fatalf("stop: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "stop", live)
 	select {
 	case r := <-done:
 		if r.Exit != 0 {

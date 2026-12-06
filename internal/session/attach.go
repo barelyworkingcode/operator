@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -100,17 +101,17 @@ func (m *Manager) attach(ctx context.Context, req serve.Request, b *serve.Bytes)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	waiting := false
-	joinNamed := func() (Terminal, *Viewer) {
+	joinTerm := func(tp Terminal, nudge bool) (*Viewer, bool) {
 		if p.Follow {
-			return m.joinFollower(p.Name, req.Trace)
+			return tp.Viewers().JoinFollower(req.Trace)
 		}
-		return m.join(p.Name, size, req.Trace)
+		return tp.Viewers().Join(size, req.Trace, nudge)
 	}
-	serve := func(tp Terminal, v *Viewer) (any, error) {
-		if p.Follow {
-			return m.serveFollower(ctx, req, b, rec, tp, v)
-		}
-		return m.serveViewer(ctx, req, b, rec, tp, v)
+	joinNamed := func() (Terminal, *Viewer) {
+		return m.joinWith(p.Name, func(tp Terminal, e *entry) (*Viewer, bool) {
+			// A terminal session replays its ring; only a headless harness's terminal needs the tool to redraw.
+			return joinTerm(tp, !isTerminalSession(e.rec))
+		})
 	}
 	for {
 		changed := rec.Changed()
@@ -119,7 +120,7 @@ func (m *Manager) attach(ctx context.Context, req serve.Request, b *serve.Bytes)
 		case isTerminalSession(rec):
 			if st.State == StateRunning || st.State == NeedsYou {
 				if tp, v := joinNamed(); v != nil {
-					return serve(tp, v)
+					return m.serveViewer(ctx, req, b, rec, tp, v)
 				}
 			}
 		default:
@@ -130,18 +131,14 @@ func (m *Manager) attach(ctx context.Context, req serve.Request, b *serve.Bytes)
 					return nil, err
 				}
 				if switched {
-					if p.Follow {
-						if v, ok := tp.Viewers().JoinFollower(req.Trace); ok {
-							return m.serveFollower(ctx, req, b, rec, tp, v)
-						}
-					} else if v, ok := tp.Viewers().Join(size, req.Trace, false); ok {
+					if v, ok := joinTerm(tp, false); ok {
 						return m.serveViewer(ctx, req, b, rec, tp, v)
 					}
 					continue
 				}
 			case Attached:
 				if tp, v := joinNamed(); v != nil {
-					return serve(tp, v)
+					return m.serveViewer(ctx, req, b, rec, tp, v)
 				}
 			}
 		}
@@ -246,6 +243,7 @@ func (m *Manager) toTerminal(ctx context.Context, name string, spec TerminalSpec
 	if err := e.run.Release(ctx); err != nil {
 		return nil, false, failed(err)
 	}
+	e.termCursor = terminalLogCursor(e.rec, a)
 	tp, err := m.runner.StartTerminal(ctx, e.rec, a, spec, append(slices.Clone(e.secrets), e.configSecrets...))
 	if err != nil {
 		m.log(name, "session.attach", "error", "session "+name+" terminal did not start", trace, err)
@@ -269,6 +267,47 @@ func (m *Manager) toTerminal(ctx context.Context, name string, spec TerminalSpec
 	}
 	go m.exitWatch(e.rec, tp, trace)
 	return tp, true, nil
+}
+
+// terminalLogCursor is the last step the tool's own log holds before its terminal starts: those steps came
+// through the headless harness and are in out.jsonl already. -1 when there is no log yet.
+func terminalLogCursor(rec *Record, a adapter.Adapter) int {
+	tl, ok := a.(adapter.TerminalLogger)
+	if !ok {
+		return -1
+	}
+	b, err := os.ReadFile(tl.TerminalLog(os.Environ(), rec.Meta().Conversation))
+	if err != nil {
+		return -1
+	}
+	_, last := tl.TerminalLines(b, -1)
+	return last
+}
+
+// copyTerminalLog appends to out.jsonl the turns the tool's own log gained after step after. The
+// terminal has stopped, so the log is complete.
+func copyTerminalLog(rec *Record, a adapter.Adapter, after int) error {
+	tl, ok := a.(adapter.TerminalLogger)
+	if !ok {
+		return nil
+	}
+	path := tl.TerminalLog(os.Environ(), rec.Meta().Conversation)
+	if path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	lines, _ := tl.TerminalLines(b, after)
+	for _, l := range lines {
+		if err := rec.AppendOut(l); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // restartHeadless starts the harness again on the conversation. When it cannot, the session is
@@ -310,15 +349,17 @@ func (m *Manager) restartHeadless(ctx context.Context, e *entry, a adapter.Adapt
 // noConversationWait bounds how long a start after an untouched terminal watches for the tool's refusal.
 const noConversationWait = 5 * time.Second
 
-// beginAfterTerminal starts the headless harness after a terminal. A terminal where nothing was
-// typed leaves no conversation, and the node cannot know the tool holds none, so a resume the
+// beginAfterTerminal starts the headless harness after a terminal. A terminal where no viewer
+// submitted a line leaves no conversation, and the node cannot know the tool holds none, so a resume the
 // tool refuses with "No conversation found" is started again with the new-session flag. Only a
-// session that received no message and had no input can be in that case; any other pays no wait.
+// session that received no message and had no line submitted can be in that case; any other pays no wait.
+// A tool whose conversation file the node can read has its start flag chosen at launch instead, and pays no wait.
 // watch reports that finishAfterTerminal must run; before is the error log size to read from.
 func (m *Manager) beginAfterTerminal(ctx context.Context, rec *Record, a adapter.Adapter, secrets []Secret, untouched bool) (run Running, before int64, watch bool, err error) {
 	st := rec.Status()
 	resume := rec.resumable()
-	if !resume || !untouched || st.Received > 0 || a.Caps().ReportsConversation {
+	_, keeper := a.(adapter.ConversationKeeper)
+	if !resume || !untouched || st.Received > 0 || a.Caps().ReportsConversation || keeper {
 		run, err = m.runner.Start(ctx, rec, a, resume, secrets)
 		return run, 0, false, err
 	}
@@ -359,14 +400,6 @@ func refusedNoConversation(path string, offset int64) bool {
 		return false
 	}
 	return strings.Contains(string(b[offset:]), "No conversation found")
-}
-
-// join adds a viewer to the running terminal of an attached session.
-func (m *Manager) join(name string, size term.Size, trace string) (Terminal, *Viewer) {
-	return m.joinWith(name, func(tp Terminal, e *entry) (*Viewer, bool) {
-		// A terminal session replays its ring; only a headless harness's terminal needs the tool to redraw.
-		return tp.Viewers().Join(size, trace, !isTerminalSession(e.rec))
-	})
 }
 
 // joinWith holds the Manager lock, so a join never meets a switch back or a stop half done.
@@ -429,14 +462,17 @@ const (
 	endTool   = "tool"
 )
 
+// serveViewer sends the initial attach frame and replay, pumps the stream until it ends, and maps how it ended.
 func (m *Manager) serveViewer(ctx context.Context, req serve.Request, b *serve.Bytes, rec *Record, tp Terminal, v *Viewer) (any, error) {
-	size := tp.Viewers().Size()
-	hello := AttachControl{Kind: controlAttached, SessionID: rec.Meta().SessionID, Cols: int(size.Cols), Rows: int(size.Rows)}
-	return m.serveStream(ctx, req, b, rec, tp, v, hello, "attach stream", "run: op attach local/"+rec.Name(), func() string { return pump(b, tp, v) })
-}
-
-// serveStream sends hello and the replay, runs pump until the stream ends, and maps how it ended.
-func (m *Manager) serveStream(ctx context.Context, req serve.Request, b *serve.Bytes, rec *Record, tp Terminal, v *Viewer, hello any, noun, slowHint string, pump func() string) (any, error) {
+	var hello any
+	noun, slowHint := "attach stream", "run: op attach local/"+rec.Name()
+	if v.follow {
+		hello = map[string]any{"kind": controlAttached, "cols": v.joinSize.Cols, "rows": v.joinSize.Rows, "input": false}
+		noun, slowHint = "terminal stream", "reopen the pane"
+	} else {
+		size := tp.Viewers().Size()
+		hello = AttachControl{Kind: controlAttached, SessionID: rec.Meta().SessionID, Cols: int(size.Cols), Rows: int(size.Rows)}
+	}
 	views := tp.Viewers()
 	if err := b.Control(hello); err != nil {
 		views.Leave(v, reasonDrop)
@@ -448,7 +484,7 @@ func (m *Manager) serveStream(ctx context.Context, req serve.Request, b *serve.B
 			return nil, err
 		}
 	}
-	switch pump() {
+	switch m.pumpViewer(b, rec, tp, v, req.Trace) {
 	case endDetach:
 		return m.detach(ctx, rec, tp, v, req.Trace)
 	case endLeft:
@@ -484,9 +520,11 @@ func stillAttached(rec *Record) AttachResult {
 	return AttachResult{Name: rec.Name(), State: Attached, Reason: reasonDetach, HeldIDs: []string{}, Terminal: isTerminalSession(rec)}
 }
 
-// pump moves screen bytes out and keystrokes in until the viewer's stream ends, it is dropped, or the terminal ends.
-func pump(b *serve.Bytes, tp Terminal, v *Viewer) string {
+// pumpViewer moves screen bytes (and follower size notices) out and viewer frames in until the stream ends,
+// the viewer is dropped, or the terminal ends. Keys a follower sends while its input is off are dropped, with one warning per stream.
+func (m *Manager) pumpViewer(b *serve.Bytes, rec *Record, tp Terminal, v *Viewer, trace string) string {
 	pty := tp.Pty()
+	warned := false
 	for {
 		select {
 		case chunk, open := <-v.out:
@@ -497,6 +535,10 @@ func pump(b *serve.Bytes, tp Terminal, v *Viewer) string {
 			if b.Data(chunk) != nil {
 				return endWrite
 			}
+		case size := <-v.sizes:
+			if b.Control(map[string]any{"kind": controlSize, "cols": size.Cols, "rows": size.Rows}) != nil {
+				return endWrite
+			}
 		case <-v.dropped:
 			return endSlow
 		case f, ok := <-b.Recv():
@@ -505,18 +547,43 @@ func pump(b *serve.Bytes, tp Terminal, v *Viewer) string {
 			}
 			switch f.Type {
 			case protocol.TypeData:
-				tp.Viewers().typed.Store(true)
-				_, _ = pty.Write(f.Data)
+				if v.input.Load() {
+					if bytes.IndexByte(f.Data, '\r') >= 0 {
+						tp.Viewers().typed.Store(true)
+					}
+					_, _ = pty.Write(f.Data)
+				} else if v.follow && !warned {
+					warned = true
+					m.log(rec.Name(), "session.follow", "warn", fmt.Sprintf("keys from a follower of %s were dropped: its input is off", rec.Name()), trace, nil)
+				}
 			case protocol.TypeControl:
 				var c AttachControl
 				if json.Unmarshal(f.Control, &c) != nil {
 					continue
 				}
-				switch {
-				case c.Kind == controlDetach:
+				switch c.Kind {
+				case controlDetach:
 					return endDetach
-				case c.Kind == controlResize && c.Cols > 0 && c.Cols <= maxTermDim && c.Rows > 0 && c.Rows <= maxTermDim:
-					tp.Viewers().Resize(v, term.Size{Cols: uint16(c.Cols), Rows: uint16(c.Rows)})
+				case controlTake, controlRelease:
+					if v.follow {
+						tp.Viewers().SetInput(v, c.Kind == controlTake)
+						if b.Control(map[string]any{"kind": controlInput, "on": c.Kind == controlTake}) != nil {
+							return endWrite
+						}
+					}
+				case controlResize:
+					if c.Cols > 0 && c.Cols <= maxTermDim && c.Rows > 0 && c.Rows <= maxTermDim {
+						sz := term.Size{Cols: uint16(c.Cols), Rows: uint16(c.Rows)}
+						if v.follow {
+							tp.Viewers().SizeFollower(v, sz)
+						} else {
+							tp.Viewers().Resize(v, sz)
+						}
+					}
+				case controlUnsize:
+					if v.follow {
+						tp.Viewers().UnsizeFollower(v)
+					}
 				}
 			}
 		case <-tp.Exited():
@@ -578,6 +645,9 @@ func (m *Manager) toHeadless(ctx context.Context, rec *Record, tp Terminal, reas
 		if err := adoptTerminalConversation(rec, a, *st.StartedAt); err != nil {
 			m.log(name, "session.attach", "error", "cannot record the conversation the terminal of "+name+" made", trace, err)
 		}
+	}
+	if err := copyTerminalLog(rec, a, e.termCursor); err != nil {
+		m.log(name, "session.attach", "error", "cannot copy the turns the terminal of "+name+" logged", trace, err)
 	}
 	if err := m.restartHeadless(ctx, e, a, !tp.Viewers().Typed(), true); err != nil {
 		return nil, err

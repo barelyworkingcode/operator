@@ -20,16 +20,12 @@ func TestKillOK(t *testing.T) {
 	f := fx.Load(t)
 	op1 := f.Node(0)
 	name := op1.Session(t)
-	r := op1.Op(t, "kill", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("kill: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Trash         string `json:"trash"`
 		WorkerRemoved string `json:"worker_removed"`
 		WorkerKept    any    `json:"worker_kept"`
 	}
-	r.JSON(t, &doc)
+	op1.MustOpJSON(t, &doc, "kill", name, "--json")
 	trash := filepath.Join(op1.Home, ".op", "trash")
 	if rel, err := filepath.Rel(trash, doc.Trash); err != nil || rel == "." || filepath.IsLocal(rel) == false {
 		t.Fatalf("trash %q is not under %s", doc.Trash, trash)
@@ -57,11 +53,7 @@ func TestKillOK(t *testing.T) {
 	net := fx.LoopNet(t.TempDir())
 	root, worker := f.StartNode(t, "root", net), f.StartNode(t, "pkw", net)
 	realDocker, _ := exec.LookPath("docker")
-	shim := t.TempDir()
-	_ = os.WriteFile(filepath.Join(shim, "docker"), []byte("#!/bin/sh\ncase \"$*\" in *\"op node pipe\"*) ;; *) exec '"+realDocker+"' \"$@\";; esac\nwhile IFS= read -r l; do\n"+
-		"  id=$(printf '%s' \"$l\" | sed 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/')\n"+
-		"  case \"$l\" in *'\"method\":\"hello\"'*) printf '{\"id\":\"%s\",\"type\":\"response\",\"result\":{\"proto\":9,\"min_proto\":1,\"op_version\":\"v0.0.0\",\"commit\":\"0\",\"boot\":\"0f3a9c2e51b7d8a4\",\"os\":\"linux\",\"arch\":\"amd64\",\"path\":\"/usr/local/bin/op\",\"name\":\"\",\"caller\":{\"carrier\":\"pipe\",\"role\":\"operator\"}}}\\n' \"$id\";;\n"+
-		"  *) printf '{\"id\":\"%s\",\"type\":\"response\",\"result\":{\"checked\":true}}\\n' \"$id\";; esac\ndone\n"), 0o755)
+	shim := fx.PipeShim(t, "", fx.PipeDefault(`{"checked":true}`))
 	peer := f.StartNode(t, "peer", net, fx.Env("PATH", shim+":"+os.Getenv("PATH")))
 	peerID, _ := os.ReadFile(filepath.Join(peer.Home, ".op", "authz", "node.id"))
 	exec.Command(realDocker, "create", "--name", worker.Name, "--label", "com.barelyworkingcode.op.node-id="+strings.TrimSpace(string(peerID)), "--label", "com.barelyworkingcode.op.project=p", "op-worker:test", "/usr/local/bin/op", "node", "up", "--foreground").Run()
@@ -71,20 +63,14 @@ func TestKillOK(t *testing.T) {
 	pwPath = filepath.Join(root.Home, ".op", "peer-workers.json")
 	_ = os.WriteFile(pwPath, []byte(`{"`+worker.Name+`":{"host":"`+worker.Name+`","node":"`+peer.Name+`","name":"`+worker.Name+`","runtime":"docker"}}`), 0o600)
 	s1, s2 := worker.Session(t), worker.Session(t)
-	if r1 := root.Op(t, "kill", worker.Name+"/"+s1, "--json"); r1.Exit != 0 {
-		t.Fatalf("non-last peer kill: exit %d: %s%s", r1.Exit, r1.Stdout, r1.Stderr)
-	} else if r1.JSON(t, &doc); doc.WorkerRemoved != "" || doc.WorkerKept != nil {
+	if r1 := root.MustOpJSON(t, &doc, "kill", worker.Name+"/"+s1, "--json"); doc.WorkerRemoved != "" || doc.WorkerKept != nil {
 		t.Fatalf("non-last peer kill retired/kept early: %s", r1.Stdout)
 	}
 	if pw, err := os.ReadFile(pwPath); err != nil || !strings.Contains(string(pw), worker.Name) {
 		t.Fatalf("non-last peer kill dropped peer-workers.json (err=%v): %s", err, pw)
 	}
-	if sh := peer.Op(t, "container", "show", worker.Name); sh.Exit != 0 {
-		t.Fatalf("non-last peer kill dropped peer host row: exit %d: %s%s", sh.Exit, sh.Stdout, sh.Stderr)
-	}
-	if r2 := root.Op(t, "kill", worker.Name+"/"+s2, "--json"); r2.Exit != 0 {
-		t.Fatalf("last peer kill: exit %d: %s%s", r2.Exit, r2.Stdout, r2.Stderr)
-	} else if r2.JSON(t, &doc); doc.WorkerRemoved != worker.Name {
+	peer.MustOp(t, "container", "show", worker.Name)
+	if r2 := root.MustOpJSON(t, &doc, "kill", worker.Name+"/"+s2, "--json"); doc.WorkerRemoved != worker.Name {
 		t.Fatalf("last peer kill worker_removed=%q, want %q: %s", doc.WorkerRemoved, worker.Name, r2.Stdout)
 	}
 	if sh := peer.Op(t, "container", "show", worker.Name); sh.Exit != 3 {
@@ -93,7 +79,7 @@ func TestKillOK(t *testing.T) {
 	var ls struct {
 		Hosts []struct{ Name, Kind string } `json:"hosts"`
 	}
-	peer.Op(t, "node", "ls", "--json").JSON(t, &ls)
+	peer.MustOpJSON(t, &ls, "node", "ls", "--json")
 	if slices.Contains(ls.Hosts, struct{ Name, Kind string }{worker.Name, "container"}) {
 		t.Fatalf("peer node ls still lists container host %s", worker.Name)
 	}

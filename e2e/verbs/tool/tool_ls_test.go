@@ -18,9 +18,9 @@ func TestToolLsOK(t *testing.T) {
 	if _, ok := tools(t, op1)["claude"]; !ok {
 		t.Fatal("tool ls local does not list claude")
 	}
-	r := op1.Op(t, "tool", "ls", "local")
-	if r.Exit != 0 || !strings.Contains(r.Stdout, "claude") {
-		t.Fatalf("text tool ls: exit %d", r.Exit)
+	r := op1.MustOp(t, "tool", "ls", "local")
+	if !strings.Contains(r.Stdout, "claude") {
+		t.Fatalf("text tool ls lacks claude: %s", r.Stdout)
 	}
 	// Criterion 4.2: shell is listed as a built in terminal tool, in text and in JSON.
 	if sh := tools(t, op1)["shell"]; sh.Adapter != "terminal" || !sh.Builtin {
@@ -30,20 +30,13 @@ func TestToolLsOK(t *testing.T) {
 		t.Fatalf("text tool ls has no built in shell row: %s", r.Stdout)
 	}
 	cx := fx.Name(t, "tlscx")
-	if r := op1.Op(t, "tool", "add", "local", cx, "--adapter", "codex", "--path", fx.Load(t).Standin); r.Exit != 0 {
-		t.Fatalf("tool add codex: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", cx) })
+	op1.AddTool(t, "local", cx, "--adapter", "codex", "--path", fx.Load(t).Standin)
 	ag := fx.Name(t, "tlsag")
-	if r := op1.Op(t, "tool", "add", "local", ag, "--adapter", "agy", "--path", fx.Load(t).Standin); r.Exit != 0 {
-		t.Fatalf("tool add agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", ag) })
+	op1.AddTool(t, "local", ag, "--adapter", "agy", "--path", fx.Load(t).Standin)
 	var doc struct {
 		Tools []map[string]json.RawMessage `json:"tools"`
 	}
-	lj := op1.Op(t, "tool", "ls", "local", "--json")
-	lj.JSON(t, &doc)
+	op1.MustOpJSON(t, &doc, "tool", "ls", "local", "--json")
 	for _, x := range doc.Tools {
 		var name string
 		json.Unmarshal(x["name"], &name)
@@ -77,11 +70,11 @@ func TestToolLsOK(t *testing.T) {
 	// Criteria 1.2 and 1.6: a configuration shows (default) in the listing, and no host means local.
 	pi := addPi(t, op1, "tls")
 	addConfigs(t, op1, pi, "ubuntu", "anthropic")
-	r = op1.Op(t, "tool", "ls", "local")
-	if r.Exit != 0 || !strings.Contains(r.Stdout, "ubuntu (default)") || strings.Contains(r.Stdout, "anthropic (default)") {
-		t.Fatalf("tool ls local: exit %d, no ubuntu (default): %s", r.Exit, r.Stdout)
+	r = op1.MustOp(t, "tool", "ls", "local")
+	if !strings.Contains(r.Stdout, "ubuntu (default)") || strings.Contains(r.Stdout, "anthropic (default)") {
+		t.Fatalf("tool ls local: no ubuntu (default): %s", r.Stdout)
 	}
-	if bare := op1.Op(t, "tool", "ls"); bare.Exit != 0 || bare.Stdout != r.Stdout {
-		t.Fatalf("tool ls with no host: exit %d, differs from tool ls local:\n%s\n%s", bare.Exit, bare.Stdout, r.Stdout)
+	if bare := op1.MustOp(t, "tool", "ls"); bare.Stdout != r.Stdout {
+		t.Fatalf("tool ls with no host differs from tool ls local:\n%s\n%s", bare.Stdout, r.Stdout)
 	}
 }

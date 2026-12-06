@@ -2,10 +2,15 @@ package page
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,16 +96,18 @@ type relay struct {
 	following bool // a nodes follow is open on this socket
 
 	ownerVerified bool
+	device        string // the paired app whose key opened this socket; empty for a browser
 }
 
 type termStream struct {
-	s     *client.ByteStream
-	node  string
-	trace string
+	s         *client.ByteStream
+	node      string
+	trace     string
+	challenge string // what a device socket's next take signs; every take spends it
 }
 
-func newRelay(svc *Service, ws *wsConn, ctx context.Context, ownerVerified bool) *relay {
-	return &relay{svc: svc, ws: ws, ctx: ctx, ownerVerified: ownerVerified, slot: make(chan struct{}, maxInFlight), conns: map[string]*client.Conn{}, terms: map[string]*termStream{}}
+func newRelay(svc *Service, ws *wsConn, ctx context.Context, ownerVerified bool, device string) *relay {
+	return &relay{svc: svc, ws: ws, ctx: ctx, ownerVerified: ownerVerified, device: device, slot: make(chan struct{}, maxInFlight), conns: map[string]*client.Conn{}, terms: map[string]*termStream{}}
 }
 
 func (r *relay) reply(a answer) {
@@ -113,6 +120,17 @@ func (r *relay) reply(a answer) {
 
 func (r *relay) fail(id json.RawMessage, code, msg, hint string) {
 	r.reply(answer{ID: id, Error: &wireError{Code: code, Message: msg, Hint: hint}})
+}
+
+func (r *relay) failWire(id json.RawMessage, err *wireError) {
+	r.fail(id, err.Code, err.Message, err.Hint)
+}
+
+func validTrace(trace string) string {
+	if !traceRe.MatchString(trace) {
+		return telemetry.NewTrace()
+	}
+	return trace
 }
 
 func (r *relay) handle(msg []byte) {
@@ -155,7 +173,7 @@ func (r *relay) run(req request) {
 	if req.Method == "usage" {
 		follow, perr := nodesFollow(req.Params)
 		if perr != nil {
-			r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
+			r.failWire(req.ID, perr)
 			return
 		}
 		r.usage(req, follow)
@@ -165,7 +183,7 @@ func (r *relay) run(req request) {
 		follow, perr := nodesFollow(req.Params)
 		switch {
 		case perr != nil:
-			r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
+			r.failWire(req.ID, perr)
 		case follow:
 			r.followNodes(req)
 		default:
@@ -177,10 +195,7 @@ func (r *relay) run(req request) {
 	if node == "" {
 		node = hosts.Local
 	}
-	trace := req.Trace
-	if !traceRe.MatchString(trace) {
-		trace = telemetry.NewTrace()
-	}
+	trace := validTrace(req.Trace)
 	if (req.Method == "topic.done" || req.Method == "topic.reopen") && node != hosts.Local {
 		r.fail(req.ID, protocol.CodeForbidden, "the page closes and reopens only this node's topics", "run op "+strings.Replace(req.Method, "topic.", "topic ", 1)+" <id> on that node")
 		return
@@ -194,7 +209,7 @@ func (r *relay) run(req request) {
 	if check, ok := frameChecks[req.Method]; ok {
 		var perr *wireError
 		if frame, perr = check(req.Params); perr != nil {
-			r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
+			r.failWire(req.ID, perr)
 			return
 		}
 		if req.Method == "project.put" {
@@ -205,7 +220,7 @@ func (r *relay) run(req request) {
 		}
 		if req.Method == "start" {
 			if perr := r.startHostCheck(node, frame); perr != nil {
-				r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
+				r.failWire(req.ID, perr)
 				return
 			}
 		}
@@ -214,7 +229,7 @@ func (r *relay) run(req request) {
 			if node == hosts.Local {
 				req.Method = "project.start"
 			} else if method, peerFrame, perr := r.peerProjectStart(node, name); perr != nil {
-				r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
+				r.failWire(req.ID, perr)
 				return
 			} else {
 				req.Method, frame = method, peerFrame
@@ -251,28 +266,22 @@ func (r *relay) run(req request) {
 			peerMode, werr := r.peerWorkerMode(peer, node)
 			if werr != nil {
 				r.logAction(req.Method, node, trace, projectName, frame, errors.New(werr.Message))
-				r.fail(req.ID, werr.Code, werr.Message, werr.Hint)
+				r.failWire(req.ID, werr)
 				return
 			}
 			skipHostSecrets = peerMode.Contained()
 		}
 		if skipHostSecrets {
-			if source, hasSecrets := r.svc.source.(LaunchSecrets); hasSecrets {
-				key, ok, err := source.WorkerJoinKey(r.ctx)
-				if err != nil {
-					r.logAction(req.Method, node, trace, projectName, frame, err)
-					r.fail(req.ID, protocol.CodeFailed, "could not get a tailnet key for the worker on "+node, "run on this machine: op setup")
-					return
-				}
-				if ok {
-					frame["tailnet_key"] = key
-				}
+			if werr, err := r.attachWorkerJoinKey(node, frame); werr != nil {
+				r.logAction(req.Method, node, trace, projectName, frame, err)
+				r.failWire(req.ID, werr)
+				return
 			}
 		} else {
 			var launchErr *wireError
 			secrets, launchErr = r.launchSecrets(req.Method, node)
 			if launchErr != nil {
-				r.fail(req.ID, launchErr.Code, launchErr.Message, launchErr.Hint)
+				r.failWire(req.ID, launchErr)
 				return
 			}
 		}
@@ -284,64 +293,37 @@ func (r *relay) run(req request) {
 		return
 	}
 	switch req.Method {
-	case "kill":
-		// the page deletes a session and nothing more: no worktree removal
-		var k struct {
-			Name string `json:"name"`
-		}
-		_ = json.Unmarshal(req.Params, &k)
-		params = map[string]string{"name": k.Name}
 	case "start", "project.start", "project.put", "topic.new":
 		params = frame
 	case "tools", "project.ls", "refusals", "asks", "topic.ls", "goal.ls", "service.list":
 		params = map[string]any{}
-	case "send":
-		// The relay rebuilds the send from its known fields, so no key the browser spells ("Signed" included)
-		// reaches the node; only the relay says a send is passkey-signed, and only for this node.
-		var p session.SendParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			r.fail(req.ID, protocol.CodeBadParams, "send params must be an object of name, text, images, re and topic", "")
-			return
-		}
-		p.Signed = r.ownerVerified && node == hosts.Local
-		params = p
-	case "stop":
-		// The relay rebuilds stop, so a browser-sent owner_stop never reaches the node; only the relay says the
-		// owner is signed in, and only for this node.
-		var p session.StopParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			r.fail(req.ID, protocol.CodeBadParams, "stop params must be an object of name", "")
-			return
-		}
-		params = session.StopParams{Name: p.Name, OwnerStop: r.ownerVerified && node == hosts.Local}
-	case "slash":
-		var p session.SlashParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			r.fail(req.ID, protocol.CodeBadParams, "slash params must be an object of name, command, args and list", "")
-			return
-		}
-		p.OwnerStop = r.ownerVerified && node == hosts.Local
-		params = p
 	case "resume":
 		if perr := r.resumeHostCheck(conn, node, resumeName); perr != nil {
-			r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
+			r.failWire(req.ID, perr)
 			return
 		}
 		params = session.ResumeParams{Name: resumeName, Secrets: secrets}
-	case "topic.done", "topic.reopen":
-		var t struct {
-			ID string `json:"id"`
-		}
-		_ = json.Unmarshal(req.Params, &t)
-		params = map[string]string{"id": t.ID}
 	}
-	if build, ok := paramBuilders[req.Method]; ok && params != nil {
+	if build, ok := paramBuilders[req.Method]; ok && (params != nil || alwaysBuildParams[req.Method]) {
 		built, perr := build(req.Params)
 		if perr != nil {
-			r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
+			r.failWire(req.ID, perr)
 			return
 		}
 		params = built
+	}
+	localOwner := r.ownerVerified && node == hosts.Local
+	switch p := params.(type) {
+	case session.SendParams:
+		// Only the relay says a send is passkey-signed, and only for this node.
+		p.Signed = localOwner
+		params = p
+	case session.StopParams:
+		// Only the relay says the owner is signed in, and only for this node.
+		params = session.StopParams{Name: p.Name, OwnerStop: localOwner}
+	case session.SlashParams:
+		p.OwnerStop = localOwner
+		params = p
 	}
 	if len(secrets) > 0 && req.Method == "start" {
 		outbound := map[string]any{}
@@ -363,48 +345,80 @@ func (r *relay) run(req request) {
 		r.runTerminal(req, conn, node, trace, params)
 		return
 	}
-	var res json.RawMessage
-	if req.Method == "events" || req.Method == "changes" {
-		onEvent := func(raw json.RawMessage) error {
-			r.reply(answer{ID: req.ID, Event: append(json.RawMessage(nil), raw...)})
-			return nil
-		}
-		err = conn.Stream(r.ctx, req.Method, params, onEvent, &res)
-		if errors.Is(err, client.ErrStreamEnded) {
-			err = nil
-		}
-	} else {
-		err = conn.CallTrace(r.ctx, trace, req.Method, params, &res)
-	}
+	res, err := r.callOrStream(conn, req.ID, trace, req.Method, params, req.Method == "events" || req.Method == "changes")
 	r.logAction(req.Method, node, trace, projectName, frame, err)
 	if r.ctx.Err() != nil {
 		return
 	}
-	var perr *protocol.Error
-	switch {
-	case errors.As(err, &perr):
-		msg, hint := perr.Message, perr.Hint
-		if !textSafeCodes[perr.Code] && req.Method != "project.put" {
-			if projectName != "" {
+	if err != nil {
+		r.failCall(req.ID, node, conn, err, "node "+node, func(perr *protocol.Error) (string, string) {
+			msg, hint := perr.Message, perr.Hint
+			if !textSafeCodes[perr.Code] && req.Method != "project.put" && projectName != "" {
 				msg, hint = projectStartRefusal(perr, projectName)
 			}
-		}
-		if req.Method == "resume" && secretCodes[perr.Code] {
-			msg, hint = resumeRefusal(req.Params)
-		}
-		r.fail(req.ID, perr.Code, msg, hint)
-	case err != nil:
-		r.drop(node, conn)
-		r.fail(req.ID, protocol.CodeFailed, fmt.Sprintf("node %s: %v", node, err), "")
-	default:
-		if req.Method == "project.ls" {
-			res = pageProjects(res, conn.Hello.Name, r.svc.chiefRepoSlug())
-		}
-		if len(res) == 0 {
-			res = json.RawMessage("null")
-		}
-		r.reply(answer{ID: req.ID, Result: res})
+			if req.Method == "resume" && secretCodes[perr.Code] {
+				msg, hint = resumeRefusal(req.Params)
+			}
+			return msg, hint
+		})
+		return
 	}
+	if req.Method == "project.ls" {
+		res = pageProjects(res, conn.Hello.Name, r.svc.chiefRepoSlug())
+	}
+	if len(res) == 0 {
+		res = json.RawMessage("null")
+	}
+	r.reply(answer{ID: req.ID, Result: res})
+}
+
+func (r *relay) attachWorkerJoinKey(node string, frame map[string]any) (*wireError, error) {
+	source, ok := r.svc.source.(LaunchSecrets)
+	if !ok {
+		return nil, nil
+	}
+	key, hasKey, err := source.WorkerJoinKey(r.ctx)
+	if err != nil {
+		return &wireError{Code: protocol.CodeFailed, Message: "could not get a tailnet key for the worker on " + node, Hint: "run on this machine: op setup"}, err
+	}
+	if hasKey {
+		frame["tailnet_key"] = key
+	}
+	return nil, nil
+}
+
+func (r *relay) callOrStream(conn *client.Conn, reqID json.RawMessage, trace, method string, params any, stream bool) (json.RawMessage, error) {
+	var res json.RawMessage
+	if stream {
+		onEvent := func(raw json.RawMessage) error {
+			r.reply(answer{ID: reqID, Event: append(json.RawMessage(nil), raw...)})
+			return nil
+		}
+		err := conn.Stream(r.ctx, method, params, onEvent, &res)
+		if errors.Is(err, client.ErrStreamEnded) {
+			err = nil
+		}
+		return res, err
+	}
+	err := conn.CallTrace(r.ctx, trace, method, params, &res)
+	return res, err
+}
+
+func (r *relay) failCall(reqID json.RawMessage, node string, conn *client.Conn, err error, transportPrefix string, rewrite func(*protocol.Error) (string, string)) {
+	if r.ctx.Err() != nil {
+		return
+	}
+	var perr *protocol.Error
+	if errors.As(err, &perr) {
+		msg, hint := perr.Message, perr.Hint
+		if rewrite != nil {
+			msg, hint = rewrite(perr)
+		}
+		r.fail(reqID, perr.Code, msg, hint)
+		return
+	}
+	r.drop(node, conn)
+	r.fail(reqID, protocol.CodeFailed, fmt.Sprintf("%s: %v", transportPrefix, err), "")
 }
 
 // startHostCheck applies the allowed-hosts list to a page start: a project card by its name; a folder, unless
@@ -556,14 +570,8 @@ func (r *relay) peerProjectStart(node, name string) (string, map[string]any, *wi
 			}
 			frame["secrets"] = secrets
 		}
-		if hasSecrets {
-			key, ok, err := source.WorkerJoinKey(r.ctx)
-			if err != nil {
-				return "", nil, &wireError{Code: protocol.CodeFailed, Message: "could not get a tailnet key for the worker on " + node, Hint: "run on this machine: op setup"}
-			}
-			if ok {
-				frame["tailnet_key"] = key
-			}
+		if werr, _ := r.attachWorkerJoinKey(node, frame); werr != nil {
+			return "", nil, werr
 		}
 		return "start", frame, nil
 	}
@@ -705,34 +713,14 @@ func (r *relay) usage(req request, follow bool) {
 		r.fail(req.ID, protocol.CodeFailed, fmt.Sprintf("reach node %s: %v", hosts.Local, err), "")
 		return
 	}
-	params := map[string]bool{"follow": follow}
-	var res json.RawMessage
-	if follow {
-		onEvent := func(raw json.RawMessage) error {
-			r.reply(answer{ID: req.ID, Event: append(json.RawMessage(nil), raw...)})
-			return nil
-		}
-		err = conn.Stream(r.ctx, "usage", params, onEvent, &res)
-		if errors.Is(err, client.ErrStreamEnded) {
-			err = nil
-		}
-		if err == nil || r.ctx.Err() != nil {
-			return
-		}
-	} else if err = conn.CallTrace(r.ctx, telemetry.NewTrace(), "usage", params, &res); err == nil {
+	res, err := r.callOrStream(conn, req.ID, telemetry.NewTrace(), "usage", map[string]bool{"follow": follow}, follow)
+	if err != nil {
+		r.failCall(req.ID, hosts.Local, conn, err, "read the usage", nil)
+		return
+	}
+	if !follow && r.ctx.Err() == nil {
 		r.reply(answer{ID: req.ID, Result: res})
-		return
 	}
-	if r.ctx.Err() != nil {
-		return
-	}
-	var perr *protocol.Error
-	if errors.As(err, &perr) {
-		r.fail(req.ID, perr.Code, perr.Message, perr.Hint)
-		return
-	}
-	r.drop(hosts.Local, conn)
-	r.fail(req.ID, protocol.CodeFailed, fmt.Sprintf("read the usage: %v", err), "")
 }
 
 func (r *relay) listNodes(req request) {
@@ -890,6 +878,9 @@ func (r *relay) terminalFrame(req request) {
 			_ = t.s.Control(map[string]string{"kind": "unsize"})
 			return
 		}
+		if c.Kind == "take" && r.device != "" && !r.takeProved(req, t) {
+			return
+		}
 		if c.Kind != "detach" {
 			r.svc.logTerminalKey(c.Kind, t.node, t.trace)
 		}
@@ -897,6 +888,49 @@ func (r *relay) terminalFrame(req request) {
 	case protocol.TypeEnd:
 		_ = t.s.End()
 	}
+}
+
+// newTakeChallenge gives a device socket's stream a fresh challenge and sends it; errMsg says why the last take failed.
+func (r *relay) newTakeChallenge(id json.RawMessage, t *termStream, errMsg string) {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	ch := base64.RawURLEncoding.EncodeToString(b)
+	r.mu.Lock()
+	t.challenge = ch
+	r.mu.Unlock()
+	ev := map[string]string{"kind": "take_challenge", "challenge": ch}
+	if errMsg != "" {
+		ev["error"] = errMsg
+	}
+	raw, _ := json.Marshal(ev)
+	r.reply(answer{ID: id, Event: raw})
+}
+
+// takeProved reports whether a device socket's take carries the device's approve-key signature over
+// "op-app-take/1\n<challenge>". Right or wrong, the take spends the challenge and a fresh one is sent.
+func (r *relay) takeProved(req request, t *termStream) bool {
+	var c struct {
+		Signature string `json:"signature"`
+	}
+	_ = json.Unmarshal(req.Control, &c)
+	r.mu.Lock()
+	ch := t.challenge
+	r.mu.Unlock()
+	var pub *ecdsa.PublicKey
+	if pairs := r.svc.appPairs(); pairs != nil {
+		pub = approveKey(pairs.AppApprovePub(r.device))
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(c.Signature)
+	msg := sha256.Sum256([]byte("op-app-take/1\n" + ch))
+	ok := err == nil && pub != nil && ch != "" && ecdsa.VerifyASN1(pub, msg[:], sig)
+	if !ok {
+		_ = r.svc.opts.Logger.Log(telemetry.Entry{Time: time.Now(), Level: "warn", Op: "page.terminal.take", Status: "refused", Trace: t.trace,
+			Msg: "page terminal take refused: app " + r.device + " on " + t.node + ": the signature does not verify"})
+		r.newTakeChallenge(req.ID, t, "the take signature does not verify")
+		return false
+	}
+	r.newTakeChallenge(req.ID, t, "")
+	return true
 }
 
 // resizeDims reads the columns and rows of a resize control. Both must be JSON integers from 1 to 65535 and the
@@ -932,9 +966,13 @@ func (r *relay) runTerminal(req request, conn *client.Conn, node, trace string, 
 		r.fail(req.ID, protocol.CodeFailed, fmt.Sprintf("node %s: %v", node, err), "")
 		return
 	}
+	t := &termStream{s: s, node: node, trace: trace}
 	r.mu.Lock()
-	r.terms[key] = &termStream{s: s, node: node, trace: trace}
+	r.terms[key] = t
 	r.mu.Unlock()
+	if r.device != "" {
+		r.newTakeChallenge(req.ID, t, "")
+	}
 	defer func() {
 		r.mu.Lock()
 		delete(r.terms, key)
@@ -1022,9 +1060,20 @@ func (r *relay) launchSecrets(method, node string) ([]session.Secret, *wireError
 	return secrets, nil
 }
 
+// alwaysBuildParams are methods whose paramBuilder runs even when req.Params is empty or null.
+var alwaysBuildParams = map[string]bool{
+	"kill": true, "send": true, "stop": true, "slash": true, "topic.done": true, "topic.reopen": true,
+}
+
 // paramBuilders rebuild a relayed frame from the node's own params type, so a key outside it never
 // reaches the node. A decode failure is the one the node would answer on the same input.
 var paramBuilders = map[string]func(json.RawMessage) (any, *wireError){
+	"send":           rebuild[session.SendParams]("send params must be an object of name, text, images, re and topic", ""),
+	"stop":           rebuild[session.StopParams]("stop params must be an object of name", ""),
+	"slash":          rebuild[session.SlashParams]("slash params must be an object of name, command, args and list", ""),
+	"kill":           rebuildLenient[nameOnlyParams](), // deletes a session and nothing more: no worktree removal
+	"topic.done":     rebuildLenient[idOnlyParams](),
+	"topic.reopen":   rebuildLenient[idOnlyParams](),
 	"answer":         rebuild[session.AnswerParams](`answer params are {"name", "id", "text", "dismiss"}`, ""),
 	"cancel":         rebuild[session.CancelParams](`cancel params are {"name", "wait"}`, ""),
 	"clear":          rebuild[session.ClearParams](`clear params are {"name"}`, ""),
@@ -1034,7 +1083,7 @@ var paramBuilders = map[string]func(json.RawMessage) (any, *wireError){
 	"transcript":     rebuild[session.TranscriptParams](`transcript params are {"name", "after", "before", "limit", "call", "raw", "fold_subagents", "parent"}`, ""),
 	"topic.log":      rebuild[session.TopicLogParams](`topic.log params are {"id", "after", "limit"}`, ""),
 	"events":         rebuild[protocol.EventsParams](`events params are {"since", "follow"}`, ""),
-	"ps":             psParams,
+	"ps":             rebuildLenient[session.PsParams](), // the node ignores a params decode error for ps
 	"changes":        changesParams,
 	"service.submit": rebuild[service.SubmitParams](`service.submit params are {"interface", "type", "size", "out", "params", "data"}`, ""),
 	"service.put":    rebuild[service.PutParams](`service.put params are {"job", "offset", "data"}`, ""),
@@ -1043,17 +1092,26 @@ var paramBuilders = map[string]func(json.RawMessage) (any, *wireError){
 	"approve":        rebuild[approveParams](`approve params are {"id":"a-…","kind":"yes"|"no"}`, "run: op owner approve"),
 }
 
+type nameOnlyParams struct {
+	Name string `json:"name"`
+}
+
+type idOnlyParams struct {
+	ID string `json:"id"`
+}
+
 // approveParams is the shape the node's approve handler reads.
 type approveParams struct {
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
 }
 
-// psParams never fails: the node ignores a params decode error for ps.
-func psParams(raw json.RawMessage) (any, *wireError) {
-	var p session.PsParams
-	_ = json.Unmarshal(raw, &p)
-	return p, nil
+func rebuildLenient[T any]() func(json.RawMessage) (any, *wireError) {
+	return func(raw json.RawMessage) (any, *wireError) {
+		var p T
+		_ = json.Unmarshal(raw, &p)
+		return p, nil
+	}
 }
 
 // changesParams passes an object and refuses anything else, as the node does; the node reads no key.
@@ -1096,60 +1154,63 @@ func projectStartRefusal(err *protocol.Error, name string) (string, string) {
 	return "could not start project " + name, "run on that machine: op project show " + name
 }
 
+func decodeAllowedKeys(raw json.RawMessage, shape string, unknown func(string) string, bad func(string) *wireError, allowed ...string) (map[string]json.RawMessage, *wireError) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil || m == nil {
+		return nil, bad(shape)
+	}
+	for k := range m {
+		if !slices.Contains(allowed, k) {
+			return nil, bad(unknown(k))
+		}
+	}
+	return m, nil
+}
+
 // startFrame checks a page start frame and builds the object sent to the node. A browser may name
 // a project, or a folder and a tool, nothing else; the node gets a fresh object, never the browser's.
 // A project start answers {"name"} for the relay to resolve.
 func startFrame(raw json.RawMessage) (map[string]any, *wireError) {
-	bad := func(msg string) (map[string]any, *wireError) {
-		return nil, &wireError{Code: protocol.CodeBadParams, Message: msg, Hint: "op start <node> <tool> --dir <dir> takes the rest"}
+	bad := func(msg string) *wireError {
+		return &wireError{Code: protocol.CodeBadParams, Message: msg, Hint: "op start <node> <tool> --dir <dir> takes the rest"}
 	}
-	notOne := func(k string) (map[string]any, *wireError) {
-		return bad(fmt.Sprintf("start from the page takes only project, or dir and tool.name and tool.config; %q is not one", k))
+	notOne := func(k string) string {
+		return fmt.Sprintf("start from the page takes only project, or dir and tool.name and tool.config; %q is not one", k)
 	}
 	const shape = `start params from the page are {"project"} or {"dir", "tool": {"name", "config"}}`
-	var top map[string]json.RawMessage
-	if json.Unmarshal(raw, &top) != nil {
-		return bad(shape)
-	}
-	for k := range top {
-		if k != "dir" && k != "tool" && k != "project" {
-			return notOne(k)
-		}
+	top, werr := decodeAllowedKeys(raw, shape, notOne, bad, "dir", "tool", "project")
+	if werr != nil {
+		return nil, werr
 	}
 	if _, ok := top["project"]; ok {
 		if len(top) != 1 {
-			return bad("start from the page takes a project, or a dir and a tool, not both")
+			return nil, bad("start from the page takes a project, or a dir and a tool, not both")
 		}
 		var name string
 		if json.Unmarshal(top["project"], &name) != nil {
-			return bad(shape)
+			return nil, bad(shape)
 		}
 		if err := project.ValidName(name); err != nil {
-			return bad(err.Error())
+			return nil, bad(err.Error())
 		}
 		return map[string]any{"name": name}, nil
 	}
-	var tool map[string]json.RawMessage
-	if json.Unmarshal(top["tool"], &tool) != nil {
-		return bad(shape)
-	}
-	for k := range tool {
-		if k != "name" && k != "config" {
-			return notOne("tool." + k)
-		}
+	tool, werr := decodeAllowedKeys(top["tool"], shape, func(k string) string { return notOne("tool." + k) }, bad, "name", "config")
+	if werr != nil {
+		return nil, werr
 	}
 	var dir, name string
 	if json.Unmarshal(top["dir"], &dir) != nil || json.Unmarshal(tool["name"], &name) != nil || dir == "" || name == "" {
-		return bad(shape)
+		return nil, bad(shape)
 	}
 	out := map[string]any{"name": name}
 	if raw, ok := tool["config"]; ok {
 		var config string
 		if json.Unmarshal(raw, &config) != nil {
-			return bad(shape)
+			return nil, bad(shape)
 		}
 		if err := session.ValidName(config); err != nil {
-			return bad(fmt.Sprintf("tool.config %q: %v", config, err))
+			return nil, bad(fmt.Sprintf("tool.config %q: %v", config, err))
 		}
 		out["config"] = config
 	}
@@ -1157,46 +1218,44 @@ func startFrame(raw json.RawMessage) (map[string]any, *wireError) {
 }
 
 func topicNewFrame(raw json.RawMessage) (map[string]any, *wireError) {
-	bad := func(msg string) (map[string]any, *wireError) {
-		return nil, &wireError{Code: protocol.CodeBadParams, Message: msg}
+	bad := func(msg string) *wireError {
+		return &wireError{Code: protocol.CodeBadParams, Message: msg}
+	}
+	notOne := func(k string) string {
+		return fmt.Sprintf("topic.new from the page takes only title, lead, workflow and issue; %q is not one", k)
 	}
 	const shape = `topic.new params from the page are {"title": "<title>", "lead": true}`
-	var top map[string]json.RawMessage
-	if json.Unmarshal(raw, &top) != nil {
-		return bad(shape)
-	}
-	for k := range top {
-		if k != "title" && k != "lead" && k != "workflow" && k != "issue" {
-			return bad(fmt.Sprintf("topic.new from the page takes only title, lead, workflow and issue; %q is not one", k))
-		}
+	top, werr := decodeAllowedKeys(raw, shape, notOne, bad, "title", "lead", "workflow", "issue")
+	if werr != nil {
+		return nil, werr
 	}
 	var title string
 	var lead bool
 	if json.Unmarshal(top["title"], &title) != nil || (top["lead"] != nil && json.Unmarshal(top["lead"], &lead) != nil) {
-		return bad(shape)
+		return nil, bad(shape)
 	}
 	title = strings.TrimSpace(title)
 	if title == "" {
-		return bad("topic.new title must not be empty")
+		return nil, bad("topic.new title must not be empty")
 	}
 	var workflow string
 	var issue int
 	if (top["workflow"] != nil && json.Unmarshal(top["workflow"], &workflow) != nil) || (top["issue"] != nil && json.Unmarshal(top["issue"], &issue) != nil) {
-		return bad(shape)
+		return nil, bad(shape)
 	}
 	_, hasWorkflow := top["workflow"]
 	_, hasIssue := top["issue"]
 	if hasWorkflow != hasIssue {
-		return bad("--workflow and --issue must be given together")
+		return nil, bad("--workflow and --issue must be given together")
 	}
 	if hasWorkflow && workflow == "" {
-		return bad("workflow must be a name of 1 to 64 letters, digits, underscores or hyphens")
+		return nil, bad("workflow must be a name of 1 to 64 letters, digits, underscores or hyphens")
 	}
 	if hasIssue && issue <= 0 {
-		return bad("issue must be a positive integer")
+		return nil, bad("issue must be a positive integer")
 	}
 	if err := session.ValidateTopicBrief(workflow, issue); err != nil {
-		return bad(err.Error())
+		return nil, bad(err.Error())
 	}
 	out := map[string]any{"title": title, "lead": true}
 	if hasWorkflow {
@@ -1209,37 +1268,30 @@ func topicNewFrame(raw json.RawMessage) (map[string]any, *wireError) {
 // of a project with a name, a folder and a tool, no bindings. The node gets a fresh object, never the
 // browser's. Create only, because a put without create replaces the record and would drop its bindings.
 func projectPutFrame(raw json.RawMessage) (map[string]any, *wireError) {
-	bad := func(msg string) (map[string]any, *wireError) {
-		return nil, &wireError{Code: protocol.CodeBadParams, Message: msg, Hint: "op project create <name> --dir <dir> --tool <tool> takes the rest"}
+	bad := func(msg string) *wireError {
+		return &wireError{Code: protocol.CodeBadParams, Message: msg, Hint: "op project create <name> --dir <dir> --tool <tool> takes the rest"}
+	}
+	notOne := func(k string) string {
+		return fmt.Sprintf("project.put from the page takes only project and create; %q is not one", k)
 	}
 	const shape = `project.put params from the page are {"project": {"name", "dir", "tool"}, "create": true}`
-	var top map[string]json.RawMessage
-	if json.Unmarshal(raw, &top) != nil {
-		return bad(shape)
-	}
-	for k := range top {
-		if k != "project" && k != "create" {
-			return bad(fmt.Sprintf("project.put from the page takes only project and create; %q is not one", k))
-		}
+	top, werr := decodeAllowedKeys(raw, shape, notOne, bad, "project", "create")
+	if werr != nil {
+		return nil, werr
 	}
 	if string(top["create"]) != "true" {
-		return bad("project.put from the page only creates: create must be true")
+		return nil, bad("project.put from the page only creates: create must be true")
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(top["project"], &fields) != nil || fields == nil {
-		return bad(shape)
-	}
-	for k := range fields {
-		if k != "name" && k != "dir" && k != "tool" {
-			return bad(fmt.Sprintf("project.put from the page takes only project and create; %q is not one", "project."+k))
-		}
+	fields, werr := decodeAllowedKeys(top["project"], shape, func(k string) string { return notOne("project." + k) }, bad, "name", "dir", "tool")
+	if werr != nil {
+		return nil, werr
 	}
 	var name, dir, tool string
 	if json.Unmarshal(fields["name"], &name) != nil || json.Unmarshal(fields["dir"], &dir) != nil || json.Unmarshal(fields["tool"], &tool) != nil {
-		return bad(shape)
+		return nil, bad(shape)
 	}
 	if err := project.Validate(project.Project{Name: name, Scope: project.ScopeLocal, Node: hosts.Local, Dir: dir, Tool: tool}); err != nil {
-		return bad(err.Error())
+		return nil, bad(err.Error())
 	}
 	return map[string]any{"project": map[string]any{"name": name, "scope": project.ScopeLocal, "node": hosts.Local, "dir": dir, "tool": tool}, "create": true}, nil
 }

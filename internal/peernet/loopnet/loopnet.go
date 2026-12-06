@@ -109,16 +109,6 @@ func (l *loop) Up(ctx context.Context, spec peernet.JoinSpec, _ func(string)) (p
 	return peernet.Identity{Device: rec.Device, Addr: rec.Addr, Tags: rec.Tags}, nil
 }
 
-// PlainName makes loopnet a peernet.Plain: its connections are loopback.
-func (l *loop) PlainName() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.self == nil {
-		return ""
-	}
-	return l.self.Device
-}
-
 func (l *loop) Listen(port uint16) (net.Listener, error) {
 	l.mu.Lock()
 	rec := l.self

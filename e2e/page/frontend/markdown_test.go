@@ -4,13 +4,7 @@
 package frontend
 
 import (
-	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 
 	"barelyworkingcode/operator/e2e/fx"
 	"barelyworkingcode/operator/e2e/page"
@@ -23,36 +17,9 @@ func markdownPane(t *testing.T, v *page.View, texts []string, last string) (*pag
 	op1 := fx.Load(t).Node(0)
 	name := op1.Session(t)
 	op1.WaitState(t, name, "idle")
-	var lines []string
-	for _, x := range texts {
-		b, _ := json.Marshal(x)
-		lines = append(lines, fmt.Sprintf(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":%s}]}}`, b))
-	}
-	path := filepath.Join(t.TempDir(), "journal")
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if r := op1.Op(t, "send", name, "standin journal "+path); r.Exit != 0 {
-		t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	fx.Eventually(t, 30*time.Second, func() bool {
-		r := op1.Op(t, "peek", name, "-n", "1000", "--json")
-		return r.Exit == 0 && strings.Contains(r.Stdout, last)
-	})
-	op1.WaitState(t, name, "idle")
+	journalSay(t, op1, name, texts, last)
 
-	id := localHost(t, op1) + "/" + name
-	tab := v.Open(t)
-	saved, _ := json.Marshal([]string{id})
-	key, _ := json.Marshal(string(saved))
-	tab.Eval(t, "(localStorage.setItem('op-page-open', "+string(key)+"), true)", new(bool))
-	tab.Reload(t)
-	pane := `.pane[data-sid="` + id + `"]`
-	if v.Touch {
-		tab.Tap(t, `.card[data-sid="`+id+`"] .chead`)
-		pane = ".pane"
-	}
-	tab.WaitSel(t, pane+" .mark")
+	tab, pane := v.OpenPane(t, op1, name)
 	// the page draws with the library once it has loaded
 	tab.Wait(t, `() => document.documentElement.dataset.md === "ready"`, nil)
 	return tab, pane

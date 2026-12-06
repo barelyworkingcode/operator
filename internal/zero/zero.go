@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/release"
@@ -22,6 +23,9 @@ const (
 	routePrefix   = "/release/"
 	headerVersion = "Op-Version"
 	headerSHA256  = "Op-Sha256"
+
+	dialTimeout = 3 * time.Second
+	headTimeout = 3 * time.Second
 )
 
 // Handler serves the release store of stateDir at /release/<os>-<arch>: HEAD and GET, headers
@@ -78,7 +82,11 @@ type Client struct {
 
 func (c *Client) do(ctx context.Context, method, platform string) (*http.Response, error) {
 	tr := &http.Transport{
-		DialContext:       func(ctx context.Context, _, _ string) (net.Conn, error) { return c.Dial(ctx) },
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			dctx, cancel := context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
+			return c.Dial(dctx)
+		},
 		DisableKeepAlives: true,
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://zero"+routePrefix+platform, nil)
@@ -94,7 +102,15 @@ func (c *Client) do(ctx context.Context, method, platform string) (*http.Respons
 
 // Head is the chief's current build for platform, read from the headers. ok is false when it has none.
 func (c *Client) Head(ctx context.Context, platform string) (row release.Row, ok bool, err error) {
-	resp, err := c.do(ctx, http.MethodHead, platform)
+	var resp *http.Response
+	for i := range 2 {
+		hctx, cancel := context.WithTimeout(ctx, headTimeout)
+		resp, err = c.do(hctx, http.MethodHead, platform)
+		cancel()
+		if err == nil || ctx.Err() != nil || i == 1 {
+			break
+		}
+	}
 	if err != nil {
 		return release.Row{}, false, err
 	}

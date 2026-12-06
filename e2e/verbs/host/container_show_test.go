@@ -33,12 +33,8 @@ func TestContainerShowOK(t *testing.T) {
 	t.Parallel()
 	f := fx.Load(t)
 	n, name := stubHost(t, f, []any{map[string]any{"source": "/tmp", "target": "/data", "mode": "rw"}})
-	r := n.Op(t, "container", "show", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var d map[string]any
-	r.JSON(t, &d)
+	r := n.MustOpJSON(t, &d, "container", "show", name, "--json")
 	for k, want := range map[string]string{"mounts": "/data", "writable": "/data"} {
 		if !strings.Contains(fmt.Sprint(d[k]), want) {
 			t.Fatalf("%s does not list %s: %s", k, want, r.Stdout)

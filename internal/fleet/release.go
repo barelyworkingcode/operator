@@ -164,21 +164,18 @@ func runsRelease(rows []release.Row) bool {
 // StageOwn is stageRelease for the node that holds the store: the row for this platform comes from the
 // store and the build is copied from it, not fetched. A node that pulls from a chief has no store of its own.
 func (s *Service) StageOwn(ctx context.Context) error {
-	err := errors.Join(s.stageOwn(ctx), s.refreshOwnLinux(ctx))
+	var err error
+	if _, pinned, _ := chiefpin.Pinned(s.o.StateDir); s.o.Upgrade != nil && !pinned {
+		store := release.New(s.o.StateDir)
+		err = errors.Join(s.stageOwn(ctx, store), s.refreshOwnLinux(ctx, store))
+	}
 	if err == nil && !chiefpin.IsContainerNode() && s.srv != nil && slices.Contains(s.srv.NodeRoles(), protocol.NodeRoleChief) {
 		s.maybeRebuild(false, false)
 	}
 	return err
 }
 
-func (s *Service) refreshOwnLinux(ctx context.Context) error {
-	if s.o.Upgrade == nil {
-		return nil
-	}
-	if _, pinned, _ := chiefpin.Pinned(s.o.StateDir); pinned {
-		return nil
-	}
-	store := release.New(s.o.StateDir)
+func (s *Service) refreshOwnLinux(ctx context.Context, store *release.Store) error {
 	rows, err := store.List()
 	if err != nil {
 		return err
@@ -186,14 +183,7 @@ func (s *Service) refreshOwnLinux(ctx context.Context) error {
 	return s.o.Upgrade.RefreshLinux(ctx, rows, func(_ context.Context, platform string) (io.ReadCloser, error) { return store.Open(platform) })
 }
 
-func (s *Service) stageOwn(ctx context.Context) error {
-	if s.o.Upgrade == nil {
-		return nil
-	}
-	if _, pinned, _ := chiefpin.Pinned(s.o.StateDir); pinned {
-		return nil
-	}
-	store := release.New(s.o.StateDir)
+func (s *Service) stageOwn(ctx context.Context, store *release.Store) error {
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	row, ok, err := store.Find(platform)
 	if err != nil {

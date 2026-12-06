@@ -17,27 +17,15 @@ import (
 	"barelyworkingcode/operator/e2e/page"
 )
 
-type startRow struct {
-	Role, Name, Tool, Dir, Project, State, Config string
-}
-
 // configTool records a pi stand-in tool with two configurations, ubuntu (the default) and anthropic, which binds a dummy secret
 // by name, and removes all of it when the test ends. The record is node-wide and one file: call it once, before the views run.
 func configTool(t *testing.T, n *fx.Node) (tool, secret string) {
 	t.Helper()
 	tool, secret = fx.Name(t, "cpi"), fx.Name(t, "csec")
-	if r := n.Op(t, "tool", "add", "local", tool, "--adapter", "pi", "--path", fx.Load(t).Standin); r.Exit != 0 {
-		t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { n.Op(t, "tool", "rm", "local", tool) })
-	if r := n.OpStdin(t, "optest-dummy-value\n", "secret", "add", secret); r.Exit != 0 {
-		t.Fatalf("secret add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { n.Op(t, "secret", "rm", secret, "--yes") })
+	n.AddTool(t, "local", tool, "--adapter", "pi", "--path", fx.Load(t).Standin)
+	n.AddSecret(t, secret, "optest-dummy-value")
 	for _, c := range [][]string{{"ubuntu"}, {"anthropic", "--secret", secret + "=env:OPTEST_DUMMY_KEY"}} {
-		if r := n.Op(t, append([]string{"tool", "config", "add", tool}, c...)...); r.Exit != 0 {
-			t.Fatalf("config add %s: exit %d: %s%s", c[0], r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, append([]string{"tool", "config", "add", tool}, c...)...)
 	}
 	return tool, secret
 }
@@ -48,17 +36,15 @@ func sha(v string) string {
 }
 
 // sessionIn waits for op ps to list a session that works in dir (resolved: the node resolves symlinks) and kills it when the test ends.
-func sessionIn(t *testing.T, n *fx.Node, dir string) startRow {
+func sessionIn(t *testing.T, n *fx.Node, dir string) fx.Row {
 	t.Helper()
 	want, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var row startRow
+	var row fx.Row
 	fx.Eventually(t, 30*time.Second, func() bool {
-		var d struct{ Sessions []startRow }
-		n.Op(t, "ps", "local", "--json").JSON(t, &d)
-		for _, s := range d.Sessions {
+		for _, s := range n.PsRows(t, "local") {
 			if s.Dir == want {
 				row = s
 				return true
@@ -100,14 +86,9 @@ func TestStartFolder(t *testing.T) {
 	fdSec, envSec := fx.Name(t, "hfd"), fx.Name(t, "henv")
 	fdVal, envVal := "optest-fd-"+fx.Name(t, "v"), "optest-env-"+fx.Name(t, "v")
 	for sec, val := range map[string]string{fdSec: fdVal, envSec: envVal} {
-		t.Cleanup(func() { op0.Op(t, "secret", "rm", sec, "--yes") })
-		if r := op0.OpStdin(t, val+"\n", "secret", "add", sec); r.Exit != 0 {
-			t.Fatalf("secret add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op0.AddSecret(t, sec, val)
 	}
-	if r := op0.Op(t, "container", "set", "local", "--secret", fdSec, "--secret", envSec+"=env:OPTEST_PAGE_GH"); r.Exit != 0 {
-		t.Fatalf("container set local: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op0.MustOp(t, "container", "set", "local", "--secret", fdSec, "--secret", envSec+"=env:OPTEST_PAGE_GH")
 	page.Views(t, func(t *testing.T, v *page.View) {
 		op1 := fx.Load(t).Node(0)
 		dir := t.TempDir()
@@ -132,12 +113,8 @@ func TestStartFolder(t *testing.T) {
 
 		// Criteria 1 to 3: the host bindings arrive through the page start, each logged once by name, and no value is logged.
 		op1.WaitState(t, row.Name, "idle")
-		lg := op1.Op(t, "logs", row.Name, "--event", "session.secret", "--json")
-		if lg.Exit != 0 {
-			t.Fatalf("logs: exit %d: %s%s", lg.Exit, lg.Stdout, lg.Stderr)
-		}
 		var doc struct{ Lines []json.RawMessage }
-		lg.JSON(t, &doc)
+		lg := op1.MustOpJSON(t, &doc, "logs", row.Name, "--event", "session.secret", "--json")
 		if len(doc.Lines) != 2 {
 			t.Fatalf("session %s has %d session.secret lines, want 2: %s", row.Name, len(doc.Lines), lg.Stdout)
 		}
@@ -159,12 +136,10 @@ func TestStartFolder(t *testing.T) {
 			{"standin token-digest", "fd:" + sha(fdVal)},
 			{"standin env-digest OPTEST_PAGE_GH", "env:OPTEST_PAGE_GH:" + sha(envVal)},
 		} {
-			if r := op1.Op(t, "send", row.Name, c.msg); r.Exit != 0 {
-				t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustOp(t, "send", row.Name, c.msg)
 			op1.WaitState(t, row.Name, "idle")
-			if p := op1.Op(t, "peek", row.Name, "-n", "20"); p.Exit != 0 || !strings.Contains(p.Stdout, c.want) {
-				t.Fatalf("session %s does not hold the bound value (%s digest compare): peek exit %d", row.Name, c.msg, p.Exit)
+			if p := op1.MustOp(t, "peek", row.Name, "-n", "20"); !strings.Contains(p.Stdout, c.want) {
+				t.Fatalf("session %s does not hold the bound value (%s digest compare)", row.Name, c.msg)
 			}
 		}
 
@@ -197,22 +172,15 @@ func TestStartProject(t *testing.T) {
 	// the tool record is node-wide and one file: add it once here, before the two views run
 	toolDir := t.TempDir()
 	tool := fx.Name(t, "tdir")
-	if r := op1.Op(t, "tool", "add", "local", tool, "--adapter", "claude", "--path", fx.Bin("claude"), "--dir", toolDir); r.Exit != 0 {
-		t.Fatalf("tool add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", tool) })
+	op1.AddTool(t, "local", tool, "--adapter", "claude", "--path", fx.Bin("claude"), "--dir", toolDir)
 	// likewise projects.json: one project per view, made one after the other
 	type made struct{ name, dir string }
 	projects := map[string]made{}
 	for _, v := range page.AllViews() {
 		m := made{fx.Name(t, "proj"), t.TempDir()}
-		if r := op1.Op(t, "project", "create", m.name, "--scope", "local", "--dir", m.dir, "--tool", "claude"); r.Exit != 0 {
-			t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "create", m.name, "--scope", "local", "--dir", m.dir, "--tool", "claude")
 		t.Cleanup(func() { op1.Op(t, "project", "rm", m.name) })
-		if r := op1.Op(t, "project", "set", m.name, "--hosts", "local"); r.Exit != 0 {
-			t.Fatalf("project set --hosts: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "set", m.name, "--hosts", "local")
 		projects[v.Name] = m
 	}
 
@@ -237,7 +205,7 @@ func TestStartProject(t *testing.T) {
 		var ls struct {
 			Projects []struct{ Name, Dir, Tool string }
 		}
-		op1.Op(t, "project", "ls", "--json").JSON(t, &ls)
+		op1.MustOpJSON(t, &ls, "project", "ls", "--json")
 		found := false
 		for _, p := range ls.Projects {
 			if p.Name == proj {
@@ -284,25 +252,15 @@ func TestStartProjectOnPeer(t *testing.T) {
 		}
 		cfg.Close()
 		m := made{pname, dir, fx.Name(t, "ppr"), fx.Name(t, "ppo"), fx.Name(t, "ppn"), fx.Name(t, "pps")}
-		if r := op1.Op(t, "project", "create", m.rootOnly, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude"); r.Exit != 0 {
-			t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "create", m.rootOnly, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude")
 		t.Cleanup(func() { op1.Op(t, "project", "rm", m.rootOnly) })
-		if r := op1.Op(t, "project", "create", m.name, "--scope", "global", "--tool", "claude", "--git-url", url, "--nodes", op1.Name+","+op2.Name); r.Exit != 0 {
-			t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "create", m.name, "--scope", "global", "--tool", "claude", "--git-url", url, "--nodes", op1.Name+","+op2.Name)
 		t.Cleanup(func() { op1.Op(t, "project", "rm", m.name) })
-		if r := op1.Op(t, "project", "create", m.otherAllowed, "--scope", "global", "--tool", "claude", "--git-url", url, "--nodes", op3.Name); r.Exit != 0 {
-			t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "create", m.otherAllowed, "--scope", "global", "--tool", "claude", "--git-url", url, "--nodes", op3.Name)
 		t.Cleanup(func() { op1.Op(t, "project", "rm", m.otherAllowed) })
-		if r := op1.Op(t, "project", "set", m.otherAllowed, "--hosts", op3.Name); r.Exit != 0 {
-			t.Fatalf("project set --hosts: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "set", m.otherAllowed, "--hosts", op3.Name)
 		for _, sc := range []struct{ name, node string }{{m.nodeScoped, op2.Name}, {m.selfScoped, op1.Name}} {
-			if r := op1.Op(t, "project", "create", sc.name, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude", "--node", sc.node); r.Exit != 0 {
-				t.Fatalf("project create --node %s: exit %d: %s%s", sc.node, r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustOp(t, "project", "create", sc.name, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude", "--node", sc.node)
 			t.Cleanup(func() { op1.Op(t, "project", "rm", sc.name) })
 		}
 		projects[v.Name] = m
@@ -343,32 +301,26 @@ func TestStartProjectOnPeer(t *testing.T) {
 
 func TestStartProjectOnPinnedPeer(t *testing.T) {
 	f := fx.Load(t)
-	must := func(t *testing.T, r fx.Result) {
-		t.Helper()
-		if r.Exit != 0 {
-			t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-	}
 	chief := f.StartNode(t, "ppc", fx.NoJoin())
-	must(t, chief.Op(t, "node", "down"))
-	must(t, chief.Op(t, "node", "up", "--page"))
+	chief.MustOp(t, "node", "down")
+	chief.MustOp(t, "node", "up", "--page")
 	peer, netDir := f.StartNode(t, "ppp", fx.NoJoin(), fx.NoTool()), t.TempDir()
-	must(t, chief.Op(t, "node", "join", "--loop", netDir, "--name", chief.Name, "--tag", "tag:op-chief"))
-	must(t, peer.Op(t, "node", "join", "--loop", netDir, "--name", peer.Name, "--tag", "tag:op"))
-	must(t, chief.Op(t, "node", "add", peer.Name))
-	must(t, chief.Op(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=docker"))
-	must(t, chief.Op(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(chief.Home, "chief")))
-	must(t, chief.Op(t, "start", "chief"))
+	chief.MustOp(t, "node", "join", "--loop", netDir, "--name", chief.Name, "--tag", "tag:op-chief")
+	peer.MustOp(t, "node", "join", "--loop", netDir, "--name", peer.Name, "--tag", "tag:op")
+	chief.MustOp(t, "node", "add", peer.Name)
+	chief.MustOp(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=docker")
+	chief.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(chief.Home, "chief"))
+	chief.MustOp(t, "start", "chief")
 	sec, val := fx.Name(t, "ppsec"), "optest-fake-"+fx.Name(t, "v")
-	must(t, chief.OpStdin(t, val+"\n", "secret", "add", sec))
+	chief.AddSecret(t, sec, val)
 	type made struct{ name, dir string }
 	projects := map[string]made{}
 	for _, v := range page.AllViews() {
 		m := made{fx.Name(t, "ppp"), t.TempDir()}
-		must(t, chief.Op(t, "project", "create", m.name, "--scope", "local", "--node", peer.Name, "--dir", m.dir, "--tool", "claude", "--secret", sec+"=env:OPTEST_PP_VAR"))
+		chief.MustOp(t, "project", "create", m.name, "--scope", "local", "--node", peer.Name, "--dir", m.dir, "--tool", "claude", "--secret", sec+"=env:OPTEST_PP_VAR")
 		projects[v.Name] = m
 	}
-	must(t, chief.Op(t, "node", "sync", peer.Name))
+	chief.MustOp(t, "node", "sync", peer.Name)
 	fx.Eventually(t, 30*time.Second, func() bool {
 		r := peer.Op(t, "project", "ls", "--json")
 		return r.Exit == 0 && strings.Contains(r.Stdout, `"`+projects["phone"].name+`"`) && strings.Contains(r.Stdout, `"`+projects["tablet"].name+`"`)
@@ -390,10 +342,10 @@ func TestStartProjectOnPinnedPeer(t *testing.T) {
 		tab.Tap(t, form+` button[type="submit"]`)
 		row := sessionIn(t, peer, m.dir)
 		peer.WaitState(t, row.Name, "idle")
-		must(t, chief.Op(t, "send", peer.Name+"/"+row.Name, "standin env-digest OPTEST_PP_VAR"))
+		chief.MustOp(t, "send", peer.Name+"/"+row.Name, "standin env-digest OPTEST_PP_VAR")
 		peer.WaitState(t, row.Name, "idle")
-		if p := chief.Op(t, "peek", peer.Name+"/"+row.Name, "-n", "40"); p.Exit != 0 || !strings.Contains(p.Stdout, "env:OPTEST_PP_VAR:"+sha(val)) {
-			t.Fatalf("session %s on %s does not hold the bound secret: exit %d: %s", row.Name, peer.Name, p.Exit, p.Stdout)
+		if p := chief.MustOp(t, "peek", peer.Name+"/"+row.Name, "-n", "40"); !strings.Contains(p.Stdout, "env:OPTEST_PP_VAR:"+sha(val)) {
+			t.Fatalf("session %s on %s does not hold the bound secret: %s", row.Name, peer.Name, p.Stdout)
 		}
 	})
 }

@@ -24,22 +24,12 @@ type ChiefsResult struct {
 // chiefs names the online, unduplicated peers that hold a live chief session. A worker may
 // call it, which it may not do for mesh.peers.
 func (s *Service) chiefs(ctx context.Context, req serve.Request) (any, error) {
-	_, _, tn, err := s.upTailnet(ctx)
+	_, _, probed, err := s.probedPeers(ctx, 0)
 	if err != nil {
+		logListErr(s, "mesh.chiefs", req.Trace, err)
 		return nil, err
 	}
-	list, err := tn.Peers(ctx)
-	if err != nil {
-		s.log("error", "mesh.chiefs", req.Trace, err)
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("list the tailnet peers: %v", err)}
-	}
-	res := ChiefsResult{Nodes: []string{}}
-	probed := probePeers(ctx, tn, list)
-	for _, p := range probed {
-		if p.State == "online" && !p.Duplicate && slices.Contains(p.Roles, protocol.NodeRoleChief) {
-			res.Nodes = append(res.Nodes, p.Name)
-		}
-	}
+	res := ChiefsResult{Nodes: onlinePeers(probed, protocol.NodeRoleChief)}
 	switch len(res.Nodes) {
 	case 1:
 		if err := s.outbox.SetChief(res.Nodes[0]); err != nil {
@@ -64,24 +54,16 @@ const ChiefCheckWithin = 2 * time.Second
 
 // ChiefPeers names the online peers that answer as chief, each asked at once and given ChiefCheckWithin.
 func (s *Service) ChiefPeers(ctx context.Context) ([]string, error) {
-	_, _, tn, err := s.upTailnet(ctx)
+	_, _, probed, err := s.probedPeers(ctx, ChiefCheckWithin)
 	if err != nil {
-		s.log("warn", "mesh.chiefs", "", err)
-		return nil, errors.New("no chief found on the tailnet")
-	}
-	list, err := tn.Peers(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list the tailnet peers: %w", err)
-	}
-	pctx, cancel := context.WithTimeout(ctx, ChiefCheckWithin)
-	defer cancel()
-	var names []string
-	for _, p := range probePeers(pctx, tn, list) {
-		if p.State == "online" && !p.Duplicate && slices.Contains(p.Roles, protocol.NodeRoleChief) {
-			names = append(names, p.Name)
+		var perr *protocol.Error
+		if errors.As(err, &perr) && perr.Hint != "" {
+			s.log("warn", "mesh.chiefs", "", err)
+			return nil, errors.New("no chief found on the tailnet")
 		}
+		return nil, err
 	}
-	return names, nil
+	return onlinePeers(probed, protocol.NodeRoleChief), nil
 }
 
 // ChiefPeer names the one peer that answers as chief, for a node that holds no configuration of its own.
@@ -108,23 +90,11 @@ func (s *Service) ChiefPeer(ctx context.Context, held string) (string, error) {
 
 // OnlinePeers names the online, unduplicated peers, each asked at once and given ChiefCheckWithin.
 func (s *Service) OnlinePeers(ctx context.Context) ([]string, error) {
-	_, _, tn, err := s.upTailnet(ctx)
+	_, _, probed, err := s.probedPeers(ctx, ChiefCheckWithin)
 	if err != nil {
-		return nil, errors.New("this node is not on the tailnet")
+		return nil, err
 	}
-	list, err := tn.Peers(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list the tailnet peers: %w", err)
-	}
-	pctx, cancel := context.WithTimeout(ctx, ChiefCheckWithin)
-	defer cancel()
-	names := []string{}
-	for _, p := range probePeers(pctx, tn, list) {
-		if p.State == "online" && !p.Duplicate {
-			names = append(names, p.Name)
-		}
-	}
-	return names, nil
+	return onlinePeers(probed, ""), nil
 }
 
 // KnownPeer reports that a peer of that name is on the tailnet, online or not.
@@ -154,10 +124,7 @@ func (s *Service) ZeroChief(ctx context.Context) (*zero.Client, error) {
 	}
 	var found []peernet.Peer
 	for _, p := range list {
-		if !strings.HasPrefix(p.Device, DevicePrefix) || ValidName(strings.TrimPrefix(p.Device, DevicePrefix)) != nil {
-			continue
-		}
-		if p.Addr.IsValid() && (p.Online == nil || *p.Online) && slices.Contains(p.Tags, protocol.TagChief) {
+		if _, ok := opPeerName(p); ok && peerOnline(p) && slices.Contains(p.Tags, protocol.TagChief) {
 			found = append(found, p)
 		}
 	}

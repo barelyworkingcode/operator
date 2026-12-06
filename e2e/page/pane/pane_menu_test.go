@@ -4,7 +4,6 @@
 package pane
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +28,7 @@ func TestPaneEndAndDelete(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 		tab.WaitSel(t, pane+` .mark[data-state="idle"]`)
 
 		tab.Tap(t, menuRow(t, tab, pane, "end"))
@@ -65,10 +64,8 @@ func TestPaneRename(t *testing.T) {
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
 		old := "Old " + name
-		if r := op1.Op(t, "rename", name, old); r.Exit != 0 {
-			t.Fatalf("rename: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		tab, pane := openPane(t, v, op1, name)
+		op1.MustOp(t, "rename", name, old)
+		tab, pane := v.OpenPane(t, op1, name)
 
 		tab.Tap(t, menuRow(t, tab, pane, "rename"))
 		input := pane + " .renameinput"
@@ -77,11 +74,11 @@ func TestPaneRename(t *testing.T) {
 		tab.Fill(t, input, next)
 		tab.Press(t, input, "Enter")
 
-		fx.Eventually(t, 30*time.Second, func() bool { return psRowOf(t, op1, name).Title == next })
-		if got := psRowOf(t, op1, name).Title; got == old {
+		fx.Eventually(t, 30*time.Second, func() bool { return op1.MustPsRow(t, name, "local").Title == next })
+		if got := op1.MustPsRow(t, name, "local").Title; got == old {
 			t.Fatalf("ps title still %q", old)
 		}
-		tab.Wait(t, `(s) => { const e = document.querySelector(s); return e && e.firstChild.textContent === `+fmt.Sprintf("%q", next)+`; }`, pane+" .ptitle")
+		tab.Wait(t, `(s) => { const e = document.querySelector(s); return e && e.firstChild.textContent === `+page.JS(next)+`; }`, pane+" .ptitle")
 	})
 }
 
@@ -91,7 +88,7 @@ func TestPaneClose(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 
 		tab.Tap(t, pane+` [data-act="pane-close"]`)
 		tab.Wait(t, "(s) => !document.querySelector(s)", pane+` [data-act="pane-close"]`)

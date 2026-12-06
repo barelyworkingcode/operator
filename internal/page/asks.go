@@ -27,10 +27,8 @@ func (s *Service) serveAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := parts[0]
-	pol := s.hostPolicy()
-	rpID, origin, ok := pol.resolve(r.Host, r.TLS != nil)
+	rpID, origin, ok := s.beginCeremony(w, r)
 	if !ok {
-		refuseHost(w, pol, r)
 		return
 	}
 	pending := false
@@ -38,14 +36,11 @@ func (s *Service) serveAsk(w http.ResponseWriter, r *http.Request) {
 		pending = pending || a.ID == id
 	}
 	if !pending {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no pending ask " + id})
+		writeErr(w, http.StatusNotFound, "no pending ask "+id)
 		return
 	}
 	if parts[1] == "options" {
-		allow := []map[string]string{}
-		for _, cid := range s.pk.verifier.PasskeyIDsFor(rpID) {
-			allow = append(allow, map[string]string{"type": "public-key", "id": cid})
-		}
+		allow := owner.AllowCredentials(s.pk.verifier.PasskeyIDsFor(rpID))
 		if len(allow) == 0 {
 			writeJSON(w, http.StatusOK, map[string]any{"mode": "get", "allowCredentials": allow, "rpId": rpID})
 			return
@@ -55,7 +50,7 @@ func (s *Service) serveAsk(w http.ResponseWriter, r *http.Request) {
 			c = s.askCh.issue(id)
 		}
 		if c == "" {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many answers open; try again shortly"})
+			writeErr(w, http.StatusTooManyRequests, "too many answers open; try again shortly")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"mode": "get", "challenge": c, "rpId": rpID, "allowCredentials": allow})
@@ -66,25 +61,19 @@ func (s *Service) serveAsk(w http.ResponseWriter, r *http.Request) {
 		if ok, serr := answerer.SignGrantAsk(id, body); ok {
 			if serr != nil {
 				s.log("warn", "page.ask", serr)
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": serr.Error()})
+				writeErr(w, http.StatusBadRequest, serr.Error())
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			writeOK(w)
 			return
 		}
 	}
-	if err != nil || !s.askCh.spend(challenge, id) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no open challenge for this ask: ask for options first"})
-		return
-	}
-	if err := s.pk.verifier.VerifyAssertion(body, challenge, rpID, origin); err != nil {
-		s.log("warn", "page.ask", err)
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if !s.verifyAssertion(w, &s.askCh, body, challenge, err, id, "no open challenge for this ask: ask for options first", "page.ask", rpID, origin) {
 		return
 	}
 	if err := answerer.AnswerAsk(id, true, "passkey"); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeOK(w)
 }

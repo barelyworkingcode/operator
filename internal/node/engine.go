@@ -8,7 +8,6 @@ import (
 
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/serve"
-	"barelyworkingcode/operator/internal/telemetry"
 	"barelyworkingcode/operator/internal/workers"
 )
 
@@ -21,13 +20,7 @@ type WorkDirSetResult struct {
 	Previous string `json:"previous"`
 }
 
-type sessionCloser interface {
-	ReasonCloser
-	Reopener
-	SessionCounter
-}
-
-func nodeSetHandler(stateDir string, sessions sessionCloser, logger telemetry.Logger) serve.Handler {
+func nodeSetHandler(stateDir string) serve.Handler {
 	var mu sync.Mutex
 	return func(ctx context.Context, req serve.Request) (any, error) {
 		var fields map[string]json.RawMessage

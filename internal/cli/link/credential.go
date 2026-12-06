@@ -6,10 +6,8 @@ import (
 	"barelyworkingcode/operator/internal/testllm"
 
 	"os"
-	"path/filepath"
-	"strings"
+	"sync"
 
-	"barelyworkingcode/operator/internal/credstore"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/session"
 	"barelyworkingcode/operator/internal/term"
@@ -25,47 +23,27 @@ func AmbientProof(deps base.Deps) func(kind string) string {
 		if cred := credentialEnv(deps); cred != "" {
 			return cred
 		}
-		return storedLogin(deps)
+		return heldLogin()
 	}
 }
 
-// AmbientEnvOnly is AmbientProof without the store read: a command that must keep the store untouched.
-func AmbientEnvOnly(deps base.Deps) func(kind string) string {
-	return func(kind string) string {
-		if kind != hosts.KindLocal {
-			return ""
-		}
-		return credentialEnv(deps)
-	}
+// The login this op process took a tap for. It lives in memory only: op keeps no login on disk.
+var held struct {
+	mu  sync.Mutex
+	tok string
 }
 
-// storedLogin is the login in the login store, read only at a terminal with no session
-// and no OP_CREDENTIAL: a detached job or a session never gets the owner's login (D7).
-func storedLogin(deps base.Deps) string {
-	if sess, ok := DepsEnv(deps, session.SessionEnv); ok && sess != "" {
-		return ""
-	}
-	if !IsTerminal(deps.Stdin) && !StderrIsTerminal() {
-		return ""
-	}
-	account, err := StoreAccount(deps)
-	if err != nil {
-		return ""
-	}
-	tok, err := credstore.Get(deps.StateDir, account)
-	if err != nil {
-		return ""
-	}
-	return tok
+// HoldLogin keeps a login token for the rest of this op process, so a verb retried after the login presents it.
+func HoldLogin(token string) {
+	held.mu.Lock()
+	held.tok = token
+	held.mu.Unlock()
 }
 
-// StoreAccount is the node id on disk. It mints none: a machine with no node has no login to keep.
-func StoreAccount(deps base.Deps) (string, error) {
-	b, err := os.ReadFile(filepath.Join(deps.StateDir, "authz", "node.id"))
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(b)), nil
+func heldLogin() string {
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	return held.tok
 }
 
 func DepsEnv(deps base.Deps, name string) (string, bool) {

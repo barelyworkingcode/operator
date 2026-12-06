@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+
+	"barelyworkingcode/operator/internal/container"
 )
 
 // setupHint is the fix for a piece the host's one-time setup provides.
@@ -71,12 +73,6 @@ func (r *Runtime) usablePool() ([]slot, error) {
 	return usable, nil
 }
 
-// missingBin is a tool the engine needs that is not installed. It matches ErrNotInstalled and ErrUnavailable,
-// as container.NotInstalled does, without that error's Docker wording.
-type missingBin struct{ bin string }
-
-func (e missingBin) Error() string {
-	return fmt.Sprintf("cloudhv: the %s binary is not on PATH; fix: %s", e.bin, binHints[e.bin])
+func notInstalled(bin string) error {
+	return container.NotInstalledWith(fmt.Sprintf("cloudhv: the %s binary is not on PATH; fix: %s", bin, binHints[bin]))
 }
-
-func notInstalled(bin string) error { return missingBin{bin} }

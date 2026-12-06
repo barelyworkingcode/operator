@@ -10,8 +10,8 @@ import (
 	"maps"
 	"os/exec"
 	"slices"
-	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"barelyworkingcode/operator/internal/container"
@@ -23,17 +23,30 @@ const (
 )
 
 type Engine struct {
-	Bin, Prog string
-	Classify  func(string) error
+	Bin, Prog       string
+	Classify        func(stderr, msg string) error
+	PassUnavailable bool
+	NotInstalled    func(bin string) error
 }
 type Error struct {
 	Op, Msg string
-	kind    error
-	prog    string
+	Kind    error
+	Prog    string
 }
 
-func (e *Error) Error() string { return fmt.Sprintf("%s %s: %s", e.prog, e.Op, e.Msg) }
-func (e *Error) Unwrap() error { return e.kind }
+func (e *Error) Error() string { return fmt.Sprintf("%s %s: %s", e.Prog, e.Op, e.Msg) }
+func (e *Error) Unwrap() error { return e.Kind }
+
+func (r *Engine) Err(op, msg string, kind error) *Error {
+	return &Error{Prog: r.Prog, Op: op, Msg: msg, Kind: kind}
+}
+
+func (r *Engine) Decode(op string, out []byte, into any) error {
+	if err := json.Unmarshal(out, into); err != nil {
+		return r.Err(op, "cannot read "+r.jsonReporter()+" JSON: "+err.Error(), nil)
+	}
+	return nil
+}
 func (r *Engine) archFormat() string {
 	if r.Prog == "podman" {
 		return "{{.Host.Arch}}"
@@ -68,6 +81,9 @@ func LastLine(stderr string) string {
 func (r *Engine) Command(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	path, err := exec.LookPath(r.Bin)
 	if err != nil {
+		if r.NotInstalled != nil {
+			return nil, r.NotInstalled(r.Bin)
+		}
 		return nil, container.NotInstalled(r.Bin)
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
@@ -76,13 +92,17 @@ func (r *Engine) Command(ctx context.Context, args ...string) (*exec.Cmd, error)
 	return cmd, nil
 }
 
-func (r *Engine) fail(op, stderr string, err error) error {
+func (r *Engine) Fail(op, stderr string, err error) error {
 	msg := LastLine(stderr)
 	if msg == "" {
 		msg = err.Error()
 	}
 	// Only the last line says why docker stopped; a build log above it can say "not found" about anything.
-	return &Error{prog: r.Prog, Op: op, Msg: msg, kind: r.Classify(msg)}
+	kind := r.Classify(stderr, msg)
+	if r.PassUnavailable && errors.Is(kind, container.ErrUnavailable) {
+		return kind
+	}
+	return r.Err(op, msg, kind)
 }
 
 func (r *Engine) Run(ctx context.Context, op string, args ...string) ([]byte, error) {
@@ -100,7 +120,7 @@ func (r *Engine) RunIn(ctx context.Context, stdin []byte, op string, args ...str
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	if err := cmd.Run(); err != nil {
-		return nil, r.fail(op, errb.String(), err)
+		return nil, r.Fail(op, errb.String(), err)
 	}
 	return out.Bytes(), nil
 }
@@ -116,7 +136,7 @@ func (r *Engine) Arch(ctx context.Context) (string, error) {
 	case "x86_64", "amd64":
 		return "amd64", nil
 	default:
-		return "", &Error{prog: r.Prog, Op: "info", Msg: r.archReporter() + " reports the architecture " + arch + ", which op does not build for"}
+		return "", r.Err("info", r.archReporter()+" reports the architecture "+arch+", which op does not build for", nil)
 	}
 }
 
@@ -198,7 +218,7 @@ func (r *Engine) InspectRaw(ctx context.Context, op string, names []string) ([]R
 		msg = strings.ReplaceAll(msg, "engine.rawPodmanContainer", "krun.rawContainer")
 		msg = strings.ReplaceAll(msg, "RawContainer.", "rawContainer.")
 		msg = strings.ReplaceAll(msg, "rawPodmanContainer.", "rawContainer.")
-		return nil, &Error{prog: r.Prog, Op: op, Msg: "cannot read " + r.jsonReporter() + " JSON: " + msg}
+		return nil, r.Err(op, "cannot read "+r.jsonReporter()+" JSON: "+msg, nil)
 	}
 	return raw, nil
 }
@@ -239,12 +259,12 @@ func (r *Engine) Inspect(ctx context.Context, name string) (container.Container,
 			return got, nil
 		}
 	}
-	return container.Container{}, &Error{prog: r.Prog, Op: "inspect", Msg: "no container " + name, kind: container.ErrNotFound}
+	return container.Container{}, r.Err("inspect", "no container "+name, container.ErrNotFound)
 }
 
 func MountArg(prog string, m container.Mount) (string, error) {
 	if strings.ContainsAny(m.Source, `,"`) || strings.ContainsAny(m.Target, `,"`) {
-		return "", &Error{prog: prog, Op: "create", Msg: fmt.Sprintf("the mount %s:%s holds a comma or a quote, which op does not pass to %s", m.Source, m.Target, prog)}
+		return "", &Error{Prog: prog, Op: "create", Msg: fmt.Sprintf("the mount %s:%s holds a comma or a quote, which op does not pass to %s", m.Source, m.Target, prog)}
 	}
 	kind := "bind"
 	if m.Volume {
@@ -257,28 +277,67 @@ func MountArg(prog string, m container.Mount) (string, error) {
 	return opt, nil
 }
 
-// HardeningArgs words the flags of the spec's labels and limits, in a fixed order, only for what is set.
-// A label value is a name the caller chose, never a secret.
-func HardeningArgs(spec container.CreateSpec) []string {
-	var args []string
-	keys := make([]string, 0, len(spec.Labels))
-	for k := range spec.Labels {
-		keys = append(keys, k)
+func volumeMountArg(prog string, m container.Mount) (string, error) {
+	if strings.Contains(m.Source, ":") || strings.Contains(m.Target, ":") {
+		return "", &Error{Prog: prog, Op: "create", Msg: fmt.Sprintf("the mount %s:%s holds a colon, which op does not pass to %s", m.Source, m.Target, prog)}
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		args = append(args, "--label", k+"="+spec.Labels[k])
+	arg := m.Source + ":" + m.Target
+	if m.ReadOnly {
+		arg += ":ro"
 	}
+	return arg, nil
+}
+
+// AppendLabels appends sorted --label key=value flags for labels to args.
+func AppendLabels(args []string, labels map[string]string) []string {
+	for _, k := range slices.Sorted(maps.Keys(labels)) {
+		args = append(args, "--label", k+"="+labels[k])
+	}
+	return args
+}
+
+// CreateOptions configures runtime-specific flags for CreateArgs.
+type CreateOptions struct {
+	Prefix        []string // leading runtime flags before "create"
+	PullNever     bool     // --pull never (docker, krun)
+	Extra         []string // after --pull never, before hardening flags
+	SkipLimits    bool     // omit --security-opt no-new-privileges and --pids-limit
+	PublishFlag   string   // "-p" or "--publish"
+	PostHardening []string // after hardening flags, before mounts
+	VolumeFlag    bool     // true: --volume src:dst[:ro]; false: --mount type=...
+}
+
+// CreateArgs builds the container creation argv in a fixed order.
+func (r *Engine) CreateArgs(spec container.CreateSpec, opts CreateOptions) ([]string, error) {
+	if spec.Net == container.NetLoopbackPort && (spec.NetPort < 1 || spec.NetPort > 65535) {
+		return nil, r.Err("create", fmt.Sprintf("net loopback-port needs a port from 1 to 65535, not %d", spec.NetPort), nil)
+	}
+	args := append([]string(nil), opts.Prefix...)
+	args = append(args, "create", "--name", spec.Name)
+	if spec.Init {
+		args = append(args, "--init")
+	}
+	if spec.CPUs > 0 {
+		args = append(args, "--cpus", fmt.Sprint(spec.CPUs))
+	}
+	if spec.Memory != "" {
+		args = append(args, "--memory", spec.Memory)
+	}
+	if opts.PullNever {
+		args = append(args, "--pull", "never")
+	}
+	args = append(args, opts.Extra...)
+	args = AppendLabels(args, spec.Labels)
 	if spec.AutoRemove {
 		args = append(args, "--rm")
 	}
 	if spec.CapDropAll {
 		args = append(args, "--cap-drop", "ALL")
 	}
-	if spec.NoNewPrivs {
+	if !opts.SkipLimits && spec.NoNewPrivs {
 		args = append(args, "--security-opt", "no-new-privileges")
 	}
-	if spec.PidsLimit > 0 {
+	if !opts.SkipLimits && spec.PidsLimit > 0 {
 		args = append(args, "--pids-limit", fmt.Sprint(spec.PidsLimit))
 	}
 	if spec.TZ != "" {
@@ -291,9 +350,105 @@ func HardeningArgs(spec container.CreateSpec) []string {
 	case container.NetNone:
 		args = append(args, "--network", "none")
 	case container.NetLoopbackPort:
-		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", spec.NetPort, spec.NetPort))
+		args = append(args, opts.PublishFlag, fmt.Sprintf("127.0.0.1:%d:%d", spec.NetPort, spec.NetPort))
 	}
-	return args
+	args = append(args, opts.PostHardening...)
+	for _, m := range spec.Mounts {
+		if opts.VolumeFlag {
+			v, err := volumeMountArg(r.Prog, m)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, "--volume", v)
+		} else {
+			opt, err := MountArg(r.Prog, m)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, "--mount", opt)
+		}
+	}
+	args = append(args, spec.Image)
+	switch {
+	case len(spec.Cmd) > 0:
+		args = append(args, spec.Cmd...)
+	case !spec.Init:
+		args = append(args, "tail", "-f", "/dev/null")
+	}
+	return args, nil
+}
+
+const (
+	WorkDir  = "/work"
+	workUser = "dev"
+)
+
+func (r *Engine) Stop(ctx context.Context, name string) error {
+	_, err := r.Run(ctx, "stop", "stop", "--", name)
+	return err
+}
+
+// OwnWork hands /work to dev when a volume is mounted there.
+func (r *Engine) OwnWork(ctx context.Context, name string) error {
+	var errb bytes.Buffer
+	code, err := r.Exec(ctx, name, container.ExecSpec{
+		Args: []string{"chown", workUser + ":" + workUser, WorkDir},
+		User: "root", Stdout: &errb, Stderr: &errb,
+	})
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return r.Err("start", fmt.Sprintf("cannot give %s to %s in %s (exit %d): %s", WorkDir, workUser, name, code, LastLine(errb.String())), nil)
+	}
+	return nil
+}
+
+func (r *Engine) Exec(ctx context.Context, name string, spec container.ExecSpec) (int, error) {
+	args := []string{"exec"}
+	if spec.Interactive {
+		args = append(args, "--interactive")
+	}
+	if spec.TTY {
+		args = append(args, "--tty")
+	}
+	if spec.User != "" {
+		args = append(args, "--user", spec.User)
+	}
+	if spec.Dir != "" {
+		args = append(args, "--workdir", spec.Dir)
+	}
+	for _, n := range spec.EnvNames {
+		// A bare key makes the runtime inherit the value from this process's
+		// environment; a NAME=value here would put the value in argv.
+		if n == "" || strings.Contains(n, "=") {
+			return 0, errors.New("exec: an environment entry must be a bare variable name")
+		}
+		args = append(args, "--env", n)
+	}
+	args = append(append(args, name), spec.Args...)
+	cmd, err := r.Command(ctx, args...)
+	if err != nil {
+		return 0, err
+	}
+	cmd.Stdin, cmd.Stdout = spec.Stdin, spec.Stdout
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	if spec.Stderr != nil {
+		cmd.Stderr = spec.Stderr
+	}
+	err = cmd.Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, nil
+	case errors.As(err, &exit):
+		if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal()), nil // the shell convention for a killed command
+		}
+		return exit.ExitCode(), nil
+	}
+	return 0, r.Fail("exec", errb.String(), err)
 }
 
 // Build leaves --progress at its default: with output that is not a terminal, BuildKit prints plain
@@ -303,15 +458,7 @@ func (r *Engine) Build(ctx context.Context, spec container.BuildSpec) error {
 	if spec.NoCache {
 		args = append(args, "--no-cache")
 	}
-	keys := make([]string, 0, len(spec.Labels))
-	for key := range spec.Labels {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		args = append(args, "--label", key+"="+spec.Labels[key])
-	}
-	args = append(args, spec.ContextDir)
+	args = append(AppendLabels(args, spec.Labels), spec.ContextDir)
 	cmd, err := r.Command(ctx, args...)
 	if err != nil {
 		return err
@@ -322,7 +469,7 @@ func (r *Engine) Build(ctx context.Context, spec container.BuildSpec) error {
 		cmd.Stderr = tee{spec.Output, &errb}
 	}
 	if err := cmd.Run(); err != nil {
-		return r.fail("build", errb.String(), err)
+		return r.Fail("build", errb.String(), err)
 	}
 	return nil
 }
@@ -354,8 +501,8 @@ func (r *Engine) ImageLabels(ctx context.Context, ref string) (map[string]string
 		return nil, err
 	}
 	var labels map[string]string
-	if err := json.Unmarshal(out, &labels); err != nil {
-		return nil, &Error{prog: r.Prog, Op: "image inspect", Msg: "cannot read " + r.jsonReporter() + " JSON: " + err.Error()}
+	if err := r.Decode("image inspect", out, &labels); err != nil {
+		return nil, err
 	}
 	return labels, nil
 }
@@ -391,8 +538,8 @@ func (r *Engine) Volume(ctx context.Context, name string) (container.VolumeState
 		return container.VolumeAbsent, err
 	}
 	var labels map[string]string
-	if err := json.Unmarshal(bytes.TrimSpace(out), &labels); err != nil {
-		return container.VolumeAbsent, &Error{prog: r.Prog, Op: "volume inspect", Msg: "cannot read " + r.jsonReporter() + " JSON: " + err.Error()}
+	if err := r.Decode("volume inspect", bytes.TrimSpace(out), &labels); err != nil {
+		return container.VolumeAbsent, err
 	}
 	if labels[container.VolumeLabelKey] == container.VolumeLabelValue {
 		return container.VolumeOurs, nil
@@ -420,9 +567,6 @@ func Set(names []string) map[string]bool {
 
 // VolumeCreateArgs words volume create for name with the op marker and labels.
 func VolumeCreateArgs(name string, labels map[string]string) []string {
-	args := []string{"volume", "create", "--label", container.VolumeLabelKey + "=" + container.VolumeLabelValue}
-	for _, k := range slices.Sorted(maps.Keys(labels)) {
-		args = append(args, "--label", k+"="+labels[k])
-	}
+	args := AppendLabels([]string{"volume", "create", "--label", container.VolumeLabelKey + "=" + container.VolumeLabelValue}, labels)
 	return append(args, "--", name)
 }

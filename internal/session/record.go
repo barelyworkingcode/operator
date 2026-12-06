@@ -144,6 +144,8 @@ type Message struct {
 	Topic     string                  `json:"topic,omitempty"` // the topic the node stamped; kept so a resume replays it
 	// RawSlash marks a slash line from the send RPC: the harness gets Text as typed, with no wrapper.
 	RawSlash bool `json:"raw_slash,omitempty"`
+	// NoTurnNote marks deliveries (such as op answer) that must not note chief turn topic input.
+	NoTurnNote bool `json:"no_turn_note,omitempty"`
 }
 
 // Record is one session folder. It is safe for concurrent use.
@@ -164,6 +166,8 @@ type Record struct {
 	token   atomic.Pointer[string] // the live launch's token, in memory only; launchOf puts it in the environment
 	trash   string                 // set once the folder has moved to the trash; the record then writes nothing
 	reply   atomic.Pointer[string] // the reply of the last turn that ended since the node started; nil before one
+
+	transcript transcriptIndex // what the transcript verb has read of out.jsonl
 }
 
 // createRecord makes the folder with its six entries; ErrExists when the name is taken.
@@ -263,17 +267,24 @@ func (r *Record) Meta() Meta {
 }
 func (r *Record) Dir() string { return r.dir }
 
-// setConversation records the id of the tool's conversation; empty forgets it.
-func (r *Record) setConversation(id string) error {
+// updateMeta applies fn to a copy of the record's meta and writes meta.json.
+func (r *Record) updateMeta(fn func(*Meta)) error {
+	return r.updateMetaIf(func(mt *Meta) bool { fn(mt); return true })
+}
+
+// updateMetaIf applies fn to a copy of the record's meta and writes meta.json when fn reports a change.
+func (r *Record) updateMetaIf(fn func(*Meta) bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
-	if id == r.meta.Conversation || r.trash != "" {
+	if r.trash != "" {
 		return nil
 	}
 	next := r.meta
-	next.Conversation, next.ConversationEmpty = id, false
+	if !fn(&next) {
+		return nil
+	}
 	if err := writeJSON(filepath.Join(r.dir, metaFile), next); err != nil {
 		return err
 	}
@@ -281,45 +292,42 @@ func (r *Record) setConversation(id string) error {
 	return nil
 }
 
+// setConversation records the id of the tool's conversation; empty forgets it.
+func (r *Record) setConversation(id string) error {
+	return r.updateMetaIf(func(mt *Meta) bool {
+		if id == mt.Conversation {
+			return false
+		}
+		mt.Conversation, mt.ConversationEmpty = id, false
+		return true
+	})
+}
+
 // markConversationUsed records that a message or a terminal reached the conversation.
 func (r *Record) markConversationUsed() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	if !r.meta.ConversationEmpty || r.trash != "" {
-		return nil
-	}
-	next := r.meta
-	next.ConversationEmpty = false
-	if err := writeJSON(filepath.Join(r.dir, metaFile), next); err != nil {
-		return err
-	}
-	r.meta = next
-	return nil
+	return r.updateMetaIf(func(mt *Meta) bool {
+		if !mt.ConversationEmpty {
+			return false
+		}
+		mt.ConversationEmpty = false
+		return true
+	})
 }
 
 // followConversation takes the id an init line reports. A different id means a command started a
 // new conversation, so resume must continue that one; the one it left is kept.
 func (r *Record) followConversation(id string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	known := r.meta.Conversation
-	if known == "" {
-		known = r.meta.SessionID
-	}
-	if id == "" || id == known || r.trash != "" {
-		return nil
-	}
-	next := r.meta
-	next.PreviousConversation, next.Conversation, next.ConversationEmpty = known, id, true
-	if err := writeJSON(filepath.Join(r.dir, metaFile), next); err != nil {
-		return err
-	}
-	r.meta = next
-	return nil
+	return r.updateMetaIf(func(mt *Meta) bool {
+		known := mt.Conversation
+		if known == "" {
+			known = mt.SessionID
+		}
+		if id == "" || id == known {
+			return false
+		}
+		mt.PreviousConversation, mt.Conversation, mt.ConversationEmpty = known, id, true
+		return true
+	})
 }
 
 func (r *Record) Status() Status {
@@ -464,11 +472,11 @@ func (r *Record) enqueue(text string, imgs []checkedImage, from protocol.Caller,
 
 // enqueueAs is enqueue with a reply link and the authority the node proved for the sender and the topic the node stamped.
 func (r *Record) enqueueAs(text string, imgs []checkedImage, from protocol.Caller, auth *authz.MessageAuthority, trace, re, topicID string) (Message, error) {
-	return r.enqueueRaw(text, imgs, from, auth, trace, re, topicID, false)
+	return r.enqueueRaw(text, imgs, from, auth, trace, re, topicID, false, false)
 }
 
-// enqueueRaw is enqueueAs that also stores whether the text goes to the harness unwrapped.
-func (r *Record) enqueueRaw(text string, imgs []checkedImage, from protocol.Caller, auth *authz.MessageAuthority, trace, re, topicID string, raw bool) (Message, error) {
+// enqueueRaw is enqueueAs that also stores whether the text goes to the harness unwrapped and whether it skips chief turn noting.
+func (r *Record) enqueueRaw(text string, imgs []checkedImage, from protocol.Caller, auth *authz.MessageAuthority, trace, re, topicID string, raw, noNote bool) (Message, error) {
 	// The lock stays held across the write, so a folder moved to the trash is never written into.
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -477,7 +485,7 @@ func (r *Record) enqueueRaw(text string, imgs []checkedImage, from protocol.Call
 	}
 	id := fmt.Sprintf("m-%06d", r.nextMsg)
 	r.nextMsg++
-	m := Message{ID: id, Text: text, From: from, Authority: auth, Trace: trace, QueuedAt: time.Now().UTC(), Re: re, Topic: topicID, RawSlash: raw}
+	m := Message{ID: id, Text: text, From: from, Authority: auth, Trace: trace, QueuedAt: time.Now().UTC(), Re: re, Topic: topicID, RawSlash: raw, NoTurnNote: noNote}
 	if len(imgs) > 0 {
 		refs, err := r.storeImages(id, imgs)
 		if err != nil {
@@ -536,24 +544,18 @@ func (r *Record) markRemoved(trash string) {
 
 // ensureGUID gives a folder from a node older than the guid one; a folder that has one is left alone.
 func (r *Record) ensureGUID() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	if r.meta.GUID != "" {
-		return nil
+	var genErr error
+	err := r.updateMetaIf(func(mt *Meta) bool {
+		if mt.GUID != "" {
+			return false
+		}
+		mt.GUID, genErr = authz.NewGUID()
+		return genErr == nil
+	})
+	if genErr != nil {
+		return genErr
 	}
-	guid, err := authz.NewGUID()
-	if err != nil {
-		return err
-	}
-	next := r.meta
-	next.GUID = guid
-	if err := writeJSON(filepath.Join(r.dir, metaFile), next); err != nil {
-		return err
-	}
-	r.meta = next
-	return nil
+	return err
 }
 
 // setReply keeps the reply of the turn that just ended, so a reader of it need not read the journal.

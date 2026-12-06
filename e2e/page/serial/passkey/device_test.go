@@ -43,14 +43,10 @@ func TestAddDevice(t *testing.T) {
 			}
 			before := credentials(t, op1)
 
-			r := op1.Op(t, "owner", "passkey", "--base", "http://localhost:"+pu.Port(), "--json")
-			if r.Exit != 0 {
-				t.Fatalf("passkey add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
 			var doc struct {
 				URL string `json:"url"`
 			}
-			r.JSON(t, &doc)
+			op1.MustOpJSON(t, &doc, "owner", "passkey", "--base", "http://localhost:"+pu.Port(), "--json")
 
 			tab := v.OpenURL(t, doc.URL)
 			tab.WebAuthn(t)

@@ -206,48 +206,37 @@ func (m *Store) BeginAsk(c protocol.Caller, method string, params json.RawMessag
 	hook := m.askHook
 	m.mu.Unlock()
 	m.logAsk(p, "asked", "", "info")
-	go m.expireAsk(p)
+	go m.afterExpiry(p.expires, nil, func() bool { return m.askOpen(p.ID) }, func() { m.endAsk(p.ID, AskExpired, "") })
 	if hook != nil {
 		hook(p.Ask)
 	}
 	return p.Ask, p.out, nil
 }
 
-// expireAsk ends the ask once the manager's clock passes its expiry.
-func (m *Store) expireAsk(p *pendingAsk) {
-	tick := time.NewTicker(250 * time.Millisecond)
-	defer tick.Stop()
-	for range tick.C {
-		if !m.clock().Before(p.expires) {
-			m.endAsk(p.ID, AskExpired, "")
-			return
-		}
-		if !m.askOpen(p.ID) {
-			return
+// findAskLocked returns the index and pending ask with id, or -1, nil. Caller holds mu.
+func (m *Store) findAskLocked(id string) (int, *pendingAsk) {
+	for i, p := range m.asks {
+		if p.ID == id {
+			return i, p
 		}
 	}
+	return -1, nil
 }
 
 func (m *Store) askOpen(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, p := range m.asks {
-		if p.ID == id {
-			return true
-		}
-	}
-	return false
+	_, p := m.findAskLocked(id)
+	return p != nil
 }
 
 // take removes the ask with id and returns it, or nil.
 func (m *Store) takeAsk(id string) *pendingAsk {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for i, p := range m.asks {
-		if p.ID == id {
-			m.asks = append(m.asks[:i:i], m.asks[i+1:]...)
-			return p
-		}
+	if i, p := m.findAskLocked(id); p != nil {
+		m.asks = append(m.asks[:i:i], m.asks[i+1:]...)
+		return p
 	}
 	return nil
 }
@@ -292,12 +281,8 @@ func (m *Store) AnswerAsk(id string, yes bool, door string) error {
 func (m *Store) isGrantAsk(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, p := range m.asks {
-		if p.ID == id {
-			return p.grantRepo != ""
-		}
-	}
-	return false
+	_, p := m.findAskLocked(id)
+	return p != nil && p.grantRepo != ""
 }
 
 func (m *Store) finishAsk(id, answer, door string) error {

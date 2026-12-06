@@ -179,6 +179,9 @@ type Caller struct {
 	ShellStarter string `json:"-"`
 	// ChiefNode is set by authz from a peer's chief_node stamp only; never read from the wire.
 	ChiefNode bool `json:"-"`
+	// OwnerRelay is set only at the node that minted a peer login, for a host node's no-session caller whose hello carried
+	// that login from the device it was minted for. Never on the wire.
+	OwnerRelay bool `json:"-"`
 }
 
 // Remote is true for a caller on another node, over the tailnet. Code that acts on where a call came from,
@@ -191,6 +194,12 @@ const TagWorker = "tag:op-worker"
 // TagChief is the tailnet tag of the chief node.
 const TagChief = "tag:op-chief"
 
+// TagHost is the tailnet tag of a host node.
+const TagHost = "tag:op"
+
+// TagHuman is the tailnet tag of the owner's client devices (the native app). It is never a node and holds no role.
+const TagHuman = "tag:op-human"
+
 // WorkerNode is true for a tailnet caller whose device carries TagWorker.
 func (c Caller) WorkerNode() bool {
 	return c.Carrier == CarrierTailnet && slices.Contains(c.Tags, TagWorker)
@@ -201,9 +210,9 @@ func (c Caller) ChiefDevice() bool {
 	return c.Carrier == CarrierTailnet && slices.Contains(c.Tags, TagChief)
 }
 
-// HostNode is true for a tailnet caller whose device carries a tag, neither TagWorker nor TagChief: a pinned host node.
+// HostNode is true for a tailnet caller whose device carries exactly TagHost and no other tag: a pinned host node.
 func (c Caller) HostNode() bool {
-	return c.Carrier == CarrierTailnet && len(c.Tags) > 0 && !c.WorkerNode() && !c.ChiefDevice()
+	return c.Carrier == CarrierTailnet && len(c.Tags) == 1 && c.Tags[0] == TagHost
 }
 
 // Privileged is true for the chief and for the human: the callers that reach the operator class.

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,19 +42,79 @@ func attachStreams(cmd *exec.Cmd, rec *Record) (stdin io.WriteCloser, stdout *os
 	return stdin, pr, []*os.File{pw, errLog}, nil
 }
 
-// record reads the harness's identity now, once, while it is surely the process of its pid.
-// Without it the harness is recorded but never ended as a leftover.
-func (p *proc) record() error {
-	pid := p.cmd.Process.Pid
+func (r inProcess) Start(ctx context.Context, rec *Record, a adapter.Adapter, resume bool, secrets []Secret) (Running, error) {
+	a = freshAdapter(a)
+	launch, tokenValue := launchOf(rec, os.Environ(), resume, secrets, r.logger)
+	if err := checkPlatformLaunch(launch); err != nil {
+		return nil, err
+	}
+	cmd, tokenR, tokenW, err := commandOf(a, rec, launch)
+	if err != nil {
+		return nil, err
+	}
+
+	stdin, pr, childEnds, err := attachStreams(cmd, rec)
+	if err != nil {
+		closeAll(tokenR, tokenW)
+		return nil, err
+	}
+	group, err := startProcCmd(cmd)
+	closeAll(childEnds...)
+	if err != nil {
+		pr.Close()
+		closeAll(tokenR, tokenW)
+		return nil, err
+	}
+	feedToken(tokenR, tokenW, tokenValue)
+
+	p := &proc{
+		rec: rec, a: a, logger: r.logger, cmd: cmd, stdin: stdin, pgid: cmd.Process.Pid, group: group,
+		exited: make(chan struct{}), pumpDone: make(chan struct{}), done: make(chan struct{}),
+	}
+	if err := r.recordStarted(rec, cmd.Process.Pid, "session.start", "harness"); err != nil {
+		p.cleanupStart()
+		pr.Close()
+		return nil, err
+	}
+	go p.reap()
+	go p.pump(pr)
+	p.open(launch)
+	go p.finish()
+	return p, nil
+}
+
+// recordStarted reads the process's identity now, once, while it is surely the process of its pid,
+// and writes the identity that recovery checks before it ends a leftover.
+func (r inProcess) recordStarted(rec *Record, pid int, op, kind string) error {
 	started := time.Now().UTC()
 	id, idErr := osproc.Read(pid)
 	if idErr != nil {
-		_ = p.logger.Log(telemetry.Entry{Time: time.Now(), Level: "warn", Op: "session.start", Status: "error",
-			Msg:   fmt.Sprintf("cannot read the identity of the harness of %s, pid %d", p.rec.Name(), pid),
-			Trace: telemetry.NewTrace(), Error: idErr.Error(), Session: p.rec.Name()})
+		_ = r.logger.Log(telemetry.Entry{Time: time.Now(), Level: "warn", Op: op, Status: "error",
+			Msg:   fmt.Sprintf("cannot read the identity of the %s of %s, pid %d", kind, rec.Name(), pid),
+			Trace: telemetry.NewTrace(), Error: idErr.Error(), Session: rec.Name()})
 		id = osproc.Identity{}
 	}
-	return recordProcess(p.rec, pid, started, id)
+	favourSurvival(pid)
+	return rec.Update(Event{}, func(s *Status) {
+		s.PID, s.PGID, s.StartedAt = pid, pid, &started
+		s.ProcStart, s.Cmdline = id.Start, id.Cmdline
+		s.Effort = ""
+	})
+}
+
+func waitGrace(ctx context.Context, exited <-chan struct{}) {
+	select {
+	case <-exited:
+		return
+	default:
+	}
+	grace := time.NewTimer(stopGrace)
+	defer grace.Stop()
+	select {
+	case <-exited:
+	case <-grace.C:
+	case <-ctx.Done():
+	}
 }
 
 func (p *proc) reap() {
@@ -220,6 +281,17 @@ func launchOf(rec *Record, env []string, resume bool, secrets []Secret, logger t
 	}
 	if resume {
 		launch.Conversation = meta.Conversation
+		// A terminal where no line was submitted leaves no conversation, and the tool refuses to resume
+		// one it does not hold: with no message received, the tool's own file decides.
+		if keeper, ok := keeperOf(meta.Adapter); ok && rec.Status().Received == 0 {
+			id := meta.Conversation
+			if id == "" {
+				id = meta.SessionID
+			}
+			if !keeper.HasConversation(append(slices.Clone(env), configEnv...), id) {
+				launch.Resume, launch.SessionID = false, id
+			}
+		}
 	} else if meta.ConversationEmpty {
 		// The old id holds a conversation; the empty one is free, and the next conversation takes it,
 		// unless the tool already wrote a file for it: that one it resumes.
@@ -279,29 +351,6 @@ func feedToken(tokenR, tokenW *os.File, value string) {
 		defer tokenW.Close()
 		_, _ = io.WriteString(tokenW, value)
 	}()
-}
-
-// recordTerminal reads the identity of a terminal's process and records it, as record does for a harness.
-func (r inProcess) recordTerminal(rec *Record, pid int) error {
-	started := time.Now().UTC()
-	id, idErr := osproc.Read(pid)
-	if idErr != nil {
-		_ = r.logger.Log(telemetry.Entry{Time: time.Now(), Level: "warn", Op: "session.attach", Status: "error",
-			Msg:   fmt.Sprintf("cannot read the identity of the terminal of %s, pid %d", rec.Name(), pid),
-			Trace: telemetry.NewTrace(), Error: idErr.Error(), Session: rec.Name()})
-		id = osproc.Identity{}
-	}
-	return recordProcess(rec, pid, started, id)
-}
-
-// recordProcess writes the identity that recovery checks before it ends a leftover.
-func recordProcess(rec *Record, pid int, started time.Time, id osproc.Identity) error {
-	favourSurvival(pid)
-	return rec.Update(Event{}, func(s *Status) {
-		s.PID, s.PGID, s.StartedAt = pid, pid, &started
-		s.ProcStart, s.Cmdline = id.Start, id.Cmdline
-		s.Effort = ""
-	})
 }
 
 func closeAll(files ...*os.File) {
@@ -417,6 +466,12 @@ func keeperOf(name string) (adapter.ConversationKeeper, bool) {
 	}
 	k, ok := a.(adapter.ConversationKeeper)
 	return k, ok
+}
+
+// favourSurvival makes the kernel's OOM killer pick a session before the node. An unprivileged process can only raise the value, so
+// the sessions are raised and the node keeps its own. Where there is no /proc the write fails and nothing changes.
+func favourSurvival(pid int) {
+	_ = os.WriteFile("/proc/"+strconv.Itoa(pid)+"/oom_score_adj", []byte("500"), 0o644)
 }
 
 // resolveHome replaces {home} in each value with home; it returns vals unchanged when home is empty.

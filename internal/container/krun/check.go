@@ -15,26 +15,13 @@ const kvmPath = "/dev/kvm"
 // krunPaths are where podman looks for a runtime called krun besides PATH.
 var krunPaths = []string{"/usr/bin/krun", "/usr/local/bin/krun"}
 
-type unavailable struct{ why string }
-
-func (e unavailable) Error() string        { return "krun is not available: " + e.why }
-func (e unavailable) Is(target error) bool { return target == container.ErrUnavailable }
-
-// missingPodman matches ErrNotInstalled, so the install advice is the hint, and words itself for podman.
-type missingPodman struct{ bin string }
-
-func (e missingPodman) Error() string { return "krun is not available: " + e.bin + " is not installed" }
-func (e missingPodman) Is(target error) bool {
-	return target == container.ErrNotInstalled || target == container.ErrUnavailable
-}
-
 // Check names the first missing piece: podman, the libkrun runtime, or access to /dev/kvm.
 func (r *Runtime) Check(ctx context.Context) error {
 	return check(runtime.GOOS, probes{
 		lookPath: exec.LookPath,
 		stat:     func(p string) bool { _, err := os.Stat(p); return err == nil },
 		openKVM:  openKVM,
-		bin:      r.bin,
+		bin:      r.Bin,
 	})
 }
 
@@ -47,19 +34,19 @@ type probes struct {
 
 func check(goos string, p probes) error {
 	if goos != "linux" {
-		return unavailable{"the krun engine runs on Linux only; on a Mac `--isolation vm` uses Apple's container"}
+		return container.Unavailable("krun is not available: the krun engine runs on Linux only; on a Mac `--isolation vm` uses Apple's container")
 	}
 	if _, err := p.lookPath(p.bin); err != nil {
-		return missingPodman{p.bin}
+		return container.NotInstalledWith("krun is not available: " + p.bin + " is not installed")
 	}
 	if _, err := p.lookPath(runtimeName); err != nil && !anyStat(p.stat, krunPaths) {
-		return unavailable{"the libkrun runtime is not installed (no krun next to podman)"}
+		return container.Unavailable("krun is not available: the libkrun runtime is not installed (no krun next to podman)")
 	}
 	if err := p.openKVM(); err != nil {
 		if os.IsNotExist(err) {
-			return unavailable{kvmPath + " does not exist: this machine has no KVM, or virtualization is off"}
+			return container.Unavailable("krun is not available: " + kvmPath + " does not exist: this machine has no KVM, or virtualization is off")
 		}
-		return unavailable{"this account cannot use " + kvmPath + " (" + err.Error() + ")"}
+		return container.Unavailable("krun is not available: this account cannot use " + kvmPath + " (" + err.Error() + ")")
 	}
 	return nil
 }

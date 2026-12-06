@@ -58,12 +58,9 @@ func hostAddNode(deps base.Deps, c base.Call) (base.Result, error) {
 	if _, joined, err := mesh.LoadConfig(deps.StateDir); err != nil || !joined {
 		return base.Result{}, base.Failed("run: op node join", "this machine has not joined a tailnet")
 	}
-	conn, err := link.ConnectPeer(context.Background(), deps, name, c.Trace)
+	conn, err := link.ConnectPeerNamed(context.Background(), deps, name, c.Trace)
 	if err != nil {
 		return base.Result{}, err
-	}
-	if conn == nil {
-		return base.Result{}, base.Failed("run: op node ls", "cannot reach %s on the tailnet: no peer named %s", name, name)
 	}
 	defer conn.Close()
 	hello := conn.Hello
@@ -180,7 +177,11 @@ func nodeRow(deps base.Deps, name, verb string) (hosts.Host, error) {
 	}
 	h, ok := file.Find(name)
 	if !ok {
-		return hosts.Host{}, hostenv.HostNotFound(name)
+		err := hostenv.HostNotFound(name)
+		if verb == "rm" {
+			err.Hint = "run: op node ls; a tailnet device with no host entry goes with: op container rm " + name + " --destroy"
+		}
+		return hosts.Host{}, err
 	}
 	if h.Kind != hosts.KindNode {
 		return hosts.Host{}, base.Usage("run: op container "+verb+" "+name, "host %q is a %s host, not a node", name, h.Kind)

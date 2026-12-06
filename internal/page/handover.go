@@ -6,24 +6,17 @@ import "context"
 // Unlike Close it keeps s.ctx alive, so Reopen can serve again after a rollback.
 func (s *Service) CloseFor(ctx context.Context, reason string) error {
 	s.mu.Lock()
-	hs := s.http
 	if !s.running {
 		s.mu.Unlock()
 		return nil
 	}
 	s.reopen = true
-	if s.tlsRun.stopRefresh != nil {
-		s.tlsRun.stopRefresh()
+	if s.tlsRun.stopWarm != nil {
+		s.tlsRun.stopWarm()
 	}
-	socks := make([]*wsConn, 0, len(s.sockets))
-	for w := range s.sockets {
-		socks = append(socks, w)
-	}
+	hs, socks := s.http, s.snapshotSocketsLocked()
 	s.mu.Unlock()
-	_ = hs.Close()
-	for _, w := range socks {
-		w.close(closeNormal)
-	}
+	closeTransport(hs, socks)
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()

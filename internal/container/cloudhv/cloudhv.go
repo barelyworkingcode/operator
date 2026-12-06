@@ -6,8 +6,6 @@ package cloudhv
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +21,7 @@ import (
 	"barelyworkingcode/operator/internal/atomicfile"
 	"barelyworkingcode/operator/internal/container"
 	"barelyworkingcode/operator/internal/hosts"
+	"barelyworkingcode/operator/internal/proc"
 	"barelyworkingcode/operator/internal/state"
 	"barelyworkingcode/operator/internal/vminit"
 )
@@ -60,10 +59,6 @@ func (e *Error) Is(target error) bool { return e.kind != nil && target == e.kind
 
 func unavailable(op, format string, a ...any) error {
 	return &Error{Op: op, Msg: fmt.Sprintf(format, a...), kind: container.ErrUnavailable}
-}
-
-func (e missingBin) Is(target error) bool {
-	return target == container.ErrNotInstalled || target == container.ErrUnavailable
 }
 
 func notFound(op, name string) error {
@@ -311,7 +306,7 @@ func (r *Runtime) launch(ctx context.Context, name string) (err error) {
 			}
 		}()
 	}
-	token, err := newToken()
+	token, err := container.NewToken()
 	if err != nil {
 		return err
 	}
@@ -474,14 +469,7 @@ func (r *Runtime) Stop(ctx context.Context, name string) error {
 }
 
 func (r *Runtime) waitGone(ctx context.Context, name string, bound time.Duration) bool {
-	deadline := time.Now().Add(bound)
-	for r.alive(name) {
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return false
-		}
-		time.Sleep(pollStep)
-	}
-	return true
+	return proc.WaitGone(ctx, bound, pollStep, func() bool { return !r.alive(name) })
 }
 
 // settle records a VM that is not running: its TAP goes back to the pool and the time it ended is kept.
@@ -597,14 +585,6 @@ func (r *Runtime) CreateVolume(context.Context, string, map[string]string) error
 }
 
 func (r *Runtime) RemoveVolume(_ context.Context, name string) error { return notFound("volume", name) }
-
-func newToken() (string, error) {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
-}
 
 // memoryMiB reads a size such as 2g, 512m or 4096 (MiB); "" is the default.
 func memoryMiB(s string) (int, error) {

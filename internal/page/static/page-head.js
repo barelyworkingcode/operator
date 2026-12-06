@@ -565,9 +565,10 @@ function pane(p){
   const s = p.sid && sessOf(p.sid);
   const sx = p.kind==="session" ? chatCtx(s,p.chief) : null;
   stampRole(e,p.kind==="session" ? roleOf(s) : "");
-  if(sx && (s.terminal || termOn.has(s.id))){ e.dataset.terminal="1"; shown.add(p.sid); }
+  if(sx && (s.terminal || sx.asTerm)){ e.dataset.terminal="1"; shown.add(p.sid); }
   if(sx) syncHead(h,p,s,sx);
   else h.innerHTML = `<span class="ptitle">${esc(label(p))}</span><span class="sp"></span>`;
+  if(p.kind==="nodes") h.appendChild(pinButton());
   if(p.kind==="mockup"){ e.dataset.state="loading"; mockupHead(h,p); }
   h.title = TAP+" to zoom";
   if(p.kind==="session" && !p.chief && !isNarrow()){
@@ -584,17 +585,19 @@ function pane(p){
     if(ev.timeStamp-lastTap<350){ lastTap=-1e9; zoomTo(p.id,e); } else lastTap=ev.timeStamp;
   });
   const b = el("div","pbody");
-  if(p.kind==="status") statusBody(b);
-  else if(p.kind==="nodes") nodesBody(b);
+  if(INPLACE.has(p.kind)) patchBody(p.kind,b);
   else if(p.kind==="session") chatBody(b,s,sx);
-  else if(p.kind==="nochief") noChiefBody(b);
   else if(p.kind==="mockup") mockupBody(b,mockupOf(p.mid));
   else b.appendChild(el("div","empty-note","Open a session from Nodes"));
   e.append(h,b); e._head=h; e._body=b; return e;
 }
-function noChiefBody(b){
-  const host=NODES.find(n=>n.name===LOCAL&&n.online) ? LOCAL : ((NODES.find(n=>n.online)||{}).name||LOCAL);
-  b.appendChild(el("div","empty-note",`No chief of staff is running. Start one with<br><code>${esc("op start "+host+" claude --dir <dir> --role chief")}</code>`));
+function pinButton(){
+  const b=el("button","iconbtn pinbtn",`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6l-1 6 4 4H6l4-4zM12 13v8"/></svg>`);
+  b.type="button"; b.dataset.act="pane-pin";
+  const paint=()=>{ const on=sidePinned(); b.setAttribute("aria-pressed",String(on)); b.title=on?"Unpin: fold the Overview away":"Pin the Overview"; b.setAttribute("aria-label",b.title); };
+  paint();
+  b.addEventListener("click",ev=>{ ev.stopPropagation(); setPinned(!sidePinned()); paint(); });
+  return b;
 }
 // Reload asks the node for a fresh token (the old one ends) and points the frame at the new url; close ends the pane on every device.
 function mockupHead(h,p){

@@ -8,18 +8,16 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync"
 	"time"
 
 	"barelyworkingcode/operator/internal/container"
 )
 
 const (
-	opPath     = "/usr/local/bin/op"
-	opUser     = "dev"
-	opWorkDir  = "/work"
-	stderrKeep = 1024
-	writeWait  = 2 * time.Second
+	opPath    = "/usr/local/bin/op"
+	opUser    = "dev"
+	opWorkDir = "/work"
+	writeWait = 2 * time.Second
 )
 
 // Exit codes a shell gives for a command it cannot find or cannot run. The
@@ -273,26 +271,6 @@ func (c channelConn) Close() error {
 func (c channelConn) exitError() error {
 	code, stderr, err := c.ch.Exit()
 	return execExitError(code, stderr, err, c.host)
-}
-
-type keepWriter struct {
-	mu  sync.Mutex
-	buf []byte
-}
-
-func (k *keepWriter) Write(b []byte) (int, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if room := stderrKeep - len(k.buf); room > 0 {
-		k.buf = append(k.buf, b[:min(room, len(b))]...)
-	}
-	return len(b), nil
-}
-
-func (k *keepWriter) String() string {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return strings.TrimSpace(strings.ToValidUTF8(string(k.buf), ""))
 }
 
 // execExitError is nil for a clean exit.

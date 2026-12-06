@@ -12,7 +12,6 @@
   const FONTS = [["system", "System"], ["rounded", "Rounded"], ["serif", "Serif"]];
   const FOLD_ROWS = ["inbound", "summary", "reminder", "echo"];
 
-  function mk(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function btn(cls, text) { const b = mk("button", cls, text); b.type = "button"; return b; }
   function group(name, label, cls) { const g = mk("span", cls); g.setAttribute("role", "group"); g.setAttribute("aria-label", label); g.dataset.pref = name; return g; }
   function row(label, control, note) {
@@ -28,15 +27,13 @@
 
   // foldExpand is the stored list of kinds that start open, with "all" written out in full.
   function foldExpand() {
-    let v = null;
-    try { v = JSON.parse(localStorage.getItem(FOLD_KEY)); } catch (e) { v = null; }
-    const a = v && Array.isArray(v.expand) ? v.expand : [];
+    const v = lsGet(FOLD_KEY), a = v && Array.isArray(v.expand) ? v.expand : [];
     return a.includes("all") ? FOLD_KINDS.concat(a.filter(k => k !== "all" && !FOLD_KINDS.includes(k))) : a;
   }
   function foldToggle(kind) {
     const a = foldExpand(), i = a.indexOf(kind);
     if (i >= 0) a.splice(i, 1); else a.push(kind);
-    try { localStorage.setItem(FOLD_KEY, JSON.stringify({expand: a})); } catch (e) { /* storage is blocked: the chip stays as it was */ }
+    lsSet(FOLD_KEY, {expand: a});
     sync();
     publish("fold");
   }
@@ -80,7 +77,7 @@
 
   function reset() {
     opPrefs.reset();
-    try { localStorage.removeItem(FOLD_KEY); } catch (e) { /* nothing stored */ }
+    lsSet(FOLD_KEY, null);
     sync();
     publish("fold");
   }

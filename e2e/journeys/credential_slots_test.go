@@ -6,7 +6,6 @@ package journeys
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,12 +21,8 @@ func TestJourneyCredentialSlots(t *testing.T) {
 	opc := f.StartNode(t, "opc", fx.NoJoin())
 	opn := f.StartNode(t, "opn", fx.NoJoin(), fx.NoTool(), fx.ContainerNode(t))
 	net := filepath.Join(fx.Root(), "net-"+fx.Name(t, "cs"))
-	if r := opc.Op(t, "node", "join", "--loop", net, "--name", opc.Name, "--tag", "tag:op-chief"); r.Exit != 0 {
-		t.Fatalf("join %s: exit %d: %s%s", opc.Name, r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := opn.Op(t, "node", "join", "--loop", net, "--name", opn.Name, "--tag", "tag:op-worker"); r.Exit != 0 {
-		t.Fatalf("join %s: exit %d: %s%s", opn.Name, r.Exit, r.Stdout, r.Stderr)
-	}
+	opc.MustOp(t, "node", "join", "--loop", net, "--name", opc.Name, "--tag", "tag:op-chief")
+	opn.MustOp(t, "node", "join", "--loop", net, "--name", opn.Name, "--tag", "tag:op-worker")
 	tool, sess := fx.Name(t, "cstool"), fx.Name(t, "csw")
 	value := "optest-fake-" + fx.Name(t, "v")
 	src := filepath.Join(t.TempDir(), "login.json")
@@ -37,26 +32,20 @@ func TestJourneyCredentialSlots(t *testing.T) {
 	dir := t.TempDir()
 	sum := sha256.Sum256([]byte(value))
 	digest := hex.EncodeToString(sum[:])
-	ok := func(t *testing.T, r fx.Result) {
-		t.Helper()
-		if r.Exit != 0 {
-			t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-	}
 	for _, a := range [][]string{{"node", "add", opn.Name}, {"node", "set", opn.Name, "--isolation", "container", "--offers", "container=docker"}} {
-		ok(t, opc.Op(t, a...))
+		opc.MustOp(t, a...)
 	}
 	authFile := filepath.Join(opn.Home, ".codex", "auth.json")
 	t.Cleanup(func() { opn.Op(t, "kill", sess) })
 
 	t.Run("1 the chief holds the login and the node takes the slot", func(t *testing.T) {
-		ok(t, opc.Op(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(opc.Home, "chief")))
-		ok(t, opc.Op(t, "start", "chief"))
-		ok(t, opc.Op(t, "tool", "add", "local", tool, "--adapter", "codex", "--path", f.Standin))
-		ok(t, opc.Op(t, "secret", "add", "codex-auth", "--path", src))
-		ok(t, opn.Op(t, "tool", "add", "local", tool, "--adapter", "codex", "--path", f.Standin))
-		ok(t, opn.Op(t, "start", "local", tool, "--dir", dir, "--name", sess, "--", `standin sh echo $(sha256sum "$HOME/.codex/auth.json") $(`+fx.Bin("op")+` whoami --json)`))
-		ok(t, opn.Op(t, "wait", sess, "--timeout", "30s"))
+		opc.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(opc.Home, "chief"))
+		opc.MustOp(t, "start", "chief")
+		opc.MustOp(t, "tool", "add", "local", tool, "--adapter", "codex", "--path", f.Standin)
+		opc.MustOp(t, "secret", "add", "codex-auth", "--path", src)
+		opn.MustOp(t, "tool", "add", "local", tool, "--adapter", "codex", "--path", f.Standin)
+		opn.MustOp(t, "start", "local", tool, "--dir", dir, "--name", sess, "--", `standin sh echo $(sha256sum "$HOME/.codex/auth.json") $(`+fx.Bin("op")+` whoami --json)`)
+		opn.MustOp(t, "wait", sess, "--timeout", "30s")
 		p := opn.Op(t, "peek", sess, "-n", "20")
 		if p.Exit != 0 || !strings.Contains(p.Stdout, digest) {
 			t.Fatalf("auth.json in the session does not match the chief's copy (digest compare): peek exit %d", p.Exit)
@@ -67,23 +56,15 @@ func TestJourneyCredentialSlots(t *testing.T) {
 		}
 	})
 	t.Run("2 after stop the file is gone and no secret is on disk", func(t *testing.T) {
-		ok(t, opn.Op(t, "stop", sess))
+		opn.MustOp(t, "stop", sess)
 		if _, err := os.Stat(authFile); !os.IsNotExist(err) {
 			t.Fatalf("auth.json still exists after stop: %v", err)
 		}
-		filepath.WalkDir(filepath.Join(opn.Home, ".op"), func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !d.Type().IsRegular() {
-				return nil
-			}
-			if b, e := os.ReadFile(path); e == nil && strings.Contains(string(b), value) {
-				t.Errorf("a file under the node's state folder holds the secret value: %s", path)
-			}
-			return nil
-		})
+		fx.AssertNoSecretLeak(t, filepath.Join(opn.Home, ".op"), value)
 	})
 	t.Run("3 a refresh on the node reaches the chief and the next node", func(t *testing.T) {
 		opm := f.StartNode(t, "opm", fx.NoJoin(), fx.NoTool(), fx.ContainerNode(t))
-		ok(t, opm.Op(t, "node", "join", "--loop", net, "--name", opm.Name))
+		opm.MustOp(t, "node", "join", "--loop", net, "--name", opm.Name)
 		fresh := "optest-fake-" + fx.Name(t, "v2")
 		newSrc := filepath.Join(t.TempDir(), "fresh.json")
 		if err := os.WriteFile(newSrc, []byte(fresh), 0o600); err != nil {
@@ -93,8 +74,8 @@ func TestJourneyCredentialSlots(t *testing.T) {
 		freshDigest := hex.EncodeToString(freshSum[:])
 		s2, s3 := fx.Name(t, "csw2"), fx.Name(t, "csw3")
 		t.Cleanup(func() { opn.Op(t, "kill", s2); opm.Op(t, "kill", s3) })
-		ok(t, opn.Op(t, "start", "local", tool, "--dir", dir, "--name", s2, "--", `standin sh cp '`+newSrc+`' "$HOME/.codex/auth.json"`))
-		ok(t, opn.Op(t, "wait", s2, "--timeout", "30s"))
+		opn.MustOp(t, "start", "local", tool, "--dir", dir, "--name", s2, "--", `standin sh cp '`+newSrc+`' "$HOME/.codex/auth.json"`)
+		opn.MustOp(t, "wait", s2, "--timeout", "30s")
 		fx.Eventually(t, 60*time.Second, func() bool {
 			b, err := os.ReadFile(src)
 			if err != nil {
@@ -111,8 +92,8 @@ func TestJourneyCredentialSlots(t *testing.T) {
 			r := opm.Op(t, "tool", "ls", "local", "--json")
 			return r.Exit == 0 && strings.Contains(r.Stdout, `"`+tool+`"`)
 		})
-		ok(t, opm.Op(t, "start", "local", tool, "--dir", dir, "--name", s3, "--", `standin sh sha256sum "$HOME/.codex/auth.json"`))
-		ok(t, opm.Op(t, "wait", s3, "--timeout", "30s"))
+		opm.MustOp(t, "start", "local", tool, "--dir", dir, "--name", s3, "--", `standin sh sha256sum "$HOME/.codex/auth.json"`)
+		opm.MustOp(t, "wait", s3, "--timeout", "30s")
 		if p := opm.Op(t, "peek", s3, "-n", "20"); p.Exit != 0 || !strings.Contains(p.Stdout, freshDigest) {
 			t.Fatalf("auth.json on the second node does not match the refreshed login (digest compare): peek exit %d", p.Exit)
 		}
@@ -134,29 +115,29 @@ func TestJourneyCredentialSlots(t *testing.T) {
 		agySess := fx.Name(t, "csagw")
 		agyFile := filepath.Join(opn.Home, agyRel)
 		t.Cleanup(func() { opn.Op(t, "kill", agySess) })
-		ok(t, opc.Op(t, "tool", "add", "local", agyTool, "--adapter", "agy", "--path", f.Standin))
-		ok(t, opc.Op(t, "secret", "add", "agy-oauth", "--path", agySrc))
-		ok(t, opn.Op(t, "tool", "add", "local", agyTool, "--adapter", "agy", "--path", f.Standin))
-		ok(t, opn.Op(t, "start", "local", agyTool, "--dir", dir, "--name", agySess, "--", agyCmd))
-		ok(t, opn.Op(t, "wait", agySess, "--timeout", "30s"))
+		opc.MustOp(t, "tool", "add", "local", agyTool, "--adapter", "agy", "--path", f.Standin)
+		opc.MustOp(t, "secret", "add", "agy-oauth", "--path", agySrc)
+		opn.MustOp(t, "tool", "add", "local", agyTool, "--adapter", "agy", "--path", f.Standin)
+		opn.MustOp(t, "start", "local", agyTool, "--dir", dir, "--name", agySess, "--", agyCmd)
+		opn.MustOp(t, "wait", agySess, "--timeout", "30s")
 		if p := opn.Op(t, "peek", agySess, "-n", "20"); p.Exit != 0 || !strings.Contains(p.Stdout, agyDigest) {
 			t.Fatalf("agy token in the session does not match the chief's copy (digest compare): peek exit %d", p.Exit)
 		}
-		ok(t, opn.Op(t, "stop", agySess))
+		opn.MustOp(t, "stop", agySess)
 		if _, err := os.Stat(agyFile); !os.IsNotExist(err) {
 			t.Fatalf("agy token still exists after stop: %v", err)
 		}
 	})
 
 	oph := f.StartNode(t, "oph", fx.NoJoin(), fx.NoTool())
-	ok(t, oph.Op(t, "node", "join", "--loop", net, "--name", oph.Name, "--tag", "tag:op"))
-	ok(t, opc.Op(t, "node", "add", oph.Name))
-	ok(t, opc.Op(t, "node", "set", oph.Name, "--isolation", "host", "--offers", "container=docker"))
+	oph.MustOp(t, "node", "join", "--loop", net, "--name", oph.Name, "--tag", "tag:op")
+	opc.MustOp(t, "node", "add", oph.Name)
+	opc.MustOp(t, "node", "set", oph.Name, "--isolation", "host", "--offers", "container=docker")
 	hostFile := filepath.Join(oph.Home, agyRel)
 	hostStart := func(t *testing.T, name, cmd string) {
 		t.Helper()
 		t.Cleanup(func() { oph.Op(t, "kill", name) })
-		ok(t, oph.Op(t, "start", "local", agyTool, "--dir", dir, "--name", name, "--", cmd))
+		oph.MustOp(t, "start", "local", agyTool, "--dir", dir, "--name", name, "--", cmd)
 	}
 	t.Run("5 a host node replaces a hand-placed agy token and removes it at stop", func(t *testing.T) {
 		fx.Eventually(t, 30*time.Second, func() bool {
@@ -175,11 +156,11 @@ func TestJourneyCredentialSlots(t *testing.T) {
 		}
 		s := fx.Name(t, "csh")
 		hostStart(t, s, agyCmd)
-		ok(t, oph.Op(t, "wait", s, "--timeout", "30s"))
+		oph.MustOp(t, "wait", s, "--timeout", "30s")
 		if p := oph.Op(t, "peek", s, "-n", "20"); p.Exit != 0 || !strings.Contains(p.Stdout, agyDigest) {
 			t.Fatalf("agy token in the host session does not match the chief's copy (digest compare): peek exit %d", p.Exit)
 		}
-		ok(t, oph.Op(t, "stop", s))
+		oph.MustOp(t, "stop", s)
 		if _, err := os.Stat(hostFile); !os.IsNotExist(err) {
 			t.Fatalf("agy token still exists on the host after stop: %v", err)
 		}
@@ -188,13 +169,13 @@ func TestJourneyCredentialSlots(t *testing.T) {
 		h1, h2 := fx.Name(t, "csh1"), fx.Name(t, "csh2")
 		hostStart(t, h1, agyCmd)
 		hostStart(t, h2, agyCmd)
-		ok(t, oph.Op(t, "wait", h1, "--timeout", "30s"))
-		ok(t, oph.Op(t, "wait", h2, "--timeout", "30s"))
-		ok(t, oph.Op(t, "stop", h1))
+		oph.MustOp(t, "wait", h1, "--timeout", "30s")
+		oph.MustOp(t, "wait", h2, "--timeout", "30s")
+		oph.MustOp(t, "stop", h1)
 		if _, err := os.Stat(hostFile); err != nil {
 			t.Fatalf("agy token gone while a second host session still runs: %v", err)
 		}
-		ok(t, oph.Op(t, "stop", h2))
+		oph.MustOp(t, "stop", h2)
 		if _, err := os.Stat(hostFile); !os.IsNotExist(err) {
 			t.Fatalf("agy token still exists after the last host session stopped: %v", err)
 		}
@@ -208,8 +189,8 @@ func TestJourneyCredentialSlots(t *testing.T) {
 		freshDigest := digestOf([]byte(fresh))
 		s := fx.Name(t, "csh3")
 		hostStart(t, s, `standin sh cp '`+freshSrc+`' "$HOME/`+agyRel+`"`)
-		ok(t, oph.Op(t, "wait", s, "--timeout", "30s"))
-		ok(t, oph.Op(t, "stop", s))
+		oph.MustOp(t, "wait", s, "--timeout", "30s")
+		oph.MustOp(t, "stop", s)
 		fx.Eventually(t, 30*time.Second, func() bool {
 			b, err := os.ReadFile(agySrc)
 			return err == nil && digestOf(b) == freshDigest
@@ -229,9 +210,9 @@ func TestJourneyCredentialSlots(t *testing.T) {
 		}
 		s := fx.Name(t, "csc")
 		t.Cleanup(func() { opc.Op(t, "kill", s) })
-		ok(t, opc.Op(t, "start", "local", agyTool, "--dir", dir, "--name", s, "--", "standin sh true"))
-		ok(t, opc.Op(t, "wait", s, "--timeout", "30s"))
-		ok(t, opc.Op(t, "stop", s))
+		opc.MustOp(t, "start", "local", agyTool, "--dir", dir, "--name", s, "--", "standin sh true")
+		opc.MustOp(t, "wait", s, "--timeout", "30s")
+		opc.MustOp(t, "stop", s)
 		b, err := os.ReadFile(chiefFile)
 		if err != nil || digestOf(b) != digestOf([]byte(own)) {
 			t.Fatalf("the chief's own agy token changed or is gone (digest compare): %v", err)
@@ -240,13 +221,13 @@ func TestJourneyCredentialSlots(t *testing.T) {
 	t.Run("9 a project with a same-name env binding still gets the codex file slot", func(t *testing.T) {
 		proj, s := fx.Name(t, "csproj"), fx.Name(t, "csp")
 		t.Cleanup(func() { oph.Op(t, "kill", s); opc.Op(t, "project", "rm", proj) })
-		ok(t, opc.Op(t, "project", "create", proj, "--scope", "local", "--node", oph.Name, "--dir", dir, "--tool", tool, "--secret", "codex-auth=env:CODEX_AUTH_JSON"))
+		opc.MustOp(t, "project", "create", proj, "--scope", "local", "--node", oph.Name, "--dir", dir, "--tool", tool, "--secret", "codex-auth=env:CODEX_AUTH_JSON")
 		fx.Eventually(t, 15*time.Second, func() bool {
 			r := oph.Op(t, "project", "ls", "--json")
 			return r.Exit == 0 && strings.Contains(r.Stdout, `"`+proj+`"`)
 		})
-		ok(t, oph.Op(t, "project", "launch", proj, "--name", s, "--", `standin sh sha256sum "$HOME/.codex/auth.json"`))
-		ok(t, oph.Op(t, "wait", s, "--timeout", "30s"))
+		oph.MustOp(t, "project", "launch", proj, "--name", s, "--", `standin sh sha256sum "$HOME/.codex/auth.json"`)
+		oph.MustOp(t, "wait", s, "--timeout", "30s")
 		b, err := os.ReadFile(src)
 		if err != nil {
 			t.Fatal(err)
@@ -254,7 +235,7 @@ func TestJourneyCredentialSlots(t *testing.T) {
 		if p := oph.Op(t, "peek", s, "-n", "20"); p.Exit != 0 || !strings.Contains(p.Stdout, digestOf(b)) {
 			t.Fatalf("auth.json in project session with env binding does not match chief's copy (digest compare): peek exit %d", p.Exit)
 		}
-		ok(t, oph.Op(t, "stop", s))
+		oph.MustOp(t, "stop", s)
 		if _, err := os.Stat(filepath.Join(oph.Home, ".codex", "auth.json")); !os.IsNotExist(err) {
 			t.Fatalf("auth.json still exists on the host after stop: %v", err)
 		}

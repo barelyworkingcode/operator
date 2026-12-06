@@ -23,14 +23,10 @@ func list(t *testing.T, n *fx.Node, host ...string) map[string]entry {
 	if len(host) > 0 {
 		args = append(args, "--host", host[0])
 	}
-	r := n.Op(t, args...)
-	if r.Exit != 0 {
-		t.Fatalf("service ls: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Services []entry `json:"services"`
 	}
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, args...)
 	m := map[string]entry{}
 	for _, s := range doc.Services {
 		m[s.Interface] = s
@@ -41,11 +37,8 @@ func list(t *testing.T, n *fx.Node, host ...string) map[string]entry {
 // add offers an upper-casing service (tr a-z A-Z through sh: the command's stdin and stdout are null) and removes it when the test ends.
 func add(t *testing.T, n *fx.Node, iface string) {
 	t.Helper()
-	r := n.Op(t, "service", "add", iface, "--in", "text/plain", "--out", "text/plain",
+	n.MustOp(t, "service", "add", iface, "--in", "text/plain", "--out", "text/plain",
 		"--cmd", "/bin/sh", "--arg", "-c", "--arg", `tr a-z A-Z < "$OP_INPUT" > "$OP_OUTPUT"`)
-	if r.Exit != 0 {
-		t.Fatalf("service add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	t.Cleanup(func() { n.Op(t, "service", "rm", iface) })
 }
 

@@ -15,7 +15,7 @@ import (
 // chooses the thread id and writes its rollout at the first turn, so the node learns the id by
 // reading CODEX_HOME/sessions after the terminal ends. A terminal that held no turn leaves no rollout.
 func adoptTerminalConversation(rec *Record, a adapter.Adapter, since time.Time) error {
-	if !a.Caps().ReportsConversation || rec.Meta().Conversation != "" || since.IsZero() {
+	if a.Name() != "codex-app-server" || rec.Meta().Conversation != "" || since.IsZero() {
 		return nil
 	}
 	id := newestRollout(codexHome(), rec.Meta().Dir, since)

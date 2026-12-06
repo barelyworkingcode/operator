@@ -7,6 +7,7 @@ import (
 
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/container"
+	"barelyworkingcode/operator/internal/container/runtimes"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/workers"
 )
@@ -83,4 +84,22 @@ func UnavailableHint(rt container.Runtime, err error) string {
 		return rt.Advice(container.AdviceInstall, "")
 	}
 	return rt.Advice(container.AdviceStart, "")
+}
+
+// ForEachInventory visits every container runtime supported on this OS; inv is nil if rt lacks Inventory.
+func ForEachInventory(deps base.Deps, fn func(name string, rt container.Runtime, inv container.Inventory) error) error {
+	for _, name := range container.Known() {
+		if !runtimes.SupportsOS(name, runtime.GOOS) {
+			continue
+		}
+		rt, err := deps.Runtimes(name)
+		if err != nil {
+			return err
+		}
+		inv, _ := rt.(container.Inventory)
+		if err := fn(name, rt, inv); err != nil {
+			return err
+		}
+	}
+	return nil
 }

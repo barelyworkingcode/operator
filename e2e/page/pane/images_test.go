@@ -32,7 +32,7 @@ func TestSendImage(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		name := op1.Session(t)
 		op1.WaitState(t, name, "idle")
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 
 		tab.WaitSel(t, pane+` textarea[name="message"]:not([disabled])`)
 		tab.FileInput(t, pane+" form.compose input.imgfile", page.File{Name: "shot.png", Type: "image/png", Data: smallPNG(t)})
@@ -67,20 +67,15 @@ func TestAssetsInPane(t *testing.T) {
 			t.Fatal(err)
 		}
 		name := op1.Session(t, fx.Dir(dir), fx.Message("standin sh printf '![c](chart.png) [r](report.csv)'"))
-		if r := op1.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 0 {
-			t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		tab, pane := openPane(t, v, op1, name)
-		_ = 0
+		op1.MustOp(t, "wait", name, "--timeout", "30s")
+		tab, pane := v.OpenPane(t, op1, name)
 
 		tab.WaitSel(t, pane+` .assets img.asset-img[data-state="ready"][data-name="chart.png"]`)
 		chip := pane + ` .assets .asset-chip[data-state="ok"][data-name="report.csv"]`
 		tab.WaitSel(t, chip)
 
 		out := filepath.Join(t.TempDir(), "report.csv")
-		if r := op1.Op(t, "assets", name, "report.csv", "-o", out); r.Exit != 0 {
-			t.Fatalf("asset: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "assets", name, "report.csv", "-o", out)
 		b, err := os.ReadFile(out)
 		if err != nil {
 			t.Fatal(err)

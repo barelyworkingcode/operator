@@ -38,19 +38,14 @@ func TestTreeRows(t *testing.T) {
 	f := fx.Load(t)
 	op1 := f.Node(0)
 	agyTool := fx.Name(t, "agy")
-	if r := op1.Op(t, "tool", "add", "local", agyTool, "--adapter", "agy", "--path", f.Standin); r.Exit != 0 {
-		t.Fatalf("tool add %s: exit %d: %s%s", agyTool, r.Exit, r.Stdout, r.Stderr)
-	}
-	t.Cleanup(func() { op1.Op(t, "tool", "rm", "local", agyTool) })
+	op1.AddTool(t, "local", agyTool, "--adapter", "agy", "--path", f.Standin)
 
 	page.Views(t, func(t *testing.T, v *page.View) {
 		a, b := op1.Session(t, fx.Message("hi")), op1.Session(t, fx.Message("hi"))
 		stateA := op1.WaitState(t, a, "idle").State
 		stateB := op1.WaitState(t, b, "idle").State
 		agySess := fx.Name(t, "agys")
-		if r := op1.Op(t, "start", "local", agyTool, "--dir", t.TempDir(), "--name", agySess, "--", "hi"); r.Exit != 0 {
-			t.Fatalf("start %s: exit %d: %s%s", agySess, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "start", "local", agyTool, "--dir", t.TempDir(), "--name", agySess, "--", "hi")
 		t.Cleanup(func() { op1.Op(t, "kill", agySess) })
 
 		tab := v.Open(t)
@@ -71,9 +66,7 @@ func TestTreeRows(t *testing.T) {
 			t.Fatalf("default agy row .sdet = %q, must not contain unknown", det)
 		}
 
-		if r := op1.Op(t, "stop", a); r.Exit != 0 {
-			t.Fatalf("stop %s: exit %d: %s%s", a, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "stop", a)
 		stopped := op1.WaitState(t, a, "exited").State
 		tab.Wait(t, `(sess) => {
             const head = document.querySelector('.nodes [data-group="node-completed"]');
@@ -95,9 +88,7 @@ func TestTreeRows(t *testing.T) {
 			t.Fatalf("%s changed state to %s when %s stopped", b, got.State, a)
 		}
 
-		if r := op1.Op(t, "stop", b); r.Exit != 0 {
-			t.Fatalf("stop %s: exit %d: %s%s", b, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "stop", b)
 		op1.WaitState(t, b, "exited")
 		tab.Tap(t, `.nodes [data-group="node-completed"] .tcaret`)
 		tab.Wait(t, `([x, y]) => {

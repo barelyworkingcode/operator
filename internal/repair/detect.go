@@ -13,6 +13,7 @@ import (
 
 	"barelyworkingcode/operator/internal/buildinfo"
 	"barelyworkingcode/operator/internal/node"
+	"barelyworkingcode/operator/internal/proc"
 	"barelyworkingcode/operator/internal/protocol"
 )
 
@@ -33,8 +34,11 @@ func (u *runner) detect(ctx context.Context) {
 	if st.PIDFile.Present {
 		st.PIDFile.PID = info.PID
 		if infoErr == nil && info.PID > 1 {
-			st.PIDFile.Alive = !processGone(info.PID)
-			st.PIDFile.IsNode = st.PIDFile.Alive && isNodeCommand(commandOf(info.PID))
+			st.PIDFile.Alive = !proc.Gone(info.PID)
+			if st.PIDFile.Alive {
+				id, err := proc.Read(info.PID)
+				st.PIDFile.IsNode = err == nil && isNodeCommand(id.Cmdline)
+			}
 		}
 		st.PIDFile.Stale = !st.PIDFile.Alive || !st.PIDFile.IsNode
 	}
@@ -69,8 +73,10 @@ func (u *runner) nodePIDs(info node.Info, haveInfo bool) []int {
 		add(info.PID)
 	}
 	for _, pid := range holders(filepath.Join(u.nodeDir(), "node.lock")) {
-		if pid > 1 && !processGone(pid) && isNodeCommand(commandOf(pid)) {
-			add(pid)
+		if pid > 1 {
+			if id, err := proc.Read(pid); err == nil && isNodeCommand(id.Cmdline) {
+				add(pid)
+			}
 		}
 	}
 	sort.Ints(out)

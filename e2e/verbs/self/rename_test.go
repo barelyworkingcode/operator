@@ -14,9 +14,7 @@ func TestRenameOK(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	name := op1.Session(t)
 	title := fx.Name(t, "title")
-	if r := op1.Op(t, "rename", name, title); r.Exit != 0 {
-		t.Fatalf("rename: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "rename", name, title)
 	if got := row(t, op1, name).Title; got != title {
 		t.Fatalf("title %q, want %q", got, title)
 	}

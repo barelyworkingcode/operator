@@ -5,39 +5,12 @@
 package frontend
 
 import (
-	"encoding/json"
+	"strconv"
 	"testing"
 
 	"barelyworkingcode/operator/e2e/fx"
 	"barelyworkingcode/operator/e2e/page"
 )
-
-// localHost is the node's own host name, the prefix of every session id the page shows.
-func localHost(t *testing.T, op1 *fx.Node) string {
-	t.Helper()
-	var d struct{ Hosts []struct{ Name, Kind string } }
-	op1.Op(t, "node", "ls", "--json").JSON(t, &d)
-	for _, h := range d.Hosts {
-		if h.Kind == "local" {
-			return h.Name
-		}
-	}
-	t.Fatalf("op node ls lists no local host: %+v", d.Hosts)
-	return ""
-}
-
-// openPanes saves ids as the open set and reloads, so the tablet shows exactly those panes beside the chief, in that order.
-func openPanes(t *testing.T, tab *page.Tab, ids ...string) {
-	t.Helper()
-	open, _ := json.Marshal(ids)
-	key, _ := json.Marshal(string(open))
-	tab.Eval(t, "(localStorage.setItem('op-page-open', "+string(key)+"), true)", new(bool))
-	tab.Reload(t)
-	for _, id := range ids {
-		tab.WaitSel(t, `.pane[data-sid="`+id+`"]`)
-	}
-	tab.Settled(t)
-}
 
 // keysFor are the arrow keys that grow and shrink the first pane along the axis (0 side by side, 1 stacked).
 func keysFor(ax int) (grow, shrink string) {
@@ -56,9 +29,9 @@ func TestGutterKeysAndReset(t *testing.T) {
 		}
 		op1 := fx.Load(t).Node(0)
 		s1, s2 := op1.Session(t), op1.Session(t)
-		a, b := localHost(t, op1)+"/"+s1, localHost(t, op1)+"/"+s2
+		a, b := page.LocalHost(t, op1)+"/"+s1, page.LocalHost(t, op1)+"/"+s2
 		tab := v.Open(t)
-		openPanes(t, tab, a, b)
+		tab.OpenPanes(t, a, b)
 		g := gutterBetween(t, tab, a, b)
 		ax := axisOf(t, tab, a, b)
 		grow, shrink := keysFor(ax)
@@ -124,29 +97,25 @@ func TestResizeKeepsPlace(t *testing.T) {
 		op1 := fx.Load(t).Node(0)
 		s1, s2 := op1.Session(t), op1.Session(t)
 		for i := 0; i < 12; i++ {
-			if r := op1.Op(t, "send", s1, "turn-"+itoa(i)+"-end"); r.Exit != 0 {
-				t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
-			if r := op1.Op(t, "wait", s1, "--timeout", "20s"); r.Exit != 0 {
-				t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			op1.MustOp(t, "send", s1, "turn-"+strconv.Itoa(i)+"-end")
+			op1.MustOp(t, "wait", s1, "--timeout", "20s")
 		}
-		a, b := localHost(t, op1)+"/"+s1, localHost(t, op1)+"/"+s2
+		a, b := page.LocalHost(t, op1)+"/"+s1, page.LocalHost(t, op1)+"/"+s2
 		tab := v.Open(t)
-		openPanes(t, tab, a, b)
+		tab.OpenPanes(t, a, b)
 		pane := `.pane[data-sid="` + a + `"]`
 		tab.Wait(t, `(s) => { const l = document.querySelector(s + " .log"); return l && l.children.length > 12 && l.scrollHeight > l.clientHeight + 200; }`, pane)
 
 		// scroll the log up to its middle and wait for the page to note the first turn in view; that turn is the one to keep in view.
 		// The open's layout has settled (openPanes), so the page no longer ignores scrolls as part of a resize.
 		tab.Eval(t, `(() => {
-		  const l = document.querySelector(`+js(pane)+` + " .log"), k = [...l.children].filter(c => !c.classList.contains("earlier"));
+		  const l = document.querySelector(`+page.JS(pane)+` + " .log"), k = [...l.children].filter(c => !c.classList.contains("earlier"));
 		  l.scrollTop += k[Math.floor(k.length / 2)].getBoundingClientRect().top - l.getBoundingClientRect().top + 1;
 		  return true;
 		})()`, new(bool))
 		tab.Wait(t, `(s) => { const id = document.querySelector(s).dataset.id; return pinned[id] === false && !!anchor[id]; }`, pane)
 		var mark string // the turn's own message text, which is unique in the log
-		tab.Eval(t, `(() => { const p = document.querySelector(`+js(pane)+`), e = p.querySelector(".log").children[anchor[p.dataset.id].i];
+		tab.Eval(t, `(() => { const p = document.querySelector(`+page.JS(pane)+`), e = p.querySelector(".log").children[anchor[p.dataset.id].i];
 		  return (e.innerText.match(/turn-\d+-end/) || [""])[0]; })()`, &mark)
 		if mark == "" {
 			t.Fatal("the first turn in view carries no turn-N-end text")
@@ -161,8 +130,8 @@ func TestResizeKeepsPlace(t *testing.T) {
 				Found                      bool
 				Top, Bottom, LTop, LBottom float64
 			}
-			tab.Eval(t, `(() => { const l = document.querySelector(`+js(pane)+` + " .log"), lr = l.getBoundingClientRect();
-			  const e = [...l.children].find(c => c.innerText.includes(`+js(mark)+`)); if (!e) return {Found: false};
+			tab.Eval(t, `(() => { const l = document.querySelector(`+page.JS(pane)+` + " .log"), lr = l.getBoundingClientRect();
+			  const e = [...l.children].find(c => c.innerText.includes(`+page.JS(mark)+`)); if (!e) return {Found: false};
 			  const r = e.getBoundingClientRect(); return {Found: true, Top: r.top, Bottom: r.bottom, LTop: lr.top, LBottom: lr.bottom}; })()`, &got)
 			if !got.Found || got.Bottom <= got.LTop || got.Top >= got.LBottom {
 				t.Fatalf("%s: the turn %q is not in view (found %v, turn at %.0f-%.0f, log %.0f-%.0f)", when, mark, got.Found, got.Top, got.Bottom, got.LTop, got.LBottom)

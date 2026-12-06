@@ -41,6 +41,9 @@ func (p *proc) FirstOutput() <-chan string {
 func (p *proc) handle(line []byte) {
 	p.mu.Lock()
 	drop := p.stopReason != "" && !p.inTurn
+	if !drop {
+		p.flushEchoLocked()
+	}
 	p.mu.Unlock()
 	if drop {
 		return
@@ -114,7 +117,7 @@ func (p *proc) handle(line []byte) {
 	}
 	var err error
 	switch {
-	case rec.Assistant && !p.inTurn:
+	case (rec.Assistant || rec.TurnActive) && !p.inTurn:
 		// A turn began that no receipt began, such as one a finished background tool call started.
 		p.inTurn = true
 		p.endCancel()
@@ -173,6 +176,8 @@ func (p *proc) afterTurn(u adapter.Usage, c adapter.Context, cache adapter.Cache
 	if empty {
 		p.inTurn = false
 		_, err = p.rec.settle(nil, restReason, "", turns, func(s *Status) { s.Turns, s.Unanswered = turns, 0 })
+	} else if p.a.Caps().SequentialTurns && p.stopReason == "" && !p.held && !p.released {
+		go p.drainNext()
 	}
 	if err != nil {
 		p.logError("session.state", err)

@@ -15,10 +15,6 @@ func TestCancelOK(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	name := op1.Session(t)
 	op1.Hold(t, name)
-	if r := op1.Op(t, "cancel", name); r.Exit != 0 {
-		t.Fatalf("cancel: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := op1.Op(t, "wait", name, "--timeout", "10s"); r.Exit != 0 {
-		t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "cancel", name)
+	op1.MustOp(t, "wait", name, "--timeout", "10s")
 }

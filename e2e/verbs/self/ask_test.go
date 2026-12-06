@@ -21,12 +21,8 @@ type questionList struct {
 
 func questions(t *testing.T, n *fx.Node, name string) questionList {
 	t.Helper()
-	r := n.Op(t, "questions", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("questions: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc questionList
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "questions", name, "--json")
 	return doc
 }
 
@@ -34,9 +30,7 @@ func TestAskOK(t *testing.T) {
 	t.Parallel()
 	op1 := fx.Load(t).Node(0)
 	name := op1.Session(t)
-	if r := op1.AsWorker(t, name, "ask", "which-way?", "--no-forward"); r.Exit != 0 {
-		t.Fatalf("ask: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustAsWorker(t, name, "ask", "which-way?", "--no-forward")
 	doc := questions(t, op1, name)
 	if len(doc.Questions) != 1 || doc.Questions[0].State != "pending" {
 		t.Fatalf("questions: %+v", doc.Questions)
@@ -44,9 +38,7 @@ func TestAskOK(t *testing.T) {
 
 	// A plain ask and an ask --to chief reach the live chief as a notice that names the asker and the question.
 	for _, args := range [][]string{{"ask", "plain-" + name + "?"}, {"ask", "viachief-" + name + "?", "--to", "chief"}} {
-		if r := op1.AsWorker(t, name, args...); r.Exit != 0 {
-			t.Fatalf("%v: exit %d: %s%s", args, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustAsWorker(t, name, args...)
 	}
 	doc = questions(t, op1, name)
 	if len(doc.Questions) != 3 {

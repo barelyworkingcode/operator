@@ -61,10 +61,41 @@ type Record struct {
 
 var ErrNotFound = errors.New("no such topic")
 
-var idForm = regexp.MustCompile(`^[0-9a-f]{8}-(?:[0-9a-f]{6}|[0-9a-f]{32})$`)
+const (
+	randomPart = `[0-9a-f]{8}-(?:[0-9a-f]{6}|[0-9a-f]{32})`
+	refPart    = `[a-z0-9][a-z0-9-]{0,40}-[1-9][0-9]{0,8}`
+)
 
-// ValidID is true for the shape of a topic id: 8 hex of the node id, a dash, then 32 random hex (6 in ids made before the wide form).
+var idForm = regexp.MustCompile(`^(?:` + randomPart + `|` + refPart + `)$`)
+
+var randomForm = regexp.MustCompile(`^` + randomPart + `$`)
+
+var refForm = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,40})#([1-9][0-9]{0,8})$`)
+
+// ValidID is true for the shape of a topic id: a random id (8 hex of the node id, a dash, then 32 random hex, or 6 in
+// ids made before the wide form), or an issue id "<project>-<issue>".
 func ValidID(id string) bool { return idForm.MatchString(id) }
+
+// RefID is the id of the topic for an issue.
+func RefID(project string, issue int) string { return fmt.Sprintf("%s-%d", project, issue) }
+
+// ParseRef turns "<project>#<n>" into "<project>-<n>".
+func ParseRef(s string) (string, bool) {
+	m := refForm.FindStringSubmatch(s)
+	if m == nil {
+		return "", false
+	}
+	return m[1] + "-" + m[2], true
+}
+
+// Short is an issue id as "<project>#<n>"; a random id is returned unchanged.
+func Short(id string) string {
+	if !ValidID(id) || randomForm.MatchString(id) {
+		return id
+	}
+	i := strings.LastIndex(id, "-")
+	return id[:i] + "#" + id[i+1:]
+}
 
 // CleanTitle is a title as the record keeps it: one line, at most 80 runes.
 func CleanTitle(title string) string {
@@ -110,33 +141,47 @@ func Open(stateDir string) (*Store, error) {
 
 func (s *Store) path(id string) string { return filepath.Join(s.dir, id, recordFile) }
 
-// New makes an open topic with a fresh id.
-func (s *Store) New(title string) (Record, error) {
+// New makes an open topic. id "" mints a random id. A non-empty id is used as is; when its folder exists, New
+// returns that record with existed true and writes nothing.
+func (s *Store) New(title, id string) (rec Record, existed bool, err error) {
 	title = CleanTitle(title)
 	if title == "" {
-		return Record{}, errors.New("a topic needs a title")
+		return Record{}, false, errors.New("a topic needs a title")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for range 8 {
-		var raw [16]byte
-		if _, err := rand.Read(raw[:]); err != nil {
-			return Record{}, fmt.Errorf("mint a topic id: %w", err)
+	if id != "" {
+		r, err := s.Get(id)
+		if err == nil {
+			return r, true, nil
 		}
-		id := s.prefix + "-" + hex.EncodeToString(raw[:])
-		if _, err := os.Stat(filepath.Join(s.dir, id)); err == nil {
-			continue
+		if !errors.Is(err, ErrNotFound) {
+			return Record{}, false, err
 		}
-		r := Record{ID: id, Title: title, Status: StatusOpen, Participants: []Participant{}, CreatedAt: time.Now().UTC()}
-		if err := os.MkdirAll(filepath.Join(s.dir, id), 0o700); err != nil {
-			return Record{}, fmt.Errorf("create topic folder %s: %w", filepath.Join(s.dir, id), err)
+	} else {
+		for range 8 {
+			var raw [16]byte
+			if _, err := rand.Read(raw[:]); err != nil {
+				return Record{}, false, fmt.Errorf("mint a topic id: %w", err)
+			}
+			cand := s.prefix + "-" + hex.EncodeToString(raw[:])
+			if _, err := os.Stat(filepath.Join(s.dir, cand)); err != nil {
+				id = cand
+				break
+			}
 		}
-		if err := s.write(r); err != nil {
-			return Record{}, err
+		if id == "" {
+			return Record{}, false, errors.New("cannot mint a free topic id")
 		}
-		return r, nil
 	}
-	return Record{}, errors.New("cannot mint a free topic id")
+	r := Record{ID: id, Title: title, Status: StatusOpen, Participants: []Participant{}, CreatedAt: time.Now().UTC()}
+	if err := os.MkdirAll(filepath.Join(s.dir, id), 0o700); err != nil {
+		return Record{}, false, fmt.Errorf("create topic folder %s: %w", filepath.Join(s.dir, id), err)
+	}
+	if err := s.write(r); err != nil {
+		return Record{}, false, err
+	}
+	return r, false, nil
 }
 
 func (s *Store) write(r Record) error {

@@ -17,7 +17,7 @@
 | Owner | The owner's identity: passkeys, the recovery code, logins, device links, the page credential and the ask cards. | `internal/owner/` |
 | Chief | The chief of staff: an ordinary session with the operator role, plus the folder it reads. | `internal/chiefdir/`, `internal/session/chief.go` and `internal/session/chief.md` |
 | Notify | Tells the owner when a session needs them, stalls or dies. | `internal/notify/` |
-| Secrets | The owner's secret store and the login token. | `internal/secret/`, `internal/credstore/` |
+| Secrets | The owner's secret store. | `internal/secret/` |
 | Chief-only config | Every joined non-chief node finds the chief, takes its configuration and secrets into memory, and backs up then drops leftover local config (`*.pre-chiefpin`): the find, the pull job and its nudge (`config.sync`), `config.pull`, the gate and the secret store that reads the chief's values. | `internal/chiefpin/`, `internal/fleet/` |
 | Services | Named commands a node offers (`op service`). | `internal/service/` |
 

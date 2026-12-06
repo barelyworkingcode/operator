@@ -3,7 +3,6 @@
 package docker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,18 +10,17 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"syscall"
 
 	"barelyworkingcode/operator/internal/container"
 	"barelyworkingcode/operator/internal/container/engine"
 )
 
 type Runtime struct {
-	*engine.Engine
+	*engine.Inventory
 }
 
 func New() *Runtime {
-	return &Runtime{Engine: &engine.Engine{Bin: "docker", Prog: "docker", Classify: classify}}
+	return &Runtime{Inventory: &engine.Inventory{Engine: &engine.Engine{Bin: "docker", Prog: "docker", Classify: classify}}}
 }
 
 func (r *Runtime) Name() string { return container.Docker }
@@ -33,15 +31,6 @@ func (r *Runtime) Capabilities() container.Capabilities {
 		MemoryCap: true, PidsLimit: true, NoNewPrivs: true, BindOwnership: true, Storage: container.StorageVolume,
 	}
 }
-
-type Error struct {
-	Op   string
-	Msg  string
-	kind error
-}
-
-func (e *Error) Error() string { return fmt.Sprintf("docker %s: %s", e.Op, e.Msg) }
-func (e *Error) Unwrap() error { return e.kind }
 
 func (r *Runtime) Advice(a container.Advice, arg string) string {
 	_, err := exec.LookPath("colima")
@@ -79,7 +68,7 @@ func adviceFor(goos string, colima bool, a container.Advice, arg string) string 
 }
 
 // classify checks "unavailable" first: a missing context also says "not found".
-func classify(stderr string) error {
+func classify(_, stderr string) error {
 	low := strings.ToLower(stderr)
 	switch {
 	case strings.Contains(low, "cannot connect to the docker daemon"),
@@ -122,7 +111,7 @@ func (r *Runtime) Usage(ctx context.Context, names []string) ([]container.Usage,
 			MemUsage string `json:"MemUsage"`
 		}
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
-			return nil, &Error{Op: "stats", Msg: "cannot read the runtime's JSON: " + err.Error()}
+			return nil, r.Err("stats", "cannot read the runtime's JSON: "+err.Error(), nil)
 		}
 		if !want[row.Name] {
 			continue
@@ -142,48 +131,18 @@ func (r *Runtime) Usage(ctx context.Context, names []string) ([]container.Usage,
 }
 
 func (r *Runtime) Create(ctx context.Context, spec container.CreateSpec) error {
-	if spec.Net == container.NetLoopbackPort && (spec.NetPort < 1 || spec.NetPort > 65535) {
-		return &Error{Op: "create", Msg: fmt.Sprintf("net loopback-port needs a port from 1 to 65535, not %d", spec.NetPort)}
+	args, err := r.CreateArgs(spec, engine.CreateOptions{PullNever: true, PublishFlag: "-p"})
+	if err != nil {
+		return err
 	}
 	if ok, err := r.ImageExists(ctx, spec.Image); err != nil {
 		return err
 	} else if !ok {
 		return container.ImageMissing(spec.Image)
 	}
-	args := []string{"create", "--name", spec.Name}
-	if spec.Init {
-		args = append(args, "--init")
-	}
-	if spec.CPUs > 0 {
-		args = append(args, "--cpus", fmt.Sprint(spec.CPUs))
-	}
-	if spec.Memory != "" {
-		args = append(args, "--memory", spec.Memory)
-	}
-	args = append(args, "--pull", "never")
-	args = append(args, engine.HardeningArgs(spec)...)
-	for _, m := range spec.Mounts {
-		opt, err := engine.MountArg(r.Prog, m)
-		if err != nil {
-			return err
-		}
-		args = append(args, "--mount", opt)
-	}
-	args = append(args, spec.Image)
-	switch {
-	case len(spec.Cmd) > 0:
-		args = append(args, spec.Cmd...)
-	case !spec.Init:
-		args = append(args, "tail", "-f", "/dev/null")
-	}
-	_, err := r.Run(ctx, "create", args...)
+	_, err = r.Run(ctx, "create", args...)
 	return err
 }
-
-const (
-	workDir  = "/work"
-	workUser = "dev"
-)
 
 // Start returns after one inspect: `docker start` returns once the process has started, so no poll.
 // A fresh volume mounted at /work has a root-owned top folder, so Start hands it to dev; chown on an
@@ -197,27 +156,12 @@ func (r *Runtime) Start(ctx context.Context, name string) error {
 		return err
 	}
 	if len(raw) == 0 || !raw[0].State.Running {
-		return &Error{Op: "start", Msg: "container " + name + " is not running after start"}
+		return r.Err("start", "container "+name+" is not running after start", nil)
 	}
 	for _, m := range raw[0].Mounts {
-		if m.Destination == workDir && m.Type == "volume" {
-			return r.ownWork(ctx, name)
+		if m.Destination == engine.WorkDir && m.Type == "volume" {
+			return r.OwnWork(ctx, name)
 		}
-	}
-	return nil
-}
-
-func (r *Runtime) ownWork(ctx context.Context, name string) error {
-	var errb bytes.Buffer
-	code, err := r.Exec(ctx, name, container.ExecSpec{
-		Args: []string{"chown", workUser + ":" + workUser, workDir},
-		User: "root", Stdout: &errb, Stderr: &errb,
-	})
-	if err != nil {
-		return err
-	}
-	if code != 0 {
-		return &Error{Op: "start", Msg: fmt.Sprintf("cannot give %s to %s in %s (exit %d): %s", workDir, workUser, name, code, engine.LastLine(errb.String()))}
 	}
 	return nil
 }
@@ -226,74 +170,14 @@ func (r *Runtime) Open(ctx context.Context, name string, spec container.OpenSpec
 	return container.OpenWithExec(ctx, r, name, spec)
 }
 
-func (r *Runtime) Stop(ctx context.Context, name string) error {
-	_, err := r.Run(ctx, "stop", "stop", "--", name)
-	return err
-}
-
 func (r *Runtime) Destroy(ctx context.Context, name string) error {
 	_, err := r.Run(ctx, "rm", "rm", "--force", "-v", "--", name)
 	return err
-}
-
-func (r *Runtime) Exec(ctx context.Context, name string, spec container.ExecSpec) (int, error) {
-	args := []string{"exec"}
-	if spec.Interactive {
-		args = append(args, "--interactive")
-	}
-	if spec.TTY {
-		args = append(args, "--tty")
-	}
-	if spec.User != "" {
-		args = append(args, "--user", spec.User)
-	}
-	if spec.Dir != "" {
-		args = append(args, "--workdir", spec.Dir)
-	}
-	for _, n := range spec.EnvNames {
-		// A bare key makes docker inherit the value from this process's environment;
-		// a NAME=value here would put the value in argv.
-		if n == "" || strings.Contains(n, "=") {
-			return 0, errors.New("exec: an environment entry must be a bare variable name")
-		}
-		args = append(args, "--env", n)
-	}
-	args = append(append(args, name), spec.Args...)
-	cmd, err := r.Command(ctx, args...)
-	if err != nil {
-		return 0, err
-	}
-	cmd.Stdin, cmd.Stdout = spec.Stdin, spec.Stdout
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
-	if spec.Stderr != nil {
-		cmd.Stderr = spec.Stderr
-	}
-	err = cmd.Run()
-	var exit *exec.ExitError
-	switch {
-	case err == nil:
-		return 0, nil
-	case errors.As(err, &exit):
-		if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			return 128 + int(ws.Signal()), nil // the shell convention for a killed command
-		}
-		return exit.ExitCode(), nil
-	}
-	msg := execFailure(errb.String(), err)
-	return 0, &Error{Op: "exec", Msg: msg, kind: classify(msg)}
-}
-
-func execFailure(stderr string, err error) string {
-	if msg := engine.LastLine(stderr); msg != "" {
-		return msg
-	}
-	return err.Error()
 }
 
 var _ container.DiskUser = (*Runtime)(nil)
 
 // DiskHeld is on Docker alone: podman, behind krun, does not take `system df -v --format json`.
 func (r *Runtime) DiskHeld(ctx context.Context) (container.DiskHeld, error) {
-	return r.Engine.SystemDiskHeld(ctx)
+	return r.SystemDiskHeld(ctx)
 }

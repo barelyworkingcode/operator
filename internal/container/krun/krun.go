@@ -5,8 +5,6 @@ package krun
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -43,12 +41,11 @@ const (
 // any op of the same account can read: `op launch` creates the VM, and `op wait` or `op container shell`
 // are other processes.
 type Runtime struct {
-	*engine.Engine
-	bin string
+	*engine.Inventory
 }
 
 func New() *Runtime {
-	return &Runtime{Engine: &engine.Engine{Bin: bin, Prog: bin, Classify: classify}, bin: bin}
+	return &Runtime{Inventory: &engine.Inventory{Engine: &engine.Engine{Bin: bin, Prog: bin, Classify: classify}}}
 }
 
 func (r *Runtime) Name() string { return container.Krun }
@@ -62,16 +59,7 @@ func (r *Runtime) Capabilities() container.Capabilities {
 	}
 }
 
-type Error struct {
-	Op   string
-	Msg  string
-	kind error
-}
-
-func (e *Error) Error() string { return fmt.Sprintf("podman %s: %s", e.Op, e.Msg) }
-func (e *Error) Unwrap() error { return e.kind }
-
-func classify(stderr string) error {
+func classify(_, stderr string) error {
 	low := strings.ToLower(stderr)
 	switch {
 	case strings.Contains(low, "no such"), strings.Contains(low, "no container with name or id"),
@@ -131,36 +119,40 @@ func (r *Runtime) putToken(ctx context.Context, secret, token string) error {
 func (r *Runtime) readToken(ctx context.Context, name string) (string, error) {
 	out, err := r.Run(ctx, "secret inspect", "secret", "inspect", "--showsecret", "--format", "{{.SecretData}}", "--", curName(name))
 	if errors.Is(err, container.ErrNotFound) {
-		return "", &Error{Op: "open", Msg: "no channel token for " + name + ": it was not made by op, or its VM is gone"}
+		return "", r.Err("open", "no channel token for "+name+": it was not made by op, or its VM is gone", nil)
 	}
 	return strings.TrimSpace(string(out)), err
 }
 
-func newToken() (string, error) {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
-}
-
 func (r *Runtime) Create(ctx context.Context, spec container.CreateSpec) error {
-	switch {
-	case spec.Net == container.NetNone:
-		return &Error{Op: "create", Msg: "a krun VM has no way in without a network: net none is not available"}
-	case spec.Net == container.NetLoopbackPort && (spec.NetPort < 1 || spec.NetPort > 65535):
-		return &Error{Op: "create", Msg: fmt.Sprintf("net loopback-port needs a port from 1 to 65535, not %d", spec.NetPort)}
+	if spec.Net == container.NetNone {
+		return r.Err("create", "a krun VM has no way in without a network: net none is not available", nil)
+	}
+	secret := secretName(spec.Name)
+	args, err := r.CreateArgs(spec, engine.CreateOptions{
+		Prefix:    []string{"--runtime", runtimeName},
+		PullNever: true,
+		Extra:     vmArgs(os.Geteuid()),
+		PublishFlag: "-p",
+		PostHardening: []string{
+			"-p", fmt.Sprintf("127.0.0.1::%d", guestPort),
+			"--secret", fmt.Sprintf("%s,type=mount,target=%s,uid=%d,mode=0400", secret, tokenFile, devID),
+			"--env", fmt.Sprintf("%s=%d", channelPortEnv, guestPort),
+			"--env", channelTokenFileEnv + "=" + tokenFile,
+		},
+	})
+	if err != nil {
+		return err
 	}
 	if ok, err := r.ImageExists(ctx, spec.Image); err != nil {
 		return err
 	} else if !ok {
 		return container.ImageMissing(spec.Image)
 	}
-	token, err := newToken()
+	token, err := container.NewToken()
 	if err != nil {
-		return &Error{Op: "create", Msg: "cannot make a channel token: " + err.Error()}
+		return r.Err("create", "cannot make a channel token: "+err.Error(), nil)
 	}
-	secret := secretName(spec.Name)
 	// The token reaches podman on stdin: not on a command line, not in the environment.
 	if err := r.putToken(ctx, secret, token); err != nil {
 		return err
@@ -168,39 +160,6 @@ func (r *Runtime) Create(ctx context.Context, spec container.CreateSpec) error {
 	if err := r.putToken(ctx, curName(spec.Name), token); err != nil {
 		_ = r.removeSecrets(ctx, spec.Name)
 		return err
-	}
-	args := []string{"--runtime", runtimeName, "create", "--name", spec.Name}
-	if spec.Init {
-		args = append(args, "--init")
-	}
-	if spec.CPUs > 0 {
-		args = append(args, "--cpus", fmt.Sprint(spec.CPUs))
-	}
-	if spec.Memory != "" {
-		args = append(args, "--memory", spec.Memory)
-	}
-	args = append(args, "--pull", "never")
-	args = append(args, vmArgs(os.Geteuid())...)
-	args = append(args, engine.HardeningArgs(spec)...)
-	args = append(args,
-		"-p", fmt.Sprintf("127.0.0.1::%d", guestPort),
-		"--secret", fmt.Sprintf("%s,type=mount,target=%s,uid=%d,mode=0400", secret, tokenFile, devID),
-		"--env", fmt.Sprintf("%s=%d", channelPortEnv, guestPort),
-		"--env", channelTokenFileEnv+"="+tokenFile)
-	for _, m := range spec.Mounts {
-		opt, err := engine.MountArg(r.Prog, m)
-		if err != nil {
-			_ = r.removeSecrets(ctx, spec.Name)
-			return err
-		}
-		args = append(args, "--mount", opt)
-	}
-	args = append(args, spec.Image)
-	switch {
-	case len(spec.Cmd) > 0:
-		args = append(args, spec.Cmd...)
-	case !spec.Init:
-		args = append(args, "tail", "-f", "/dev/null")
 	}
 	if _, err := r.Run(ctx, "create", args...); err != nil {
 		_ = r.removeSecrets(ctx, spec.Name)
@@ -227,20 +186,15 @@ func (r *Runtime) Start(ctx context.Context, name string) error {
 	raw, err := r.InspectRaw(ctx, "inspect", []string{name})
 	if errors.Is(err, container.ErrNotFound) {
 		// An ephemeral VM that died is already removed. podman logs is empty for a VM, so say where to look.
-		return &Error{Op: "start", Msg: "the VM " + name + " exited as soon as it started; podman keeps no log of it. Run `podman --runtime krun run --rm <image>` by hand to see why (a missing libkrunfw on the library path is one cause)"}
+		return r.Err("start", "the VM "+name+" exited as soon as it started; podman keeps no log of it. Run `podman --runtime krun run --rm <image>` by hand to see why (a missing libkrunfw on the library path is one cause)", nil)
 	}
 	if err != nil {
 		return err
 	}
 	if len(raw) == 0 || !raw[0].State.Running {
-		return &Error{Op: "start", Msg: "the VM " + name + " is not running after start"}
+		return r.Err("start", "the VM "+name+" is not running after start", nil)
 	}
 	return nil
-}
-
-func (r *Runtime) Stop(ctx context.Context, name string) error {
-	_, err := r.Run(ctx, "stop", "stop", "--", name)
-	return err
 }
 
 func (r *Runtime) Destroy(ctx context.Context, name string) error {
@@ -266,5 +220,5 @@ func (r *Runtime) removeSecrets(ctx context.Context, name string) error {
 
 // Exec is not available: the handler of libkrun does not support it. Capabilities says so.
 func (r *Runtime) Exec(context.Context, string, container.ExecSpec) (int, error) {
-	return 0, &Error{Op: "exec", Msg: "a krun VM cannot run a command in a running VM; use Open"}
+	return 0, r.Err("exec", "a krun VM cannot run a command in a running VM; use Open", nil)
 }

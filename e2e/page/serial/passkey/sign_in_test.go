@@ -25,14 +25,10 @@ func TestPasskeySignIn(t *testing.T) {
 			}
 			base := "http://localhost:" + pu.Port()
 
-			r := op1.Op(t, "owner", "passkey", "--base", base, "--json")
-			if r.Exit != 0 {
-				t.Fatalf("passkey add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
 			var doc struct {
 				URL string `json:"url"`
 			}
-			r.JSON(t, &doc)
+			op1.MustOpJSON(t, &doc, "owner", "passkey", "--base", base, "--json")
 
 			before := credentials(t, op1)
 			tab := v.OpenURL(t, doc.URL)

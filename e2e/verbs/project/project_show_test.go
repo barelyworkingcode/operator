@@ -15,8 +15,7 @@ func TestProjectShowOK(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	name, dir := fx.Name(t, "pshow"), t.TempDir()
 	create(t, op1, name, "--dir", dir, "--tool", "claude")
-	r := op1.Op(t, "project", "show", name)
-	if r.Exit != 0 || !strings.Contains(r.Stdout, name) || !strings.Contains(r.Stdout, dir) {
-		t.Fatalf("project show: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	if r := op1.MustOp(t, "project", "show", name); !strings.Contains(r.Stdout, name) || !strings.Contains(r.Stdout, dir) {
+		t.Fatalf("project show: %s%s", r.Stdout, r.Stderr)
 	}
 }

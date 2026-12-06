@@ -150,24 +150,6 @@ type helperSet struct {
 	pids map[int]bool
 }
 
-// updateMeta applies fn to a copy of the record's meta and writes meta.json.
-func (r *Record) updateMeta(fn func(*Meta)) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	if r.trash != "" {
-		return nil
-	}
-	next := r.meta
-	fn(&next)
-	if err := writeJSON(filepath.Join(r.dir, metaFile), next); err != nil {
-		return err
-	}
-	r.meta = next
-	return nil
-}
-
 type WaitingParams struct {
 	DurationMS int64  `json:"duration_ms,omitempty"`
 	What       string `json:"what,omitempty"`

@@ -20,16 +20,10 @@ func TestTemplateDestroyOK(t *testing.T) {
 	n := f.StartNode(t, "op4", fx.NoJoin())
 	name := fx.Name(t, "optest-"+f.Run)
 	t.Cleanup(func() { n.Op(t, "template", "destroy", name) })
-	if r := n.Op(t, "template", "create", name); r.Exit != 0 {
-		t.Fatalf("create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := n.Op(t, "template", "build", name); r.Exit != 0 {
-		t.Fatalf("build: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "template", "create", name)
+	n.MustOp(t, "template", "build", name)
 	image := nodeDoc(t, n, name).Image
-	if r := n.Op(t, "template", "destroy", name); r.Exit != 0 {
-		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "template", "destroy", name)
 	if r := n.Op(t, "template", "show", name); r.Exit != 3 {
 		t.Fatalf("template still there: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}

@@ -186,20 +186,13 @@ func EndGroup(ctx context.Context, pgid int, _ time.Duration) error {
 		return fmt.Errorf("end job op-harness-%d: %w", pgid, e)
 	}
 	syscall.CloseHandle(h)
-	deadline := time.NewTimer(killWait)
-	defer deadline.Stop()
-	tick := time.NewTicker(pollEvery)
-	defer tick.Stop()
-	for !GroupGone(pgid) {
-		select {
-		case <-tick.C:
-		case <-deadline.C:
-			return fmt.Errorf("job op-harness-%d is not empty after it was ended", pgid)
-		case <-ctx.Done():
-			return fmt.Errorf("job op-harness-%d is not empty: %w", pgid, ctx.Err())
-		}
+	if WaitGone(ctx, killWait, pollEvery, func() bool { return GroupGone(pgid) }) {
+		return nil
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("job op-harness-%d is not empty: %w", pgid, err)
+	}
+	return fmt.Errorf("job op-harness-%d is not empty after it was ended", pgid)
 }
 
 // Job holds one harness and everything it starts. Closing the last handle ends them, so a node

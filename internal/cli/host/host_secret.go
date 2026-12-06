@@ -113,21 +113,17 @@ func hostBoundResult(deps base.Deps, name string) (base.Result, error) {
 
 // parseBinding reads "name" as an fd binding and "name=env:VAR" as an env binding.
 func parseBinding(spec string) (hosts.SecretBinding, error) {
-	name, how, hasHow := strings.Cut(spec, "=")
-	if err := secret.ValidName(name); err != nil {
-		return hosts.SecretBinding{}, base.Usage("a secret name uses a-z, 0-9 and -", "%v", err)
+	if !strings.Contains(spec, "=") {
+		if err := secret.ValidName(spec); err != nil {
+			return hosts.SecretBinding{}, base.Usage("a secret name uses a-z, 0-9 and -", "%v", err)
+		}
+		return hosts.SecretBinding{Name: spec, Deliver: hosts.DeliverFD}, nil
 	}
-	if !hasHow {
-		return hosts.SecretBinding{Name: name, Deliver: hosts.DeliverFD}, nil
+	name, env, err := vault.ParseEnvBinding(spec, "write --secret <name> or --secret <name>=env:VAR", "a binding is <name> or <name>=env:VAR", "write --secret <name>=env:VAR")
+	if err != nil {
+		return hosts.SecretBinding{}, err
 	}
-	v, ok := strings.CutPrefix(how, "env:")
-	if !ok {
-		return hosts.SecretBinding{}, base.Usage("write --secret <name> or --secret <name>=env:VAR", "a binding is <name> or <name>=env:VAR")
-	}
-	if err := secret.ValidEnvName(v); err != nil {
-		return hosts.SecretBinding{}, base.Usage("write --secret <name>=env:VAR", "%v", err)
-	}
-	return hosts.SecretBinding{Name: name, Deliver: hosts.DeliverEnv, Env: v}, nil
+	return hosts.SecretBinding{Name: name, Deliver: hosts.DeliverEnv, Env: env}, nil
 }
 
 // withoutSecrets is the bindings that remain once the dropped names go, which is what a new binding is checked against.

@@ -25,11 +25,10 @@ func TestTouchNoZoom(t *testing.T) {
 		long := fx.Name(t, "unbroken") + strings.Repeat("x", 400)
 		sess := op1.Session(t, fx.Message(long))
 		op1.WaitState(t, sess, "idle")
-		id := localHost(t, op1) + "/" + sess
+		id := page.LocalHost(t, op1) + "/" + sess
 
 		tab := v.Open(t)
-		openCards(t, tab, id)
-		tab.Tap(t, `.card[data-sid="`+id+`"]`)
+		tab.OpenPane(t, id)
 		tab.WaitSel(t, `#ws .pane[data-id="p:`+id+`"] .compose textarea`)
 		tab.WaitText(t, `#ws .pane[data-id="p:`+id+`"] .log`, long[:30])
 

@@ -1,7 +1,6 @@
 package authz
 
 import (
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -28,11 +27,10 @@ func NodeID(stateDir string) (string, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("read %s: %w", path, err)
 	}
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("mint a node id: %w", err)
+	id, err := randHex(16, "mint a node id")
+	if err != nil {
+		return "", err
 	}
-	id := hex.EncodeToString(raw[:])
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create %s: %w", dir, err)
 	}

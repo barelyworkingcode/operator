@@ -162,11 +162,15 @@ func refuseTerminalImages(name string, req serve.Request) *protocol.Error {
 
 // deliver queues a text for a session and writes it to the harness: the part of send that answer shares.
 func (m *Manager) deliver(ctx context.Context, rec *Record, run Running, text string, req serve.Request) (SendResult, error) {
-	return m.deliverMsg(ctx, rec, run, text, nil, req, "", "", false)
+	return m.deliverWith(ctx, rec, run, text, nil, req, "", "", false, true)
 }
 
 // deliverMsg queues text, with a reply link and the topic the node stamped, and writes it to the harness; raw sends it as typed, with no wrapper. A terminal session types the text and ignores both.
 func (m *Manager) deliverMsg(ctx context.Context, rec *Record, run Running, text string, imgs []checkedImage, req serve.Request, re, topicID string, raw bool) (SendResult, error) {
+	return m.deliverWith(ctx, rec, run, text, imgs, req, re, topicID, raw, false)
+}
+
+func (m *Manager) deliverWith(ctx context.Context, rec *Record, run Running, text string, imgs []checkedImage, req serve.Request, re, topicID string, raw, noNote bool) (SendResult, error) {
 	p := SendParams{Name: rec.Name(), Text: text}
 	if isTerminalSession(rec) {
 		if len(imgs) > 0 {
@@ -185,7 +189,7 @@ func (m *Manager) deliverMsg(ctx context.Context, rec *Record, run Running, text
 	if err := ctx.Err(); err != nil {
 		return SendResult{}, err // the caller left before the message was queued
 	}
-	msg, err := rec.enqueueRaw(p.Text, imgs, req.Caller, m.authorityOf(req.Caller), req.Trace, re, topicID, raw)
+	msg, err := rec.enqueueRaw(p.Text, imgs, req.Caller, m.authorityOf(req.Caller), req.Trace, re, topicID, raw, noNote)
 	if err != nil {
 		return SendResult{}, failed(err)
 	}

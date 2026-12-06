@@ -44,12 +44,10 @@ func TestNodeJoinOK(t *testing.T) {
 		defer fx.LockJoin()()
 		if f.Tailscale() {
 			// The same verb with a minted key, as the fixture joins on the dev tailnet.
-			if r := n.OpStdin(t, fx.JoinKey(t)+"\n", "node", "join", "--key-stdin", "--name", n.Name); r.Exit != 0 {
-				t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-			}
+			n.MustOpStdin(t, fx.JoinKey(t)+"\n", "node", "join", "--key-stdin", "--name", n.Name)
 			wait = 90 * time.Second
-		} else if r := n.Op(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", n.Name); r.Exit != 0 {
-			t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+		} else {
+			n.MustOp(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", n.Name)
 		}
 	}()
 	op1 := f.Node(0)

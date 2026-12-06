@@ -1,10 +1,8 @@
 package node
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -46,52 +44,8 @@ func lockFd(f *os.File, wait bool) error {
 
 func lockBusy(err error) bool { return errors.Is(err, errLockViolation) }
 
-// Listen takes node.lock, removes a socket a dead node left, binds, and records the node.
-// ErrRunning when another node holds the lock.
-func Listen(stateDir string) (net.Listener, error) {
-	sock, err := SocketPath(stateDir)
-	if err != nil {
-		return nil, err
-	}
-	dir := dirPath(stateDir)
-	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return nil, fmt.Errorf("create %s: %w", dir, err)
-	}
-	lock, err := lockFile(context.Background(), filepath.Join(dir, nodeLockFile), false)
-	if errors.Is(err, errLocked) {
-		return nil, ErrRunning
-	}
-	if err != nil {
-		return nil, err
-	}
-	ln, err := bind(sock)
-	if err == nil {
-		err = record(stateDir, sock)
-		if err != nil {
-			ln.Close()
-		}
-	}
-	if err != nil {
-		lock.Close()
-		return nil, err
-	}
-	return &listener{UnixListener: ln, lock: lock}, nil
-}
-
-// bind removes a leftover socket file whatever mode Lstat reports: Windows shows an AF_UNIX
-// socket as a reparse point, not as a socket. The caller holds node.lock, so no live node owns it.
-func bind(sock string) (*net.UnixListener, error) {
-	if _, err := os.Lstat(sock); err == nil {
-		if err := os.Remove(sock); err != nil {
-			return nil, fmt.Errorf("remove the stale socket %s: %w", sock, err)
-		}
-	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
-	if err != nil {
-		return nil, fmt.Errorf("bind %s: %w", sock, err)
-	}
-	return ln, nil
-}
+func protectPath(string, os.FileMode) error      { return nil }
+func checkStaleSocket(os.FileInfo, string) error { return nil }
 
 // RedirectOutput points stdout and stderr at <state>/node/err.log: a process WMI starts has none.
 func RedirectOutput(stateDir string) error {

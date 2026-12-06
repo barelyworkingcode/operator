@@ -91,10 +91,7 @@ func (m *Store) DeviceOptions(token string) (map[string]any, error) {
 		return nil, errNoDeviceLink
 	}
 	r.challenge = randString(32)
-	return map[string]any{
-		"mode": "create", "challenge": r.challenge, "rpId": r.rpID, "algs": []int{algES256},
-		"user": map[string]string{"id": r.userID, "name": "owner", "displayName": "Owner"},
-	}, nil
+	return createOptions(r.challenge, r.rpID, r.userID), nil
 }
 
 // DeviceFinish verifies a registration and stores the passkey under the link's RP ID. The first finish

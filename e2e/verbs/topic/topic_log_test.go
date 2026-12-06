@@ -22,15 +22,11 @@ func TestTopicLogOK(t *testing.T) {
 	}
 	op1.WaitState(t, pm, "idle")
 	text := fx.Name(t, "log-line")
-	if r := op1.Op(t, "send", pm, text); r.Exit != 0 {
-		t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "send", pm, text)
 	mark := fx.Name(t, "big")
 	for i := 0; i < 3; i++ {
 		big := mark + strconv.Itoa(i) + strings.Repeat("x", 400<<10)
-		if r := op1.OpStdin(t, big, "send", pm, "-"); r.Exit != 0 {
-			t.Fatalf("send big %d: exit %d: %s%s", i, r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOpStdin(t, big, "send", pm, "-")
 	}
 	fx.Eventually(t, 60e9, func() bool {
 		r := op1.Op(t, "topic", "log", rec.ID, "--json")

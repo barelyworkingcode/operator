@@ -22,13 +22,10 @@ type pairDoc struct {
 }
 
 // has reports whether the node's pairs hold a pair of a and b, in either order.
-func has(t *testing.T, listed fx.Result, a, b string) bool {
+func has(t *testing.T, n *fx.Node, a, b string) bool {
 	t.Helper()
-	if listed.Exit != 0 {
-		t.Fatalf("pairs: exit %d: %s%s", listed.Exit, listed.Stdout, listed.Stderr)
-	}
 	var doc pairDoc
-	listed.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "pair", "ls", "--json")
 	for _, p := range doc.Pairs {
 		if (p.A.Name == a && p.B.Name == b) || (p.A.Name == b && p.B.Name == a) {
 			return true
@@ -41,10 +38,8 @@ func TestPairAddOK(t *testing.T) {
 	t.Parallel()
 	op1 := fx.Load(t).Node(0)
 	a, b := op1.Session(t), op1.Session(t)
-	if r := op1.Op(t, "pair", "add", a, b); r.Exit != 0 {
-		t.Fatalf("pair: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if !has(t, op1.Op(t, "pair", "ls", "--json"), a, b) {
+	op1.MustOp(t, "pair", "add", a, b)
+	if !has(t, op1, a, b) {
 		t.Fatalf("pairs does not list %s and %s", a, b)
 	}
 	// A chief may be a party: with a worker, and with a topic lead.
@@ -52,17 +47,11 @@ func TestPairAddOK(t *testing.T) {
 		ID   string `json:"id"`
 		Lead string `json:"lead"`
 	}
-	r := op1.Op(t, "topic", "new", fx.Name(t, "pair"), "--json")
-	if r.Exit != 0 {
-		t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r.JSON(t, &topic)
+	op1.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "pair"), "--json")
 	t.Cleanup(func() { op1.Op(t, "topic", "done", topic.ID) })
 	for _, other := range []string{a, topic.Lead} {
-		if r := op1.Op(t, "pair", "add", "chief", other); r.Exit != 0 {
-			t.Fatalf("pair chief %s: exit %d: %s%s", other, r.Exit, r.Stdout, r.Stderr)
-		}
-		if !has(t, op1.Op(t, "pair", "ls", "--json"), "chief", other) {
+		op1.MustOp(t, "pair", "add", "chief", other)
+		if !has(t, op1, "chief", other) {
 			t.Fatalf("pairs does not list chief and %s", other)
 		}
 	}

@@ -26,7 +26,7 @@ const LiveStateDirEnv = "OP_LIVE_STATE_DIR"
 type RestartParams struct {
 	Live  bool   `json:"live"`
 	Force bool   `json:"force"`
-	ID    string `json:"id,omitempty"` // as UpgradeParams.ID
+	ID    string `json:"id,omitempty"` // 16 to 64 lowercase hex digits; invalid or empty generates a new one
 }
 
 // BusyReporter is an optional Service method: the sessions and questions a restart would cut off.

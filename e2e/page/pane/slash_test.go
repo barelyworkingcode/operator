@@ -25,7 +25,7 @@ func TestSlashHint(t *testing.T) {
 		var list struct {
 			Commands []struct{ Name, Source string }
 		}
-		op1.Op(t, "slash", name, "--list", "--json").JSON(t, &list)
+		op1.MustOpJSON(t, &list, "slash", name, "--list", "--json")
 		var want []string
 		for _, c := range list.Commands {
 			if c.Source != "op" {
@@ -36,7 +36,7 @@ func TestSlashHint(t *testing.T) {
 			t.Fatalf("op slash --list: %+v", list.Commands)
 		}
 
-		tab, pane := openPane(t, v, op1, name)
+		tab, pane := v.OpenPane(t, op1, name)
 		box := pane + ` textarea[name="message"]`
 		tab.WaitSel(t, box+":not([disabled])")
 		hint := pane + " #slashhint"
@@ -45,7 +45,7 @@ func TestSlashHint(t *testing.T) {
 		until(t, "the command rows under the box after typing /", 30*time.Second,
 			func() { tab.Fill(t, box, "/") }, func() bool { return tab.Count(t, rows) > 0 })
 		var got []string
-		tab.Eval(t, `[...document.querySelectorAll(`+jsq(hint+" button[data-slash]")+`)].map(b => b.dataset.slash)`, &got)
+		tab.Eval(t, `[...document.querySelectorAll(`+page.JS(hint+" button[data-slash]")+`)].map(b => b.dataset.slash)`, &got)
 		if strings.Join(got, ",") != strings.Join(want, ",") {
 			t.Fatalf("hint rows %v, want %v (the tool's rows, as op slash --list)", got, want)
 		}
@@ -58,7 +58,7 @@ func TestSlashHint(t *testing.T) {
 			}
 		}, func() bool {
 			var v string
-			tab.Eval(t, `document.querySelector(`+jsq(box)+`).value`, &v)
+			tab.Eval(t, `document.querySelector(`+page.JS(box)+`).value`, &v)
 			return v == "/effort "
 		})
 		line := "/fixture-skill  two words  "

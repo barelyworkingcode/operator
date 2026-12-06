@@ -24,9 +24,7 @@ var credShape = regexp.MustCompile(`^opmcp_[0-9a-f]{64}$`)
 func addMCP(t *testing.T, n *fx.Node, name string, extra ...string) {
 	t.Helper()
 	args := append([]string{"mcp", "add", name, "--", fx.Bin("claude"), "mcp"}, extra...)
-	if r := n.Op(t, args...); r.Exit != 0 {
-		t.Fatalf("mcp add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, args...)
 	t.Cleanup(func() { n.Op(t, "mcp", "rm", name) })
 	fx.Eventually(t, 30*time.Second, func() bool {
 		r := n.Op(t, "mcp", "ls", "--json")
@@ -46,28 +44,20 @@ func addMCP(t *testing.T, n *fx.Node, name string, extra ...string) {
 // rules is op project grant ls --json; a failure prints no stdout, which holds no credential anyway.
 func rules(t *testing.T, n *fx.Node, project string) []rule {
 	t.Helper()
-	r := n.Op(t, "project", "grant", "ls", project, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("project grant ls: exit %d: %s", r.Exit, r.Stderr)
-	}
 	var doc struct {
 		Rules []rule `json:"rules"`
 	}
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "project", "grant", "ls", project, "--json")
 	return doc.Rules
 }
 
 // grantCredential grants (extra args go to grant add) and returns the credential the verb minted; it never prints it.
 func grantCredential(t *testing.T, n *fx.Node, project, mcp string, extra ...string) string {
 	t.Helper()
-	r := n.Op(t, append([]string{"project", "grant", "add", project, mcp, "--json"}, extra...)...)
-	if r.Exit != 0 {
-		t.Fatalf("project grant add: exit %d: %s", r.Exit, r.Stderr)
-	}
 	var doc struct {
 		Credential string `json:"credential"`
 	}
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, append([]string{"project", "grant", "add", project, mcp, "--json"}, extra...)...)
 	return doc.Credential
 }
 
@@ -84,9 +74,7 @@ func TestProjectGrantAddOK(t *testing.T) {
 	if len(got) != 1 || got[0].MCP != m || got[0].Access != "write" || len(got[0].Tools) != 3 {
 		t.Fatalf("project grant ls: %+v", got)
 	}
-	if r := op1.Op(t, "project", "grant", "add", name, m, "--tool", "read_note", "--json"); r.Exit != 0 {
-		t.Fatalf("project grant add --tool: exit %d: %s", r.Exit, r.Stderr)
-	}
+	op1.MustOp(t, "project", "grant", "add", name, m, "--tool", "read_note", "--json")
 	if got = rules(t, op1, name); len(got) != 1 || len(got[0].Tools) != 1 || got[0].Tools[0] != "read_note" {
 		t.Fatalf("project grant ls after --tool: %+v", got)
 	}

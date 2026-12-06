@@ -25,14 +25,10 @@ func TestNodeJobsRunTrashOK(t *testing.T) {
 	kill := func() string {
 		t.Helper()
 		name := n.Session(t)
-		r := n.Op(t, "kill", name, "--json")
-		if r.Exit != 0 {
-			t.Fatalf("kill %s: exit %d: %s%s", name, r.Exit, r.Stdout, r.Stderr)
-		}
 		var d struct {
 			Trash string `json:"trash"`
 		}
-		r.JSON(t, &d)
+		n.MustOpJSON(t, &d, "kill", name, "--json")
 		return d.Trash
 	}
 	old, young := kill(), kill()
@@ -54,10 +50,7 @@ func TestNodeJobsRunTrashOK(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := n.Op(t, "node", "jobs", "run", "trash", "--json")
-	if r.Exit != 0 {
-		t.Fatalf("node jobs run trash: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "node", "jobs", "run", "trash", "--json")
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
 		t.Fatalf("the folder killed 15 days ago is still there (stat err %v)", err)
 	}

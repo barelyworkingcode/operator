@@ -67,28 +67,18 @@ func TestTemplateUpdateOK(t *testing.T) {
 	reg := t.TempDir()
 	// A private chief and a node with no config of its own, on a registry of their own: nothing reaches op1 to op3.
 	opc := f.StartNode(t, "op4", fx.NoJoin())
-	if r := opc.Op(t, "node", "join", "--loop", reg, "--name", opc.Name); r.Exit != 0 {
-		t.Fatalf("join %s: exit %d: %s%s", opc.Name, r.Exit, r.Stdout, r.Stderr)
-	}
+	opc.MustOp(t, "node", "join", "--loop", reg, "--name", opc.Name)
 	t.Cleanup(func() { opc.Op(t, "template", "destroy", name) })
 	opc.StartChief(t)
 	opn := f.StartNode(t, "op4", fx.NoJoin(), fx.NoTool())
-	if r := opn.Op(t, "node", "join", "--loop", reg, "--name", opn.Name); r.Exit != 0 {
-		t.Fatalf("join %s: exit %d: %s%s", opn.Name, r.Exit, r.Stdout, r.Stderr)
-	}
+	opn.MustOp(t, "node", "join", "--loop", reg, "--name", opn.Name)
 	for _, args := range [][]string{{"node", "add", opn.Name}, {"node", "set", opn.Name, "--isolation", "host", "--offers", "container=docker"}} {
-		if r := opc.Op(t, args...); r.Exit != 0 {
-			t.Fatalf("op %v on the chief: exit %d: %s%s", args, r.Exit, r.Stdout, r.Stderr)
-		}
+		opc.MustOp(t, args...)
 	}
-	if r := opc.Op(t, "template", "create", name); r.Exit != 0 {
-		t.Fatalf("create on the chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	opc.MustOp(t, "template", "create", name)
 	fx.Eventually(t, 30*time.Second, func() bool { return opn.Op(t, "template", "show", name).Exit == 0 })
 	// The node has an image of the template: that is what makes it a user of it.
-	if r := opn.Op(t, "template", "build", name); r.Exit != 0 {
-		t.Fatalf("build on the node: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	opn.MustOp(t, "template", "build", name)
 	before := nodeDoc(t, opn, name)
 	if before.BuiltAt == "" {
 		t.Fatalf("the node has no build time after its build: %+v", before)
@@ -97,9 +87,7 @@ func TestTemplateUpdateOK(t *testing.T) {
 	// The fake engine builds at once: the node's rebuild must land in a later second than its first, or built_at stays.
 	fx.Eventually(t, 15*time.Second, func() bool { return time.Now().UTC().Truncate(time.Second).After(builtAt(t, before.BuiltAt)) })
 	// Criterion 1: the change on the chief reaches the node by its pull, and the node rebuilds.
-	if r := opc.Op(t, "template", "add", name, "git"); r.Exit != 0 {
-		t.Fatalf("add on the chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	opc.MustOp(t, "template", "add", name, "git")
 	want := nodeDoc(t, opc, name)
 	fx.Eventually(t, 60*time.Second, func() bool {
 		r := opn.Op(t, "template", "show", name, "--json")
@@ -112,12 +100,8 @@ func TestTemplateUpdateOK(t *testing.T) {
 	})
 
 	// Updating on the node that holds the copy, then a pull, leaves it pinned to the chief.
-	if r := opn.Op(t, "template", "update", name); r.Exit != 0 {
-		t.Fatalf("update on the node: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := opn.Op(t, "node", "jobs", "run", "sync"); r.Exit != 0 {
-		t.Fatalf("sync on the node: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	opn.MustOp(t, "template", "update", name)
+	opn.MustOp(t, "node", "jobs", "run", "sync")
 	var top struct {
 		Chief struct {
 			State string `json:"state"`
@@ -150,12 +134,8 @@ func TestTemplateUpdateOK(t *testing.T) {
 	// Floating template (git + agy): update twice moves revision and keeps the previous tag.
 	fl := fx.Name(t, "optest-"+f.Run+"-fl")
 	t.Cleanup(func() { opc.Op(t, "template", "destroy", fl) })
-	if r := opc.Op(t, "template", "create", fl); r.Exit != 0 {
-		t.Fatalf("create %s: exit %d: %s%s", fl, r.Exit, r.Stdout, r.Stderr)
-	}
-	if r := opc.Op(t, "template", "add", fl, "git", "agy"); r.Exit != 0 {
-		t.Fatalf("add git agy: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	opc.MustOp(t, "template", "create", fl)
+	opc.MustOp(t, "template", "add", fl, "git", "agy")
 	if r, _ := update(t, opc, fl); r.Exit != 0 {
 		t.Fatalf("floating update 1: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}
@@ -169,17 +149,11 @@ func TestTemplateUpdateOK(t *testing.T) {
 		Image    string   `json:"image"`
 		Images   []string `json:"images"`
 	}
-	sr := opc.Op(t, "template", "show", fl, "--json")
-	if sr.Exit != 0 {
-		t.Fatalf("show %s: exit %d: %s%s", fl, sr.Exit, sr.Stdout, sr.Stderr)
-	}
-	sr.JSON(t, &s2)
+	opc.MustOpJSON(t, &s2, "template", "show", fl, "--json")
 	if s2.Revision == d1.Revision || !slices.Contains(s2.Images, d1.Image) || !slices.Contains(s2.Images, s2.Image) {
 		t.Fatalf("after 2nd floating update: rev1=%s rev2=%s images=%v", d1.Revision, s2.Revision, s2.Images)
 	}
-	if r := opc.Op(t, "template", "update", fl, "--no-cache"); r.Exit != 0 {
-		t.Fatalf("floating update --no-cache: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	opc.MustOp(t, "template", "update", fl, "--no-cache")
 	if afterNC := nodeDoc(t, opc, fl); afterNC.Revision != s2.Revision {
 		t.Fatalf("after --no-cache: revision %s, want unchanged %s", afterNC.Revision, s2.Revision)
 	}
@@ -192,10 +166,6 @@ func nodeDoc(t *testing.T, n *fx.Node, name string) (d struct {
 	recipeDoc
 }) {
 	t.Helper()
-	r := n.Op(t, "template", "show", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("show on %s: exit %d: %s%s", n.Name, r.Exit, r.Stdout, r.Stderr)
-	}
-	r.JSON(t, &d)
+	n.MustOpJSON(t, &d, "template", "show", name, "--json")
 	return d
 }

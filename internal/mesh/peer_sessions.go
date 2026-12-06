@@ -3,7 +3,6 @@ package mesh
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -50,14 +49,11 @@ func (s *Service) PeerSessions(ctx context.Context) []session.PeerView {
 	var dialed []peernet.Peer
 	var dial []int
 	for _, p := range list {
-		if !strings.HasPrefix(p.Device, DevicePrefix) {
+		name, ok := opPeerName(p)
+		if !ok {
 			continue
 		}
-		name := strings.TrimPrefix(p.Device, DevicePrefix)
-		if ValidName(name) != nil {
-			continue
-		}
-		if p.Addr.IsValid() && (p.Online == nil || *p.Online) {
+		if peerOnline(p) {
 			dial = append(dial, len(entries))
 			dialed = append(dialed, p)
 		}
@@ -68,10 +64,7 @@ func (s *Service) PeerSessions(ctx context.Context) []session.PeerView {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pctx, cancel := context.WithTimeout(ctx, peerTimeout)
-			defer cancel()
-			conn, err := client.ConnectHello(pctx, tailnetDialer{tn: tn, addr: p.Addr}, telemetry.NewTrace(),
-				protocol.Hello{Role: protocol.RoleChief, Node: cfg.Name})
+			conn, err := s.connectHello(ctx, tn, p.Addr, telemetry.NewTrace(), protocol.Hello{Role: protocol.RoleChief, Node: cfg.Name})
 			if err != nil {
 				return
 			}
@@ -86,6 +79,8 @@ func (s *Service) PeerSessions(ctx context.Context) []session.PeerView {
 				e.view.Node = h.Name
 			}
 			var res session.PsResult
+			pctx, cancel := context.WithTimeout(ctx, peerTimeout)
+			defer cancel()
 			if err := conn.Call(pctx, "ps", struct{}{}, &res); err != nil {
 				return
 			}
@@ -115,25 +110,7 @@ func (s *Service) PeerSessions(ctx context.Context) []session.PeerView {
 
 // dialPeer opens a connection to a peer as this node's operator.
 func (s *Service) dialPeer(ctx context.Context, trace, host string) (*client.Conn, error) {
-	_, cfg, tn, err := s.upTailnet(ctx)
-	if err != nil {
-		return nil, err
-	}
-	unreachable := func(why error) error {
-		return &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("node %s does not answer: %v", host, why), Hint: "run: op node ls"}
-	}
-	peer, err := resolvePeer(ctx, tn, host)
-	if err != nil {
-		return nil, unreachable(err)
-	}
-	dctx, cancel := context.WithTimeout(ctx, peerTimeout)
-	defer cancel()
-	conn, err := client.ConnectHello(dctx, tailnetDialer{tn: tn, addr: peer.Addr}, trace,
-		protocol.Hello{Role: protocol.RoleChief, Node: cfg.Name})
-	if err != nil {
-		return nil, unreachable(err)
-	}
-	return conn, nil
+	return s.dialHost(ctx, host, trace, protocol.Hello{Role: protocol.RoleChief})
 }
 
 // RecordTopicReply records a completed turn on the node that started the worker.

@@ -30,18 +30,12 @@ func TestMcpBridgeOK(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	m, project := fx.Name(t, "mbr"), fx.Name(t, "mbrp")
 	add(t, op1, m)
-	if r := op1.Op(t, "project", "create", project, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude"); r.Exit != 0 {
-		t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "project", "create", project, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude")
 	t.Cleanup(func() { op1.Op(t, "project", "rm", project) })
-	g := op1.Op(t, "project", "grant", "add", project, m, "--json")
-	if g.Exit != 0 {
-		t.Fatalf("project grant add: exit %d: %s", g.Exit, g.Stderr)
-	}
 	var doc struct {
 		Credential string `json:"credential"`
 	}
-	g.JSON(t, &doc)
+	op1.MustOpJSON(t, &doc, "project", "grant", "add", project, m, "--json")
 	if !credShape.MatchString(doc.Credential) {
 		t.Fatal("the first grant minted no opmcp_ credential")
 	}
@@ -63,23 +57,17 @@ func TestMcpBridgeOK(t *testing.T) {
 	if echo := callEcho(t, got[3]); strings.Contains(echo, "_meta") {
 		t.Fatalf("a rule without context let _meta reach the MCP: %s", echo)
 	}
-	if r := op1.Op(t, "project", "grant", "add", project, m, "--tool", "read_note"); r.Exit != 0 {
-		t.Fatalf("project grant add --tool: exit %d: %s", r.Exit, r.Stderr)
-	}
+	op1.MustOp(t, "project", "grant", "add", project, m, "--tool", "read_note")
 	got = bridge(t, op1, in, m)
 	if err := json.Unmarshal(got[2].Result, &tools); err != nil || len(tools.Tools) != 1 || tools.Tools[0].Name != "read_note" {
 		t.Fatalf("tools/list after --tool: %v: %+v, want [read_note]", err, tools.Tools)
 	}
 
 	sm := fx.Name(t, "mbrs")
-	if r := op1.Op(t, "mcp", "add", sm, "--", fx.Bin("claude"), "mcp", "--context-schema"); r.Exit != 0 {
-		t.Fatalf("mcp add --context-schema: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	op1.MustOp(t, "mcp", "add", sm, "--", fx.Bin("claude"), "mcp", "--context-schema")
 	t.Cleanup(func() { op1.Op(t, "mcp", "rm", sm) })
 	fx.Eventually(t, 30*time.Second, func() bool { return list(t, op1)[sm].State == "ready" })
-	if r := op1.Op(t, "project", "grant", "add", project, sm); r.Exit != 0 {
-		t.Fatalf("project grant add scoped: exit %d: %s", r.Exit, r.Stderr)
-	}
+	op1.MustOp(t, "project", "grant", "add", project, sm)
 	got = bridge(t, op1, in, sm)
 	if err := json.Unmarshal(got[2].Result, &tools); err != nil || len(tools.Tools) != 1 || tools.Tools[0].Name != "fetch_page" {
 		t.Fatalf("scoped tools/list without context: %v: %+v, want [fetch_page]", err, tools.Tools)
@@ -93,9 +81,7 @@ func TestMcpBridgeOK(t *testing.T) {
 	}
 
 	marker := "optest-ctx-" + fx.Name(t, "c")
-	if r := op1.Op(t, "project", "grant", "add", project, sm, "--read", "--context", "mail_accounts=Acme", "--context", "calendars=Acme*,"+marker); r.Exit != 0 {
-		t.Fatalf("project grant add --context: exit %d: %s", r.Exit, r.Stderr)
-	}
+	op1.MustOp(t, "project", "grant", "add", project, sm, "--read", "--context", "mail_accounts=Acme", "--context", "calendars=Acme*,"+marker)
 	echo := callEcho(t, bridge(t, op1, in, sm)[3])
 	_, raw, _ := strings.Cut(echo, " _meta=")
 	var meta map[string][]string
@@ -131,10 +117,7 @@ func TestMcpBridgeOK(t *testing.T) {
 // bridge runs op mcp bridge with in on stdin and returns the replies by id; each must be a result.
 func bridge(t *testing.T, n *fx.Node, in, m string) map[int]reply {
 	t.Helper()
-	r := n.OpStdin(t, in, "mcp", "bridge", m)
-	if r.Exit != 0 {
-		t.Fatalf("mcp bridge: exit %d: %s", r.Exit, r.Stderr)
-	}
+	r := n.MustOpStdin(t, in, "mcp", "bridge", m)
 	got := map[int]reply{}
 	for _, line := range strings.Split(strings.TrimSpace(r.Stdout), "\n") {
 		var p reply

@@ -43,8 +43,10 @@ function stampRole(el,role){
   else delete el.dataset.role;
 }
 
-function load(){ try{ const v=JSON.parse(localStorage.getItem(SAVE_KEY)); return Array.isArray(v)?v.filter(x=>typeof x==="string"&&x.includes("/")):null; }catch(e){ return null; } }
-function save(){ try{ localStorage.setItem(SAVE_KEY,JSON.stringify(open)); }catch(e){} }
+function lsGet(k,def,raw){ try{ const s=localStorage.getItem(k); return s===null ? def : raw ? s : JSON.parse(s); }catch(e){ return def; } }
+function lsSet(k,v,raw){ try{ if(v==null) localStorage.removeItem(k); else localStorage.setItem(k,raw?String(v):JSON.stringify(v)); return true; }catch(e){ return false; } }
+function load(){ const v=lsGet(SAVE_KEY); return Array.isArray(v)?v.filter(x=>typeof x==="string"&&x.includes("/")):null; }
+function save(){ lsSet(SAVE_KEY,open); }
 
 // ---------- websocket: the WebSocket client ----------
 let sock=null, gen=0, nextId=0, pending=new Map(), delay=1000, retryTimer=null, everOpen=false, signedOut=false;
@@ -125,6 +127,7 @@ function resync(){
       Object.fromEntries((r.projects||[]).map(p=>[p.name,p.repo||""])));
     REFS.rev++;
     wanted().forEach(id=>publish("tx:"+id));
+    publish("ui:nodes");
   }).catch(()=>{});
   Object.keys(unreach).forEach(k=>delete unreach[k]);
   followNodes();
@@ -321,107 +324,107 @@ function refreshOpenSubagents(id){
     if(!sub.loaded || (summary.last||0)>(sub.seenLast||0) || run!==!!sub.lastRun) queueSubagent(id,pid);
   });
 }
-async function loadSubagent(id,pid){
-  const s=S[id], t=T[id]; if(!s || !t || isDown(s.node) || s.terminal || !isSubagentVisibleOpen(id,pid)) return;
-  const sub=ensureSub(t,pid);
-  if(sub.pending){ sub.again=true; return; }
-  sub.pending=true; subInFlight[id]=(subInFlight[id]||0)+1;
-  const my=gen;
-  const sumAtReq=t.subagents && t.subagents[pid];
-  const runAtReq=!!(sumAtReq && sumAtReq.running), sumLastAtReq=(sumAtReq && sumAtReq.last)||0;
-  try{
-    const params={name:s.name,parent:pid,limit:PAGE,raw:true}; if(sub.last) params.after=sub.last;
-    const r=await call(s.node,"transcript",params);
-    if(my!==gen) return;
-    const got=r.entries||[], hadEntries=sub.entries.length>0;
-    let reset=false;
-    if(r.gap){ sub.entries=[]; sub.first=0; sub.last=0; reset=true; }
-    got.forEach(e=>{ if(e.n>sub.last){ sub.entries.push(e); sub.last=e.n; } });
-    recordSubParents(t,got,pid);
-    if(sub.entries.length) sub.first=sub.entries[0].n;
-    if(!hadEntries || reset) sub.hasEarlier=!!r.has_earlier;
-    sub.loaded=true; sub.err=null;
-    mergeSubagents(t,r.subagents);
-    const sumAfter=t.subagents && t.subagents[pid];
-    sub.lastRun=sumAfter ? !!sumAfter.running : runAtReq;
-    sub.seenLast=Math.max(sub.seenLast||0,sumLastAtReq,(sumAfter && sumAfter.last)||0,sub.last||0);
-    publish("tx:"+id,null);
-    refreshOpenSubagents(id);
-  }catch(e){
-    if(my===gen && e && e.code!=="closed"){ sub.err=(e&&e.message)||"unavailable"; publish("tx:"+id,null); }
-  }finally{
-    if(my===gen){
-      subInFlight[id]=Math.max(0,(subInFlight[id]||1)-1);
-      sub.pending=false;
-      if(sub.again){ sub.again=false; if(isSubagentVisibleOpen(id,pid)) queueSubagent(id,pid); }
-      if(sub.early==="queued"){ sub.early=""; if(isSubagentVisibleOpen(id,pid)) showEarlierSubagent(id,pid); }
-      drainSubQueue(id);
-    }
-  }
+function appendEntries(st,got,t,pid){
+  const fresh=[];
+  got.forEach(e=>{ if(e.n>st.last){ st.entries.push(e); st.last=e.n; fresh.push(e); } });
+  recordSubParents(t,got,pid);
+  if(st.entries.length) st.first=st.entries[0].n;
+  return fresh;
 }
-async function showEarlierSubagent(id,pid){
-  const s=S[id], t=T[id]; if(!s||!t) return;
-  const sub=ensureSub(t,pid); if(!sub.hasEarlier||sub.first<=1||sub.early==="loading"||sub.early==="queued") return;
-  if(sub.pending){ sub.early="queued"; publish("tx:"+id,null); return; }
-  sub.early="loading"; publish("tx:"+id,null);
-  const my=gen; let failed=false;
-  try{
-    const r=await call(s.node,"transcript",{name:s.name,parent:pid,before:sub.first,limit:PAGE,raw:true});
-    if(my!==gen){ sub.early=""; return; }
-    const got=(r.entries||[]).filter(e=>e.n<sub.first);
-    sub.entries=got.concat(sub.entries); if(sub.entries.length) sub.first=sub.entries[0].n;
-    recordSubParents(t,got,pid);
-    sub.hasEarlier=got.length ? !!r.has_earlier : false;
-    mergeSubagents(t,r.subagents);
-  }catch(e){ if(my===gen && (!e || e.code!=="closed")) failed=true; }
-  if(my===gen){ sub.early=failed?"failed":""; publish("tx:"+id,null); }
-}
-
-async function loadTranscript(id){
+async function loadTx(id,pid){
   const s=S[id]; if(!s || isDown(s.node) || s.terminal) return;
-  const t=T[id]||(T[id]={entries:[],first:0,last:0,total:0,folded:false,hasEarlier:false,subagents:{},subs:{},subParent:{},streaming:""});
-  if(t.pending){ t.again=true; return; }
-  t.pending=true;
-  const my=gen;
+  const t=pid ? T[id] : (T[id]||(T[id]={entries:[],first:0,last:0,total:0,folded:false,hasEarlier:false,subagents:{},subs:{},subParent:{},streaming:""}));
+  if(!t || (pid && !isSubagentVisibleOpen(id,pid))) return;
+  const st=pid ? ensureSub(t,pid) : t;
+  if(st.pending){ st.again=true; return; }
+  st.pending=true;
+  if(pid) subInFlight[id]=(subInFlight[id]||0)+1;
+  const my=gen, hadEntries=st.entries.length>0;
+  const sumAtReq=pid && t.subagents && t.subagents[pid];
+  const runAtReq=!!(sumAtReq && sumAtReq.running), sumLastAtReq=(sumAtReq && sumAtReq.last)||0;
+  const hadErr=!pid && (t.err||null), wasFolded=!pid && !!t.folded, hadStream=!pid && (t.streaming||"");
   let fresh=null, reset=false, subChanged=false, live=false;
-  const hadErr=t.err||null, hadEntries=t.entries.length>0, wasFolded=!!t.folded, hadStream=t.streaming||"";
   try{
-    const params={name:s.name,limit:PAGE,raw:true,fold_subagents:true}; if(t.last) params.after=t.last;
+    const base=pid ? {name:s.name,parent:pid,limit:PAGE,raw:true} : {name:s.name,limit:PAGE,raw:true,fold_subagents:true};
+    const params=st.last ? Object.assign({},base,{after:st.last}) : base;
     live=!!params.after;
     let r=await call(s.node,"transcript",params);
-    if(my!==gen){ t.pending=false; return; }
-    const modeChanged=!wasFolded && !!r.folded && hadEntries;
-    if(modeChanged && params.after){
-      r=await call(s.node,"transcript",{name:s.name,limit:PAGE,raw:true,fold_subagents:true});
-      if(my!==gen){ t.pending=false; return; }
-    }
-    if(r.folded) t.folded=true;
+    if(my!==gen) return;
+    const modeChanged=!pid && !wasFolded && !!r.folded && hadEntries;
+    if(modeChanged && params.after){ r=await call(s.node,"transcript",base); if(my!==gen) return; }
+    if(!pid && r.folded) t.folded=true;
     const got=r.entries||[];
-    const gapReset=modeChanged || (t.folded ? !!r.gap : (t.last && got.length && got[0].n>t.last+1));
-    if(gapReset){ t.entries=[]; t.first=0; t.last=0; t.subParent={}; if(modeChanged) t.subagents={}; reset=true; }
-    fresh=[];
-    got.forEach(e=>{ if(e.n>t.last){ t.entries.push(e); t.last=e.n; fresh.push(e); } });
-    recordSubParents(t,got,"");
-    if(t.entries.length) t.first=t.entries[0].n;
-    if(!hadEntries || reset) t.hasEarlier=t.folded ? !!r.has_earlier : t.first>1;
-    else if(!t.folded) t.hasEarlier=t.first>1;
+    const gapReset=modeChanged || ((pid||t.folded) ? !!r.gap : (t.last && got.length && got[0].n>t.last+1));
+    if(gapReset){ st.entries=[]; st.first=0; st.last=0; if(!pid){ t.subParent={}; if(modeChanged) t.subagents={}; } reset=true; }
+    fresh=appendEntries(st,got,t,pid);
+    if(!hadEntries || reset) st.hasEarlier=(pid||t.folded) ? !!r.has_earlier : st.first>1;
+    else if(!pid && !t.folded) st.hasEarlier=st.first>1;
     subChanged=mergeSubagents(t,r.subagents);
-    t.streaming=typeof r.streaming==="string" ? r.streaming : "";
-    t.total=r.total||0; t.err=null;
-  }catch(e){ if(e&&e.code!=="closed") t.err=(e&&e.message)||"unavailable"; }
-  t.pending=false;
-  if(t.again){ t.again=false; loadTranscript(id); }
-  if(t.early==="queued"){ t.early=""; showEarlier(id); }
+    st.err=null;
+    if(pid){
+      st.loaded=true;
+      const sumAfter=t.subagents && t.subagents[pid];
+      st.lastRun=sumAfter ? !!sumAfter.running : runAtReq;
+      st.seenLast=Math.max(st.seenLast||0,sumLastAtReq,(sumAfter && sumAfter.last)||0,st.last||0);
+      publish("tx:"+id,null);
+      refreshOpenSubagents(id);
+    } else {
+      t.streaming=typeof r.streaming==="string" ? r.streaming : "";
+      t.total=r.total||0;
+    }
+  }catch(e){
+    if(my===gen && e && e.code!=="closed"){ st.err=(e&&e.message)||"unavailable"; if(pid) publish("tx:"+id,null); }
+  }finally{
+    if(my!==gen){ st.pending=false; return; }
+    if(pid) subInFlight[id]=Math.max(0,(subInFlight[id]||1)-1);
+    st.pending=false;
+    if(st.again){ st.again=false; if(pid){ if(isSubagentVisibleOpen(id,pid)) queueSubagent(id,pid); } else loadTranscript(id); }
+    if(st.early==="queued"){ st.early=""; if(!pid || isSubagentVisibleOpen(id,pid)) showEarlierFor(id,pid); }
+    if(pid){ drainSubQueue(id); return; }
+  }
   if(fresh){ assetAgain(id); refreshOpenSubagents(id); }
   if(fresh && live && !reset) askResults(id,s,t,fresh);
   // a good poll that clears t.err publishes; a closed-code failure leaves t.err as it was and publishes nothing
   const errMoved=(t.err||null)!==hadErr, streamMoved=(t.streaming||"")!==hadStream;
   if((fresh && fresh.length) || subChanged || reset || errMoved || streamMoved) publish("tx:"+id, reset ? {reset:true} : null);
-  if(fresh){
-    const moved=matchPending(s,fresh), swept=sweepPending(id);
-    if(moved||swept) return;
-  }
+  if(fresh){ matchPending(s,fresh); sweepPending(id); }
 }
+function loadSubagent(id,pid){ return loadTx(id,pid); }
+function loadTranscript(id){ return loadTx(id,""); }
+// t.early is Show earlier's own state: "" idle, "queued" waiting for a live load, "loading", "failed"
+async function showEarlierFor(id,pid){
+  const s=S[id], t=T[id], st=t && (pid ? ensureSub(t,pid) : t);
+  const more=st && (pid||t.folded ? st.hasEarlier : st.first>1);
+  if(!s||!st||!more||st.first<=1||st.early==="loading"||st.early==="queued") return;
+  if(st.pending){ st.early="queued"; publish("tx:"+id,null); return; }
+  st.early="loading"; publish("tx:"+id,null);
+  const my=gen, wasFolded=!pid && !!t.folded; let failed=false, reset=false;
+  try{
+    const base=pid ? {name:s.name,parent:pid,limit:PAGE,raw:true} : {name:s.name,limit:PAGE,raw:true,fold_subagents:true};
+    let r=await call(s.node,"transcript",Object.assign({},base,{before:st.first}));
+    if(my!==gen){ st.early=""; return; }
+    if(!pid && !wasFolded && r.folded){
+      r=await call(s.node,"transcript",base);
+      if(my!==gen){ st.early=""; return; }
+      t.folded=true; t.entries=[]; t.first=0; t.last=0; t.subParent={}; t.subagents={}; reset=true;
+      appendEntries(t,r.entries||[],t,"");
+      t.hasEarlier=!!r.has_earlier;
+      mergeSubagents(t,r.subagents);
+      t.total=r.total||0;
+    } else {
+      if(!pid && r.folded) t.folded=true;
+      mergeSubagents(t,r.subagents);
+      const got=(r.entries||[]).filter(e=>e.n<st.first);
+      st.entries=got.concat(st.entries);
+      recordSubParents(t,got,pid);
+      if(st.entries.length) st.first=st.entries[0].n;
+      st.hasEarlier=got.length ? (pid||t.folded ? !!r.has_earlier : st.first>1) : false;
+    }
+  }catch(e){ if(my===gen && (!e || e.code!=="closed")) failed=true; }
+  if(my===gen){ st.early=failed?"failed":""; publish("tx:"+id,pid ? null : reset ? {reset:true} : {prepend:true}); if(reset) refreshOpenSubagents(id); }
+}
+function showEarlierSubagent(id,pid){ return showEarlierFor(id,pid); }
+function showEarlier(id){ return showEarlierFor(id,""); }
 // A live poll asks for the result of each new top-level call, and of each call still running, so its line can show the
 // first lines of the output. Calls loaded from history are not asked: a tap still fetches them.
 function askResults(id,s,t,fresh){
@@ -447,39 +450,6 @@ function askResults(id,s,t,fresh){
 // the first 3 non-empty lines of a call's output, each cut to 120 characters
 function shortResult(out){
   return (out||"").split("\n").filter(l=>l.trim()).slice(0,3).map(l=>[...l].slice(0,120).join("")).join("\n");
-}
-// t.early is Show earlier's own state: "" idle, "queued" waiting for a live load, "loading", "failed"
-async function showEarlier(id){
-  const s=S[id], t=T[id], more=t && (t.folded ? t.hasEarlier : t.first>1);
-  if(!s||!t||!more||t.first<=1||t.early==="loading"||t.early==="queued") return;
-  if(t.pending){ t.early="queued"; publish("tx:"+id,null); return; }
-  t.early="loading"; publish("tx:"+id,null);
-  const my=gen, wasFolded=!!t.folded; let failed=false, reset=false;
-  try{
-    let r=await call(s.node,"transcript",{name:s.name,before:t.first,limit:PAGE,raw:true,fold_subagents:true});
-    if(my!==gen){ t.early=""; return; }
-    if(!wasFolded && r.folded){
-      r=await call(s.node,"transcript",{name:s.name,limit:PAGE,raw:true,fold_subagents:true});
-      if(my!==gen){ t.early=""; return; }
-      t.folded=true; t.entries=[]; t.first=0; t.last=0; t.subParent={}; t.subagents={}; reset=true;
-      const got=r.entries||[];
-      got.forEach(e=>{ if(e.n>t.last){ t.entries.push(e); t.last=e.n; } });
-      recordSubParents(t,got,"");
-      if(t.entries.length) t.first=t.entries[0].n;
-      t.hasEarlier=!!r.has_earlier;
-      mergeSubagents(t,r.subagents);
-      t.total=r.total||0;
-    } else {
-      if(r.folded) t.folded=true;
-      mergeSubagents(t,r.subagents);
-      const got=(r.entries||[]).filter(e=>e.n<t.first);
-      t.entries=got.concat(t.entries);
-      recordSubParents(t,got,"");
-      if(t.entries.length) t.first=t.entries[0].n;
-      t.hasEarlier=got.length ? (t.folded ? !!r.has_earlier : t.first>1) : false;
-    }
-  }catch(e){ if(my===gen && (!e || e.code!=="closed")) failed=true; }
-  if(my===gen){ t.early=failed?"failed":""; publish("tx:"+id,reset?{reset:true}:{prepend:true}); if(reset) refreshOpenSubagents(id); }
 }
 // the tick covers only what no live feed does: the node list, unreachable nodes, nodes without changes
 setInterval(()=>{
@@ -540,7 +510,7 @@ function counts(){
   Object.values(S).forEach(s=>{ if(isDown(s.node)) return; const k=isEnded(s)?"ended":s.state==="running"?"idle":s.state; if(k in c) c[k]++; });
   return c;
 }
-// What the Status panel shows: null until a node's ps has arrived, so no zero is drawn before the first feed.
+// What the Status section shows: null until a node's ps has arrived, so no zero is drawn before the first feed.
 // While no node is reachable (a restart, a reconnect) the last good numbers stay.
 let lastStatus=null;
 function statusNums(){
@@ -550,14 +520,16 @@ function statusNums(){
 
 // ---------- layout: the layout tree ----------
 function tree(){ const t=baseTree(); applyRatios(t); return t; }
+// unpinned, the Overview column leaves the desktop layout and slides over the chat as a drawer while sideOpen; the phone always draws its overview
+let sideOpen=false;
+const sidePinned=()=>lsGet("op-page-pin","1",true)!=="0";
+function setPinned(on){ lsSet("op-page-pin",on?null:"0",true); sideOpen=false; layout(); }
 function baseTree(){
-  const chief=chiefId();
+  const chief=chiefId(), side=isNarrow() || sidePinned() || sideOpen;
   const panes=(open.filter(id=>id!==chief).map(id=>({type:"pane",kind:"session",id:"p:"+id,sid:id})));
   const allPanes=panes.concat(MOCKUPS.map(m=>({type:"pane",kind:"mockup",id:"p:mockup:"+m.id,mid:m.id})));
-  const t={type:"split", dir:"row", id:"root", w:["230px",2], kids:[
-    {type:"split", dir:"col", id:"side", w:[0,1], kids:[
-      {type:"pane", kind:"status", id:"p:status", fixed:true},
-      {type:"pane", kind:"nodes", id:"p:nodes"}]},
+  const t={type:"split", dir:"row", id:"root", w:side?["230px",2]:[2], kids:[
+    ...(side?[{type:"pane", kind:"nodes", id:"p:nodes"}]:[]),
     chief ? {type:"pane", kind:"session", id:"p:"+chief, sid:chief, chief:true}
           : {type:"pane", kind:"nochief", id:"p:chief"}
   ]};
@@ -580,10 +552,8 @@ function sessionTree(panes){
 function find(t,id,path=[]){ if(t.id===id) return [...path,t]; for(const k of t.kids||[]){ const r=find(k,id,[...path,t]); if(r) return r; } return null; }
 function label(t){
   if(t.id==="root") return "Workspace";
-  if(t.id==="side") return "Overview";
   if(t.label) return t.label;
-  if(t.kind==="status") return "Status";
-  if(t.kind==="nodes") return "Nodes";
+  if(t.kind==="nodes") return "Overview";
   if(t.kind==="nochief") return "Chief of staff";
   if(t.kind==="mockup"){ const m=mockupOf(t.mid); return m?m.title:"Mockup"; }
   if(t.kind==="session") return t.chief ? "Chief of staff" : (S[t.sid]&&S[t.sid].title)||nameOfId(t.sid);
@@ -606,6 +576,20 @@ function layoutNow(){
   layout();
 }
 function flushDeferred(){ if(deferred && !dragBusy()){ deferred=false; layout(); } }
+function captureDrag(el,pointerId,onMove,onEnd){
+  el.setPointerCapture(pointerId);
+  gutterHeld=el;
+  let done=false;
+  const up=()=>{
+    if(done) return;
+    done=true;
+    ["pointermove","pointerup","pointercancel","lostpointercapture"].forEach(n=>el.removeEventListener(n,n==="pointermove"?onMove:up));
+    if(gutterHeld===el) gutterHeld=null;
+    if(onEnd) onEnd();
+    flushDeferred();
+  };
+  ["pointermove","pointerup","pointercancel","lostpointercapture"].forEach(n=>el.addEventListener(n,n==="pointermove"?onMove:up));
+}
 subscribe("layout",layoutNow);
 let drawn="", drawnPager="", laidNarrow=null;
 // what the phone pager shows for the zoomed pane: its place and the count
@@ -670,8 +654,7 @@ function disposePane(o){
 function topicsOf(o){
   const k=o.p.kind, t=new Set();
   const each=f=>{ Object.keys(S).forEach(f); };
-  if(k==="status"){ ["sessions","nodes","needs"].forEach(x=>t.add(x)); each(id=>t.add("sess:"+id)); NODES.forEach(n=>t.add("reach:"+n.name)); }
-  else if(k==="nodes"){ ["sessions","nodes","usage","refused","minute","ui:nodes"].forEach(x=>t.add(x)); each(id=>{ t.add("sess:"+id); t.add("ui:"+id); }); NODES.forEach(n=>t.add("reach:"+n.name)); }
+  if(k==="nodes"){ ["sessions","nodes","needs","usage","refused","minute","ui:nodes"].forEach(x=>t.add(x)); each(id=>{ t.add("sess:"+id); t.add("ui:"+id); }); NODES.forEach(n=>t.add("reach:"+n.name)); }
   else if(k==="nochief") t.add("nodes");
   else if(k==="session"){ t.add("minute"); t.add("fold"); t.add("markdown"); t.add("sess:"+o.p.sid); t.add("tx:"+o.p.sid); t.add("pend:"+o.p.sid); t.add("ui:"+o.p.sid); t.add("nodes"); t.add("reach:"+nodeOfId(o.p.sid)); if(hearsQuestions(o.p.sid)){ t.add("sessions"); each(id=>t.add("sess:"+id)); } }
   else if(k==="mockup") t.add("mockup:"+o.p.mid);
@@ -688,7 +671,7 @@ function paneTopic(o,topic){
   if(topic==="nodes" || topic==="sessions") syncSubs(o);
   // the cancel toasts run once per change of the session row, whether the pane is on screen or not
   if(o.p.kind==="session" && topic==="sess:"+o.p.sid){ const s=sessOf(o.p.sid); if(!s.stub) cancelWatch(s); }
-  // the pager's place follows every session's urgency, and the Status pane hears them all
+  // the pager's place follows every session's urgency, and the Overview pane hears them all
   if(topic.startsWith("sess:") && isNarrow() && pagerKey()!==drawnPager){ drawnPager=pagerKey(); refreshCrumbs(); }
   // the Markdown library arrived after the entries drew as plain text: each entry draws again
   if(topic==="markdown") [o.parts, o.chatParts].forEach(P=>{ if(P && P.log) [...P.log.children].forEach(c=>{ c._sig=null; }); });
@@ -701,6 +684,7 @@ function paneTopic(o,topic){
 // session or mockup pane rewrites its tile and phone card; a pane off screen is brought up to date when it returns.
 function refreshPane(o,dirty){
   const k=o.p.kind, phone=!!(PHONE && PHONE.isConnected);
+  if(k==="session") termGuard(sessOf(o.p.sid)); // a hidden pane drops a saved Terminal view of an ended, gone or unreachable session too
   if(INPLACE.has(k)){
     if(!o.built && !o.pe) return;
     const seen=phone ? (o.pe && o.pe.isConnected) : !!paneEl(o.id);
@@ -720,6 +704,14 @@ function refreshPane(o,dirty){
   updatePane(o, k==="session" && dirty && [...dirty].every(t=>t===own) ? "ui" : "data");
   if(k==="mockup") scheduleFrames();
 }
+function replacePaneEl(o){
+  const e=o.el, n=pane(o.p);
+  for(const k of Object.keys(e.dataset)) delete e.dataset[k];
+  for(const k of Object.keys(n.dataset)) e.dataset[k]=n.dataset[k];
+  e.replaceChildren(...n.childNodes);
+  o.built=true;
+  return n;
+}
 // rebuild o's content into its own el; a pane shown as a tile gets a new tile in the same slot
 function updatePane(o,mode){
   if(mode!=="ui") o.stale=false;
@@ -728,13 +720,7 @@ function updatePane(o,mode){
   else if(INPLACE.has(o.p.kind) && o.built){
     const b=e.querySelector(":scope > .pbody"); if(b) patchBody(o.p.kind,b);
     if(o.pe) patchBody(o.p.kind,o.pe);
-  } else {
-    const n=pane(o.p);
-    for(const k of Object.keys(e.dataset)) delete e.dataset[k];
-    for(const k of Object.keys(n.dataset)) e.dataset[k]=n.dataset[k];
-    e.replaceChildren(...n.childNodes);
-    o.built=true;
-  }
+  } else replacePaneEl(o);
   const cur=paneEl(o.id);
   if(cur && cur!==e && cur.classList.contains("tile")) retile(o,cur);
   watchTerminal(o);
@@ -879,6 +865,8 @@ function layout(animateFrom){
   staleTerminals();
   if(tfocus) OpTerminal.refocus(tfocus);
   crumbs(path);
+  sideBtn.hidden=sideTab.hidden=narrow || ids.has("p:nodes");
+  if(sideOpen && !narrow && !sidePinned()) ws.dataset.drawer="1"; else delete ws.dataset.drawer;
   document.getElementById("outBtn").disabled = zoom==="root";
   wanted().forEach(id=>{ if(S[id] && !T[id]) loadTranscript(id); });
   // a later layout does this work for itself; the root is shared, so an earlier one must not animate the later one's tree
@@ -886,7 +874,21 @@ function layout(animateFrom){
     // a second frame: the observers the pass armed have fired by then
     requestAnimationFrame(() => { if(gen===layoutGen){ paintedGen=gen; layoutPulse(); } }); });
 }
+const sideBtn=el("button","tbtn","Overview");
+sideBtn.type="button"; sideBtn.dataset.act="side-open"; sideBtn.hidden=true;
+// the drawer opens at the root: a zoomed pane would leave the Overview out of the drawn tree
+function openSide(){ sideOpen=true; zoom="root"; zprev=null; layout(); }
+sideBtn.addEventListener("click",openSide);
+document.querySelector("header.top .brand").after(sideBtn);
+const sideTab=el("button","drawer-tab","&rsaquo;");
+sideTab.type="button"; sideTab.dataset.act="side-tab"; sideTab.hidden=true; sideTab.title="Open Overview"; sideTab.setAttribute("aria-label",sideTab.title);
+sideTab.addEventListener("click",openSide);
+ws.appendChild(sideTab);
+document.addEventListener("pointerdown",ev=>{
+  if(sideOpen && !ev.target.closest('[data-id="p:nodes"],[data-act="side-open"],[data-act="side-tab"]')){ sideOpen=false; layoutNow(); }
+},true);
 function el(tag,cls,html){ const e=document.createElement(tag); if(cls) e.className=cls; if(html!=null) e.innerHTML=html; return e; }
+function mk(tag,cls,text){ const e=el(tag,cls); if(text!=null) e.textContent=text; return e; }
 // the chief first, then the open sessions most urgent first; swipe follows the same order
 function phoneOrder(){
   const c=chiefId();
@@ -902,11 +904,10 @@ function phoneOverview(){
   const leaves=new Map(leafList(tree()).map(p=>[p.id,p]));
   const part=(id,kind)=>{
     const o=leaves.has(id) ? paneFor(leaves.get(id)) : null; if(!o) return el("div","pane");
-    if(!o.pe) o.pe=el("div","pane");
+    if(!o.pe){ o.pe=el("div","pane"); o.pe.dataset.kind=kind; }
     patchBody(kind,o.pe);
     return o.pe;
   };
-  const st=part("p:status","status");
   if(!e.querySelector(":scope > .cards")) e.appendChild(el("div","cards"));
   const list=e.querySelector(":scope > .cards");
   const cards=[];
@@ -920,7 +921,7 @@ function phoneOverview(){
   place(list,cards);
   const ok=new Set(cards); [...list.children].forEach(k=>{ if(!ok.has(k)) k.remove(); });
   const n=part("p:nodes","nodes");
-  place(e,[st,list,n]);
+  place(e,[list,n]);
   return e;
 }
 function recButton(s,q){
@@ -966,24 +967,24 @@ function fillCard(o){
   }
 }
 // act runs one action on a session, then refreshes what it changed; an error shows as a toast
-// info, when given, takes the node's result or its refusal, for a caller that reads either
-async function act(s,method,params,done,info){
-  if(busyAct[s.id]) return;
+// opts, when given, takes {node, hint, noTx, onOk} and receives result/error
+async function act(s,method,params,done,opts){
+  if(busyAct[s.id]) return false;
   busyAct[s.id]=true; publish("ui:"+s.id);
   try{
-    const r=await call(s.node,method,params);
-    if(info) info.result=r;
+    const r=await call((opts&&opts.node)||s.node,method,params);
+    if(opts){ opts.result=r; if(opts.onOk) opts.onOk(r); }
     if(done) toast(done);
     return true;
   }catch(e){
     const msg=(e&&e.message)||"failed";
     if(/^q-[0-9]{6} on \S+ was already (answered|dismissed)/.test(msg)){ toast(msg); return false; } // the loser of a race: information, not a fault
-    if(info) info.error=e;
-    toast(msg);
+    if(opts) opts.error=e;
+    toast(opts&&opts.hint ? refusalText(e) : msg);
     return false;
   }finally{
     delete busyAct[s.id]; publish("ui:"+s.id);
-    loadPs(s.node); loadTranscript(s.id);
+    loadPs(s.node); if(!(opts&&opts.noTx)) loadTranscript(s.id);
   }
 }
 

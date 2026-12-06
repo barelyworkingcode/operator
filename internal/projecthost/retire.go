@@ -221,18 +221,21 @@ func workerConn(ctx context.Context, rt container.Runtime, h hosts.Host) (*clien
 	if err != nil {
 		return nil, nil, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(workerCallBound, cancel)
+	ctx, cancel := context.WithCancelCause(ctx)
+	cause := fmt.Errorf("the node of host %q did not answer hello within %s", h.Name, workerCallBound)
+	timer := time.AfterFunc(workerCallBound, func() { cancel(cause) })
 	conn, err := client.Connect(ctx, t, "")
 	if !timer.Stop() || err != nil {
-		cancel()
-		if err == nil {
+		cancel(nil)
+		if conn != nil {
 			conn.Close()
-			err = fmt.Errorf("the node of host %q did not answer hello within %s", h.Name, workerCallBound)
+		}
+		if errors.Is(context.Cause(ctx), cause) {
+			return nil, nil, cause
 		}
 		return nil, nil, err
 	}
-	return conn, func() { conn.Close(); cancel() }, nil
+	return conn, func() { conn.Close(); cancel(nil) }, nil
 }
 
 func checkWorkerSessions(ctx context.Context, conn *client.Conn, host string) error {

@@ -34,5 +34,5 @@ Init script (story 32): `tab.InitScript(script)` adds JS that runs before the pa
 Chromium (story 34): `page.Main(m, page.Chromium)` launches Chromium instead of WebKit, and the runner builds the Chromium image for it. Only `e2e/page/serial/passkey` may use it (lint fails the identifier `Chromium` anywhere else). `tab.WebAuthn(t)` adds a virtual authenticator over CDP that approves every ceremony. `v.OpenURL(t, url)` is a fresh context at the view that loads url and does not wait for `#ws` (a device link); `v.OpenURLClocked` is the same with the browser clock installed for `tab.Clock`. A passkey's relying-party id must be a domain: open the link as `http://localhost:<page port>` (`op owner passkey --base`).
 Requests (story 42): `tab.Requests()` is every URL the tab asked for since it opened, to count requests to a host that must not be reached.
 
-Screenshots: `tab.Shot(t, name)` saves `/t/page-artifacts/<test>/<name>.png` in the box without an assertion.
+Screenshots: `tab.Shot(t, name)` is a no-op unless `OPTEST_SHOTS=1` is set (in-place runs only; box mode does not forward `OPTEST_SHOTS`); when enabled, it saves `<OPTEST_ROOT>/page-artifacts/<test>/<name>.png` without an assertion.
 `tab.WaitGone(t, sel)` waits until no element matches the selector.

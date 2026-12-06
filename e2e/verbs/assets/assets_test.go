@@ -28,9 +28,7 @@ func session(t *testing.T, n *fx.Node) (string, []byte) {
 		t.Fatal(err)
 	}
 	name := n.Session(t, fx.Dir(dir), fx.Message("standin sh printf '![c](chart.png)'"))
-	if r := n.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 0 {
-		t.Fatalf("wait: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
+	n.MustOp(t, "wait", name, "--timeout", "30s")
 	return name, buf.Bytes()
 }
 
@@ -38,10 +36,6 @@ func TestAssetsOK(t *testing.T) {
 	t.Parallel()
 	op1 := fx.Load(t).Node(0)
 	name, want := session(t, op1)
-	r := op1.Op(t, "assets", name, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("assets: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		Assets []struct {
 			Name  string `json:"name"`
@@ -49,15 +43,12 @@ func TestAssetsOK(t *testing.T) {
 			Type  string `json:"type"`
 		} `json:"assets"`
 	}
-	r.JSON(t, &doc)
+	r := op1.MustOpJSON(t, &doc, "assets", name, "--json")
 	if len(doc.Assets) != 1 || doc.Assets[0].Name != "chart.png" || doc.Assets[0].State != "ok" || doc.Assets[0].Type != "image/png" {
 		t.Fatalf("assets: %s", r.Stdout)
 	}
 	got := filepath.Join(t.TempDir(), "got.png")
-	w := op1.Op(t, "assets", name, "chart.png", "-o", got, "--json")
-	if w.Exit != 0 {
-		t.Fatalf("assets -o: exit %d: %s%s", w.Exit, w.Stdout, w.Stderr)
-	}
+	op1.MustOp(t, "assets", name, "chart.png", "-o", got, "--json")
 	b, err := os.ReadFile(got)
 	if err != nil {
 		t.Fatal(err)

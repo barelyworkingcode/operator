@@ -38,11 +38,7 @@ func openMockup(t *testing.T, v *page.View, tab *page.Tab, op1 *fx.Node, slug st
 		Pane string `json:"pane"`
 	}
 	tab.Wait(t, "() => focusSeq !== null", nil)
-	r := op1.Op(t, "page", "mockup", slug, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("page mockup: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-	r.JSON(t, &res)
+	op1.MustOpJSON(t, &res, "page", "mockup", slug, "--json")
 	if res.Slug != slug || res.Pane == "" {
 		t.Fatalf("page mockup answered %+v for %s", res, slug)
 	}
@@ -85,8 +81,8 @@ func TestMockupOpen(t *testing.T) {
 				t.Fatalf("the frame shows heading %q, want %q", h, heading)
 			}
 			// page focus is the chief's verb and names a session: it brings that pane forward and leaves the mockup pane open
-			if r := op1.AsWorker(t, "chief", "page", "focus", "chief", "--json"); r.Exit != 0 || !strings.Contains(r.Stdout, `"viewers"`) {
-				t.Fatalf("page focus chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+			if r := op1.MustAsWorker(t, "chief", "page", "focus", "chief", "--json"); !strings.Contains(r.Stdout, `"viewers"`) {
+				t.Fatalf("page focus chief: %s%s", r.Stdout, r.Stderr)
 			}
 			tab.WaitSel(t, `#frames .mockup-frame[data-mid="`+mid+`"]`)
 			var src string
@@ -130,11 +126,7 @@ func TestMockupThemeAndScroll(t *testing.T) {
 
 		// the second pane's frame is the redraw: the other view's panes share the node, so wait for this slug's own
 		var second struct{ Pane string }
-		if r := op1.Op(t, "page", "mockup", other, "--json"); r.Exit != 0 {
-			t.Fatalf("page mockup %s: exit %d: %s%s", other, r.Exit, r.Stdout, r.Stderr)
-		} else {
-			r.JSON(t, &second)
-		}
+		op1.MustOpJSON(t, &second, "page", "mockup", other, "--json")
 		closeMockupAtEnd(t, tab, second.Pane)
 		tab.WaitSel(t, `#frames .mockup-frame[data-mid="`+second.Pane+`"][data-loaded="1"]`)
 		var n string

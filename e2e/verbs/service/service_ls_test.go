@@ -20,9 +20,9 @@ func TestServiceLsOK(t *testing.T) {
 	if _, ok := list(t, op1)[local]; !ok {
 		t.Fatalf("service ls does not list %s", local)
 	}
-	r := op1.Op(t, "service", "ls")
-	if r.Exit != 0 || !strings.Contains(r.Stdout, local) {
-		t.Fatalf("text service ls: exit %d: %s", r.Exit, r.Stdout)
+	r := op1.MustOp(t, "service", "ls")
+	if !strings.Contains(r.Stdout, local) {
+		t.Fatalf("text service ls: %s", r.Stdout)
 	}
 	s, ok := list(t, op1, op2.Name)[remote]
 	if !ok {

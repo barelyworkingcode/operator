@@ -3,6 +3,7 @@ package host
 import (
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/hostenv"
+	tmplcli "barelyworkingcode/operator/internal/cli/template"
 
 	"context"
 	"errors"
@@ -14,7 +15,6 @@ import (
 	"barelyworkingcode/operator/internal/container"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mount"
-	"barelyworkingcode/operator/internal/software"
 	"barelyworkingcode/operator/internal/template"
 	"barelyworkingcode/operator/internal/workers"
 )
@@ -137,25 +137,15 @@ func (p *hostAddPlan) resolveImage(base.Call) error {
 
 // builtImage computes the template's revision and checks its image is built.
 func builtImage(ctx context.Context, deps base.Deps, rt container.Runtime, t template.Template) (revision, image string, err error) {
-	arch, err := rt.Arch(ctx)
+	img, err := tmplcli.ResolveImage(ctx, deps, rt, t, func(err error) error { return hostTemplateError(t.Name, err) })
 	if err != nil {
-		return "", "", hostenv.HostRuntimeError(rt, err)
+		return "", "", err
 	}
-	cf, err := template.Containerfile(deps.StateDir, t, arch)
-	if err != nil {
-		return "", "", hostTemplateError(t.Name, err)
-	}
-	revision = template.Revision(t, cf)
-	image = template.Image(t.Name, revision)
-	built, err := rt.ImageExists(ctx, image)
-	if err != nil {
-		return "", "", hostenv.HostRuntimeError(rt, err)
-	}
-	if !built {
+	if !img.Built {
 		return "", "", base.Failed("run: op template build "+t.Name,
-			"image %s for template %q is not built", image, t.Name)
+			"image %s for template %q is not built", img.Image, t.Name)
 	}
-	return revision, image, nil
+	return img.Rev, img.Image, nil
 }
 
 // resolveMounts checks the user's mounts, then builds the registry entry and the create spec.
@@ -293,16 +283,13 @@ func removeOurVolume(ctx context.Context, rt container.Runtime, vol string) (con
 }
 
 func hostTemplateError(name string, err error) *base.Error {
-	var fe *software.FileError
 	switch {
-	case errors.As(err, &fe):
-		return base.Failed("fix "+fe.Path+", then run the command again", "%v", err)
 	case errors.Is(err, template.ErrNotFound):
 		return &base.Error{Message: err.Error(), Hint: "run: op template ls", Code: base.CodeNotFound}
 	case errors.Is(err, template.ErrInvalidName):
 		return base.Usage("run: op help container add", "%v", err)
 	}
-	return base.Failed("run: op template show "+name, "%v", err)
+	return tmplcli.ShowError(name, err)
 }
 
 // checkHostMounts refuses what the runtime would refuse later, and names the path.

@@ -48,15 +48,11 @@ func TestOwnerPasskeyOK(t *testing.T) {
 		t.Fatalf("page.json has no port: %v", err)
 	}
 	base := fmt.Sprintf("http://localhost:%d", pg.Port)
-	r := n.Op(t, "owner", "passkey", "--base", base, "--json")
-	if r.Exit != 0 {
-		t.Fatalf("exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
 	var doc struct {
 		URL       string `json:"url"`
 		ExpiresAt string `json:"expires_at"`
 	}
-	r.JSON(t, &doc)
+	n.MustOpJSON(t, &doc, "owner", "passkey", "--base", base, "--json")
 	if doc.URL == "" || doc.ExpiresAt == "" {
 		t.Fatalf("missing fields: %+v", doc)
 	}
@@ -64,9 +60,7 @@ func TestOwnerPasskeyOK(t *testing.T) {
 		n.StartChief(t)
 		p := n.AsSessionStart(t, "chief", "owner", "passkey", "--base", base, "--json")
 		id := n.WaitAsk(t, "chief", "op owner passkey")
-		if r := n.Op(t, "owner", "approve", id); r.Exit != 0 {
-			t.Fatalf("owner approve %s: exit %d: %s%s", id, r.Exit, r.Stdout, r.Stderr)
-		}
+		n.MustOp(t, "owner", "approve", id)
 		if r := p.Wait(t); r.Exit != 0 {
 			t.Fatalf("the chief's passkey add after the owner's yes: exit %d, want 0: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}

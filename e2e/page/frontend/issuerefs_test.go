@@ -4,13 +4,8 @@
 package frontend
 
 import (
-	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"barelyworkingcode/operator/e2e/fx"
 	"barelyworkingcode/operator/e2e/page"
@@ -23,44 +18,16 @@ func TestIssueRefs(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		op1 := fx.Load(t).Node(0)
 		proj := fx.Name(t, "refs")
-		if r := op1.Op(t, "project", "create", proj, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude", "--git-url", "https://github.com/acme/widgets.git"); r.Exit != 0 {
-			t.Fatalf("project create: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "create", proj, "--scope", "local", "--dir", t.TempDir(), "--tool", "claude", "--git-url", "https://github.com/acme/widgets.git")
 		t.Cleanup(func() { op1.Op(t, "project", "rm", proj) })
 		var topic struct{ ID, Lead string }
-		r := op1.Op(t, "topic", "new", fx.Name(t, "refs"), "--project", proj, "--json")
-		if r.Exit != 0 {
-			t.Fatalf("topic new: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		r.JSON(t, &topic)
+		op1.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "refs"), "--project", proj, "--json")
 		t.Cleanup(func() { op1.Op(t, "topic", "done", topic.ID) })
 		op1.WaitState(t, topic.Lead, "idle")
 
-		text, _ := json.Marshal(proj + "#12 #7 " + strings.ToUpper(proj[:1]) + proj[1:] + "#13 " + strings.ToUpper(proj) + "#14 nosuch#3 `" + proj + "#4` [x](https://example.com/a#5)")
-		path := filepath.Join(t.TempDir(), "journal")
-		line := fmt.Sprintf(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":%s}]}}`, text)
-		if err := os.WriteFile(path, []byte(line+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if r := op1.Op(t, "send", topic.Lead, "standin journal "+path); r.Exit != 0 {
-			t.Fatalf("send: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
-		fx.Eventually(t, 30*time.Second, func() bool {
-			r := op1.Op(t, "peek", topic.Lead, "-n", "1000", "--json")
-			return r.Exit == 0 && strings.Contains(r.Stdout, "nosuch#3")
-		})
-		op1.WaitState(t, topic.Lead, "idle")
+		journalSay(t, op1, topic.Lead, []string{proj + "#12 #7 " + strings.ToUpper(proj[:1]) + proj[1:] + "#13 " + strings.ToUpper(proj) + "#14 nosuch#3 `" + proj + "#4` [x](https://example.com/a#5)"}, "nosuch#3")
 
-		id := localHost(t, op1) + "/" + topic.Lead
-		tab := v.Open(t)
-		pane := `.pane[data-sid="` + id + `"]`
-		if !v.Touch {
-			openPanes(t, tab, id)
-		} else {
-			openCards(t, tab, id)
-			tab.Tap(t, `.card[data-sid="`+id+`"] .chead`)
-			pane = ".pane"
-		}
+		tab, pane := v.OpenPane(t, op1, topic.Lead)
 		tab.Wait(t, `() => document.documentElement.dataset.md === "ready"`, nil)
 		tab.WaitSel(t, pane+" a.issueref")
 

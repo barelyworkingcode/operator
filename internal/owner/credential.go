@@ -38,6 +38,20 @@ func (m *Store) sign(payload string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+func (m *Store) mintToken(c claims) (token, jti string, err error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", "", err
+	}
+	c.Node, c.Boot, c.JTI = m.nodeID, m.boot, hex.EncodeToString(raw[:])
+	b, err := json.Marshal(c)
+	if err != nil {
+		return "", "", err
+	}
+	payload := base64.RawURLEncoding.EncodeToString(b)
+	return credPrefix + payload + "." + m.sign(payload), c.JTI, nil
+}
+
 // MintPage signs the credential the node's own page presents in its hello. It has no expiry and
 // stops giving proof when the node run ends, because the boot key does. It returns "" when the
 // node has no node id.
@@ -45,16 +59,8 @@ func (m *Store) MintPage() string {
 	if m.nodeID == "" {
 		return ""
 	}
-	var jti [8]byte
-	if _, err := rand.Read(jti[:]); err != nil {
-		return ""
-	}
-	b, err := json.Marshal(claims{Kind: kindPage, Node: m.nodeID, Boot: m.boot, IAT: m.clock().Unix(), JTI: hex.EncodeToString(jti[:])})
-	if err != nil {
-		return ""
-	}
-	payload := base64.RawURLEncoding.EncodeToString(b)
-	return credPrefix + payload + "." + m.sign(payload)
+	tok, _, _ := m.mintToken(claims{Kind: kindPage, IAT: m.clock().Unix()})
+	return tok
 }
 
 // Verify checks a login or page credential: its kind (`login` or `page`), the guid a login holds and its jti. A login's

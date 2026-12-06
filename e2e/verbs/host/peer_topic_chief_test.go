@@ -21,19 +21,16 @@ func TestPeerTopicWorkerReachesPM(t *testing.T) {
 	f := fx.Load(t)
 	fx.LoopOnly(t, "the holding node is a loopnet name in front of the peer")
 	peer := f.StartNode(t, "op4", fx.NoJoin(), fx.ContainerNode(t))
-	if r := peer.Op(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", peer.Name, "--tag", "tag:op-worker"); r.Exit != 0 {
-		t.Fatalf("node join %s: exit %d: %s%s", peer.Name, r.Exit, r.Stdout, r.Stderr)
-	}
+	peer.MustOp(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", peer.Name, "--tag", "tag:op-worker")
 	root := f.Node(0)
 	holder := oldPeerProxy(t, peer)
 	var lead struct {
 		ID   string `json:"id"`
 		Lead string `json:"lead"`
 	}
-	lr := root.Op(t, "topic", "new", fx.Name(t, "ptw"), "--json")
-	lr.JSON(t, &lead)
-	if lr.Exit != 0 || lead.ID == "" || lead.Lead == "" {
-		t.Fatalf("topic new: exit %d: %s%s", lr.Exit, lr.Stdout, lr.Stderr)
+	lr := root.MustOpJSON(t, &lead, "topic", "new", fx.Name(t, "ptw"), "--json")
+	if lead.ID == "" || lead.Lead == "" {
+		t.Fatalf("topic new: %s%s", lr.Stdout, lr.Stderr)
 	}
 	name := fx.Name(t, "ptw")
 	tag := strings.TrimPrefix(name, "ptw-")
@@ -41,9 +38,7 @@ func TestPeerTopicWorkerReachesPM(t *testing.T) {
 		peer.Op(t, "kill", name)
 		root.Op(t, "topic", "done", lead.ID)
 	})
-	if r := root.AsWorker(t, lead.Lead, "start", holder, "claude", "--dir", t.TempDir(), "--name", name); r.Exit != 0 {
-		t.Fatalf("PM start %s/%s: exit %d: %s%s", holder, name, r.Exit, r.Stdout, r.Stderr)
-	}
+	root.MustAsWorker(t, lead.Lead, "start", holder, "claude", "--dir", t.TempDir(), "--name", name)
 	peeked := func(session string) string {
 		r := root.Op(t, "peek", session, "-n", "200")
 		return r.Stdout + r.Stderr
@@ -51,12 +46,13 @@ func TestPeerTopicWorkerReachesPM(t *testing.T) {
 	leadRe := regexp.MustCompile(`^lead-[0-9a-f]{6}$`)
 
 	// Criterion 1: op send chief from the worker lands at the PM, not the root chief.
-	sr := peer.AsWorker(t, name, "send", "chief", "--json", "r1-"+tag)
+	sr := peer.MustAsWorker(t, name, "send", "chief", "--json", "r1-"+tag)
 	var send struct {
 		Name string `json:"name"`
 	}
-	if err := json.Unmarshal([]byte(sr.Stdout), &send); sr.Exit != 0 || err != nil || send.Name != lead.Lead || !leadRe.MatchString(send.Name) {
-		t.Fatalf("worker's op send chief: exit %d, printed %q, want name %q (err %v): %s", sr.Exit, sr.Stdout, lead.Lead, err, sr.Stderr)
+	sr.JSON(t, &send)
+	if send.Name != lead.Lead || !leadRe.MatchString(send.Name) {
+		t.Fatalf("worker's op send chief: printed %q, want name %q", sr.Stdout, lead.Lead)
 	}
 	fx.Eventually(t, 15*time.Second, func() bool { return strings.Contains(peeked(lead.Lead), "r1-"+tag) })
 	if got := peeked("chief"); strings.Contains(got, "r1-"+tag) {
@@ -64,12 +60,13 @@ func TestPeerTopicWorkerReachesPM(t *testing.T) {
 	}
 
 	// Criterion 2: op ask from the worker goes to the PM.
-	ar := peer.AsWorker(t, name, "ask", "--json", "q1-"+tag+"?")
+	ar := peer.MustAsWorker(t, name, "ask", "--json", "q1-"+tag+"?")
 	var ask struct {
 		To string `json:"to"`
 	}
-	if err := json.Unmarshal([]byte(ar.Stdout), &ask); ar.Exit != 0 || err != nil || ask.To != root.Name+"/"+lead.Lead {
-		t.Fatalf("worker's op ask: exit %d, printed %q, want to %q (err %v): %s", ar.Exit, ar.Stdout, root.Name+"/"+lead.Lead, err, ar.Stderr)
+	ar.JSON(t, &ask)
+	if ask.To != root.Name+"/"+lead.Lead {
+		t.Fatalf("worker's op ask: printed %q, want to %q", ar.Stdout, root.Name+"/"+lead.Lead)
 	}
 	fx.Eventually(t, 15*time.Second, func() bool { return strings.Contains(peeked(lead.Lead), "q1-"+tag) })
 	if got := peeked("chief"); strings.Contains(got, "q1-"+tag) {

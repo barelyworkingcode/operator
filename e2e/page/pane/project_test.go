@@ -52,7 +52,7 @@ func TestNewProject(t *testing.T) {
 			Projects []struct{ Name, Dir, Tool string }
 		}
 		fx.Eventually(t, 30*time.Second, func() bool {
-			op1.Op(t, "project", "ls", "--json").JSON(t, &ls)
+			op1.MustOpJSON(t, &ls, "project", "ls", "--json")
 			for _, p := range ls.Projects {
 				if p.Name == name {
 					if p.Tool != "claude" || (p.Dir != dir && p.Dir != want) {
@@ -65,9 +65,7 @@ func TestNewProject(t *testing.T) {
 		})
 
 		// the setting made on the CLI shows as a badge on this card when the popup opens again
-		if r := op1.Op(t, "project", "set", name, "--workers", "container"); r.Exit != 0 {
-			t.Fatalf("project set --workers container: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "set", name, "--workers", "container")
 		tab.Close()
 		tab, form = openStart(t, v)
 		tab.WaitSel(t, form+` button.proj[data-project="`+name+`"] .pworkers`)
@@ -78,9 +76,7 @@ func TestNewProject(t *testing.T) {
 		}
 
 		// a vm project shows the chip vm
-		if r := op1.Op(t, "project", "set", name, "--workers", "vm"); r.Exit != 0 {
-			t.Fatalf("project set --workers vm: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
-		}
+		op1.MustOp(t, "project", "set", name, "--workers", "vm")
 		tab.Close()
 		tab, form = openStart(t, v)
 		tab.WaitSel(t, form+` button.proj[data-project="`+name+`"] .pworkers`)
