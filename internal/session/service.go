@@ -26,7 +26,6 @@ import (
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/serve"
 	"barelyworkingcode/operator/internal/telemetry"
-	"barelyworkingcode/operator/internal/template"
 	"barelyworkingcode/operator/internal/term"
 	"barelyworkingcode/operator/internal/tools"
 	"barelyworkingcode/operator/internal/topic"
@@ -76,6 +75,7 @@ type StartParams struct {
 
 	TrustDir bool `json:"trust_dir,omitempty"` // optional; an older node ignores it
 	Terminal bool `json:"terminal,omitempty"`  // optional; an older node ignores it
+	Refresh  bool `json:"refresh,omitempty"`   // optional; destroy idle pinned worker and provision fresh
 
 	// BoundProject names the project whose bindings Secrets are: they are used as given and the held
 	// set is neither read nor replaced. A container node, which holds no projects.json, gets its
@@ -88,13 +88,12 @@ type StartParams struct {
 	WorkerProject string `json:"worker_project,omitempty"`
 	// MCPProject names the project whose MCP grants this node delivers to the session. Only a caller
 	// project.start allows is honoured; others are ignored.
-	MCPProject     string    `json:"mcp_project,omitempty"`
-	Git            *StartGit `json:"git,omitempty"`
-	Workers        string    `json:"workers,omitempty"`
-	WorkerTemplate string    `json:"worker_template,omitempty"`
-	// WorkerTemplateDef is the sender's document for WorkerTemplate; the node uses it in memory and stores nothing.
-	WorkerTemplateDef *template.Template `json:"worker_template_def,omitempty"`
-	TailnetKey        string             `json:"tailnet_key,omitempty"` // a single-use join key the initiating node minted for this container start
+	MCPProject string    `json:"mcp_project,omitempty"`
+	Git        *StartGit `json:"git,omitempty"`
+	Workers    string    `json:"workers,omitempty"`
+	// Env is the sender's worker environment spec for contained starts; the node uses it in memory and stores nothing.
+	Env        *project.Env `json:"env,omitempty"`
+	TailnetKey string       `json:"tailnet_key,omitempty"` // a single-use join key the initiating node minted for this container start
 
 	// Agent is the snapshot the starting node resolved. The node verifies it and never reads its own
 	// store for it.
@@ -107,6 +106,7 @@ type StartParams struct {
 	topicReplyNode  string
 	topicLead       string
 	leadOf          string   // set only by startLead; no JSON tag, so a start caller cannot make a chief a lead
+	quote           *Quote   // set only by startLead from a checked topic.new quote; rides the first message
 	warnings        []string // set only by startWith: what the start answers in StartResult.Warnings
 	boundTopic      string   // set only by startWith before launch, so the harness starts knowing it is bound; no JSON tag
 	startedBy       string   // set only by startWith, from the verified caller of a terminal start; no JSON tag
@@ -167,6 +167,7 @@ func (m *Manager) Register(srv *serve.Server) {
 	srv.SetRoles(m.callerRole)
 	srv.SetTokens(m.SessionOfToken)
 	srv.AddNodeRoles(m.nodeRoles)
+	srv.SetChiefResolver(m.resolveChiefAlias)
 	srv.Handle("start", m.gated(m.audited("start", m.start)))
 	srv.Handle("tools", m.tools)
 	srv.Handle("tool.config.put", m.toolConfigPut)
@@ -202,9 +203,11 @@ func (m *Manager) Register(srv *serve.Server) {
 	srv.Handle("goal.ls", m.goalLs)
 	srv.Handle("goal.done", m.goalDone)
 	srv.Handle("goal.rm", m.goalRm)
+	srv.Handle("snapshot", m.snapshot)
 	m.registerTopic(srv)
 	srv.HandleStream("watch", m.watch)
 	srv.HandleStream("wait", m.wait)
+	srv.Handle("wait.async", m.waitAsync)
 	srv.HandleStream("events", m.events)
 	srv.HandleStream("changes", m.changes)
 	srv.HandleStream("logs", m.logs)
@@ -323,23 +326,12 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 	default:
 		return nil, badParams("workers %q is not container or vm", p.Workers)
 	}
-	if p.WorkerTemplate != "" {
+	if p.Env != nil {
 		if p.Workers == "" {
-			return nil, badParams("worker_template needs workers set to container or vm")
+			return nil, badParams("env needs workers set to container or vm")
 		}
-		if err := template.ValidName(p.WorkerTemplate); err != nil {
-			return nil, badParams("worker_template: %v", err)
-		}
-	}
-	if def := p.WorkerTemplateDef; def != nil {
-		if p.WorkerTemplate == "" {
-			return nil, badParams("worker_template_def needs worker_template")
-		}
-		if def.Name != p.WorkerTemplate {
-			return nil, badParams("worker_template_def is %q, not worker_template %q", def.Name, p.WorkerTemplate)
-		}
-		if err := def.Validate(); err != nil {
-			return nil, badParams("worker_template_def: %v", err)
+		if err := p.Env.Validate(); err != nil {
+			return nil, badParams("env: %v", err)
 		}
 	}
 	if err := checkConfigSecrets(p.ConfigSecrets); err != nil {
@@ -441,7 +433,7 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 			dir, managed, cloned, err := projectCheckout(ctx, filepath.Dir(m.root), name, p.Dir, p.Git.Git, p.Secrets)
 			if err != nil {
 				return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("Git checkout %q: %v", name, err),
-					Hint: "check the Git URL, branch and GH_TOKEN binding"}
+					Hint: "check the Git URL, branch and GH_TOKEN or ADO_PAT binding"}
 			}
 			if cloned && os.Getenv("OP_CONTAINER") == "1" {
 				if err := configureGuestClone(ctx, dir); err != nil {
@@ -574,15 +566,7 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 		// A worker's own start never names one.
 		p.topicReplyNode = p.TopicNode
 	}
-	release := func() {}
-	if m.slotGate != nil && p.Role != SessionRoleChief {
-		release, err = m.slotGate.Admit(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
 	rec, run, err := m.launch(ctx, p, a)
-	release()
 	if err != nil {
 		return nil, err
 	}
@@ -633,8 +617,10 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 	if pr, ok := run.(modelProber); ok && p.Model != "" {
 		probe = pr.FirstOutput()
 	}
-	msg, err := rec.enqueueAs(p.Message, nil, caller, m.authorityOf(caller), trace, "", startTopic)
+	from, msgTopic := firstSender(ctx, p, caller, startTopic)
+	msg, err := rec.enqueueAs(p.Message, nil, from, m.authorityOf(from), trace, "", msgTopic, p.quote)
 	if err == nil {
+		m.logQueued(rec, msg, from, rec.Name())
 		_, err = run.Deliver(ctx, msg)
 	}
 	if err != nil {
@@ -645,7 +631,7 @@ func (m *Manager) startWith(ctx context.Context, caller protocol.Caller, trace s
 		}
 	}
 	m.logSend(rec.Name(), msg.ID, trace)
-	m.afterDeliver(rec, msg, caller, rec.Name())
+	m.afterTaken(rec, msg, from)
 	if startTopic != "" {
 		if s, on := m.topics(); on {
 			m.touchTopic(s, startTopic, rec)
@@ -1021,6 +1007,7 @@ func (m *Manager) stopSession(ctx context.Context, name, trace string) (StopResu
 		}
 		m.log(name, "session.stop", "info", fmt.Sprintf("session %s stopped", name), trace, nil)
 	}
+	m.cancelWaitsOf(name)
 	st := rec.Status()
 	return StopResult{Name: name, State: st.State, Reason: st.Reason, Changed: changed}, nil
 }

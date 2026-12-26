@@ -25,7 +25,7 @@ func HostRuntimeError(rt container.Runtime, err error) *base.Error {
 		return &base.Error{Message: err.Error(), Hint: UnavailableHint(rt, err), Code: base.CodeRuntimeUnavailable}
 	}
 	if errors.Is(err, container.ErrImageMissing) {
-		return &base.Error{Message: err.Error(), Hint: "build the template's image with: op template build <template>", Code: base.CodeNotFound}
+		return &base.Error{Message: err.Error(), Hint: "recreate it with a current image: op container rm <host>, then op container add container <host> --image <ref>", Code: base.CodeNotFound}
 	}
 	return base.Failed("run: op node ls", "%v", err)
 }
@@ -143,7 +143,7 @@ func HostState(ctx context.Context, rt container.Runtime, name string) (string, 
 }
 
 // HostOwnedState is HostState for a call that will destroy the container. It
-// refuses a container whose image op did not build for this host's template: a
+// refuses a container op did not label as its own: a
 // container with the host's name is not proof that op made it.
 func HostOwnedState(ctx context.Context, rt container.Runtime, h hosts.Host) (string, error) {
 	c, err := rt.Inspect(ctx, h.Name)
@@ -153,9 +153,13 @@ func HostOwnedState(ctx context.Context, rt container.Runtime, h hosts.Host) (st
 	case err != nil:
 		return "", HostRuntimeError(rt, err)
 	}
-	if !strings.HasPrefix(c.Image, "op-"+h.Container.Template+":") {
+	owned := c.Labels[container.NodeIDLabel] != ""
+	if h.Container != nil && h.Container.Worker && h.Container.Project != "" {
+		owned = owned && c.Labels[container.ProjectLabel] == h.Container.Project
+	}
+	if !owned {
 		return "", base.Failed(fmt.Sprintf("the container was not created by op; remove it yourself with: %s, or pick another host name", rt.Advice(container.AdviceRemoveContainer, c.Name)),
-			"container %s runs image %s, not an image of template %q", c.Name, c.Image, h.Container.Template)
+			"container %s lacks op ownership labels", c.Name)
 	}
 	return c.State, nil
 }
@@ -210,7 +214,7 @@ func HostConnect(ctx context.Context, deps base.Deps, h hosts.Host, trace string
 				h.Name, HostReadyTimeout, err)
 		default:
 		}
-		return nil, nil, base.Failed("rebuild its image: op template build <template>", "host %q started but its node refused the connection: %v", h.Name, err)
+		return nil, nil, base.Failed("recreate it with a current image: op container rm <host>, then op container add container <host> --image <ref>", "host %q started but its node refused the connection: %v", h.Name, err)
 	}
 	return conn, cancel, nil
 }

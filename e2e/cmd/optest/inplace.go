@@ -12,8 +12,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -23,20 +21,12 @@ import (
 	"barelyworkingcode/operator/e2e/fx"
 )
 
-func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, inPlace, kvm bool, lanes int) (int, error) {
+func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, lanes int) (int, error) {
 	if lanes < 1 || lanes > 3 {
 		return 2, errors.New("--lanes takes 1 to 3")
 	}
-	if inPlace && os.Getenv("OP_CONTAINER") != "1" {
+	if os.Getenv("OP_CONTAINER") != "1" {
 		return 2, errors.New("--in-place runs only inside an op container (OP_CONTAINER=1 is not set)")
-	}
-	if kvm {
-		if full {
-			return 2, errors.New("--kvm runs named packages: pass --pkg, not --full")
-		}
-		if err := kvmHost(); err != nil {
-			return 2, err
-		}
 	}
 	if netw != "loop" && netw != "tailscale" {
 		return 2, fmt.Errorf("--in-place cannot run with --net %s", netw)
@@ -58,8 +48,11 @@ func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, inPla
 	}
 
 	memAvail := memAvailable()
+	lanes = lanesFit(lanes, pidsMax(), memAvail)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithTimeoutCause(ctx, 6*time.Minute, errRunLimit)
+	defer cancel()
 
 	var dev *devTailnet
 	if netw == "tailscale" {
@@ -100,20 +93,6 @@ func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, inPla
 	}
 	var jobs []job
 	for _, pkg := range list {
-		if kvm {
-			// Only the kvm tests run on the bare host: every other test of the package stays in its container.
-			var names []string
-			for _, name := range kvmTests(pkg) {
-				if ok, _ := regexp.MatchString(re, name); re == "" || ok {
-					names = append(names, name)
-				}
-			}
-			if len(names) == 0 {
-				return 2, fmt.Errorf("--kvm: %s has no test built for kvm that --run selects", pkg)
-			}
-			jobs = append(jobs, job{pkg: pkg, re: "^(" + strings.Join(names, "|") + ")$", tags: "kvm"})
-			continue
-		}
 		jobs = append(jobs, job{pkg: pkg, re: re})
 	}
 
@@ -144,46 +123,34 @@ func runInPlace(fs *flag.FlagSet, pkgs string, full bool, re, netw string, inPla
 		// Use the box runner's short hex run ID format in tailnet device names.
 		run = newRunID()
 	}
-	code, err := runInPlaceDir(ctx, dir, run, netw, browser, dev, jobs, fs.Args(), kvm, skipLine, lanes, memAvail)
-	if !full || code != 0 || err != nil {
-		return code, err
-	}
-	if netw == "tailscale" {
-		fmt.Println("optest: real-engine pass skipped: --net tailscale runs the tailnet set only")
-		return code, nil
-	}
-	if reason := canRunRealPass(ctx); reason != "" {
-		fmt.Printf("optest: real-engine pass skipped: %s\n", reason)
-		return code, nil
-	}
-	names := kvmTests("./e2e/verbs/host")
-	if len(names) == 0 {
-		fmt.Println("optest: real-engine pass skipped: no kvm tests in ./e2e/verbs/host")
-		return code, nil
-	}
-	realDir, err := os.MkdirTemp(tmp, "optest-real-")
-	if err != nil {
-		return 1, err
-	}
-	realRun := strings.TrimPrefix(filepath.Base(realDir), "optest-")
-	if dev != nil {
-		realRun = newRunID()
-	}
-	realJobs := []job{{pkg: "./e2e/verbs/host", re: "^(" + strings.Join(names, "|") + ")$", tags: "kvm"}}
-	return runInPlaceDir(ctx, realDir, realRun, netw, "", dev, realJobs, fs.Args(), true, "", 1, memAvail)
+	return runInPlaceDir(ctx, dir, run, netw, browser, dev, jobs, fs.Args(), skipLine, lanes, memAvail)
 }
 
-func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *devTailnet, jobs []job, extra []string, kvm bool, skipLine string, lanes int, memAvail int64) (code int, err error) {
+// runTail runs the order:last and serial phases from one queue on up to width lanes with their own
+// fixtures, after the CLI and page phases. Lane 1's fixture is already up; extra lanes boot theirs.
+// A last phase still follows its package's parallel parts, and a serial package keeps its node-wide
+// state inside one fixture, because the tail starts only after both phases finish. Width follows
+// the page lane count the run was planned with: a wire run or a selection with no parallel page
+// packages keeps the tail on one fixture.
+// tailWidth is the lane count for the tail: the page lane count the run was planned with, or 1
+// where the plan has no parallel page packages (serial-only, CLI-only, or a wire run).
+func tailWidth(pageK int) int {
+	if pageK < 1 {
+		return 1
+	}
+	return pageK
+}
+
+func runTail(ctx context.Context, width int, dir, peerRun string, env []string, fixtureCmd func(context.Context, []string, ...string) error, pageUp func(int) []string, last, serial []phase, exec1 func([]string, []string) error) error {
+	queue := append(append([]phase{}, last...), serial...)
+	if len(queue) == 0 {
+		return nil
+	}
+	return runLanes(ctx, min(width, len(queue)), 2, true, nil, dir, peerRun, env, fixtureCmd, pageUp, queue, exec1)
+}
+
+func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *devTailnet, jobs []job, extra []string, skipLine string, lanes int, memAvail int64) (code int, err error) {
 	defer func() {
-		if kvm {
-			// Rootless buildah left files owned by the account's subuids in the nodes' storage: only its user
-			// namespace may remove them.
-			if _, lerr := exec.LookPath("buildah"); lerr == nil {
-				if out, uerr := exec.Command("buildah", "unshare", "rm", "-rf", dir).CombinedOutput(); uerr != nil {
-					fmt.Fprintf(os.Stderr, "optest: buildah unshare rm -rf %s: %v: %s\n", dir, uerr, strings.TrimSpace(string(out)))
-				}
-			}
-		}
 		if removeErr := os.RemoveAll(dir); removeErr != nil {
 			code, err = 1, errors.Join(err, removeErr)
 		}
@@ -194,19 +161,12 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 		return 1, err
 	}
 	record := filepath.Join(home, ".op", "node", "node.json")
-	// The canary guards the account's own node. A KVM host may have none, and then there is nothing to guard.
-	guard := true
 	if _, err := os.Stat(record); os.IsNotExist(err) {
-		if !kvm {
-			return 2, errors.New("--in-place needs the container's own op node")
-		}
-		guard = false
+		return 2, errors.New("--in-place needs the container's own op node")
 	}
-	var before canary
-	if guard {
-		if before, err = readCanary(record); err != nil {
-			return 1, fmt.Errorf("canary: %w", err)
-		}
+	before, err := readCanary(record)
+	if err != nil {
+		return 1, fmt.Errorf("canary: %w", err)
 	}
 
 	root, bin, privateHome := filepath.Join(dir, "t"), filepath.Join(dir, "bin"), filepath.Join(dir, "home")
@@ -221,9 +181,6 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 		"OPTEST_FIXTURE=" + filepath.Join(root, "fixture.json"),
 		"OP_TEST_INPLACE=1",
 	}
-	if !kvm {
-		env = append(env, "OP_RUNTIME=docker")
-	}
 	if browser != "" {
 		env = append(env, "OPTEST_BROWSER="+pwCore(pwRoot), "PLAYWRIGHT_BROWSERS_PATH="+browser)
 		env = append(env, browserThreadEnv...)
@@ -234,8 +191,8 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 		}
 	}
 
-	scoped := netw == "tailscale" && !kvm && !hasWire(jobs) && lanes > 1
-	if err := buildInto(ctx, bin, usesNext(jobs), false, kvm, scoped); err != nil {
+	scoped := netw == "tailscale" && !hasWire(jobs) && lanes > 1
+	if err := buildInto(ctx, bin, usesNext(jobs), false, scoped); err != nil {
 		return 1, err
 	}
 	var testsJobs []job
@@ -297,7 +254,11 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 		}
 	}
 	cli = orderCLI(cli, testsJobs)
-	cliK, pageK, parallel, reason := planInPlaceLanes(lanes, len(cli), len(par), netw, kvm, hasWire(testsJobs), memAvail)
+	cliK, pageK, parallel, reason := planInPlaceLanes(lanes, len(cli), len(par), netw, hasWire(testsJobs), memAvail)
+	npar := len(par)
+	if pageK > 1 {
+		par = splitPage(par, testsJobs)
+	}
 	if cliK > 1 || parallel {
 		env = append(env, "GOMAXPROCS=4")
 	}
@@ -332,11 +293,18 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := execPhase(&counts, func(w io.Writer) error {
+		r := newRunning()
+		err := execPhase(&counts, r.line, func(w io.Writer) error {
 			c := exec.CommandContext(ctx, args[0], args[1:]...)
 			c.Dir, c.Env, c.Stderr, c.Stdout = pkgDirs[args[0]], env, os.Stderr, w
 			c.WaitDelay = 2 * time.Second
-			return c.Run()
+			if err := c.Start(); err != nil {
+				return err
+			}
+			done := make(chan struct{})
+			defer close(done)
+			go r.watch(ctx, pkgDirs[args[0]], c.Process, &counts, done)
+			return c.Wait()
 		})
 		if err != nil {
 			counts.bumpFail()
@@ -378,15 +346,12 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 				return upErr
 			}
 			pagErr = runLanes(ctx, pageK, 2, true, bootLane1, dir, peerRun, env, fixtureCmdIn, pageUp, par, exec1)
-			fmt.Printf("optest: page %d packages, lanes %d, %s\n", len(par), pageK, secs(t0))
+			fmt.Printf("optest: page %d packages, lanes %d, %s\n", npar, pageK, secs(t0))
 		}()
 		wg.Wait()
 		laneErr = errors.Join(cliErr, pagErr)
 		if upErr == nil {
-			exec1Lane1 := func(args []string) error { return exec1(env, args) }
-			if phaseErr := runPhases(testsJobs, 1, serialOnly, last, exec1Lane1, func() error { return nil }); phaseErr != nil && ctx.Err() == nil {
-				fmt.Fprintln(os.Stderr, "optest:", phaseErr)
-			}
+			laneErr = errors.Join(laneErr, runTail(ctx, tailWidth(pageK), dir, peerRun, env, fixtureCmdIn, pageUp, last, serialOnly, exec1))
 		}
 	} else {
 		start = time.Now()
@@ -414,11 +379,10 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 			if phaseErr == nil && len(par) > 0 {
 				t0 := time.Now()
 				laneErr = errors.Join(laneErr, runLanes(ctx, pageK, max(cliK, 1)+1, true, nil, dir, peerRun, env, fixtureCmdIn, pageUp, par, exec1))
-				fmt.Printf("optest: page %d packages, lanes %d, %s\n", len(par), pageK, secs(t0))
+				fmt.Printf("optest: page %d packages, lanes %d, %s\n", npar, pageK, secs(t0))
 			}
-			exec1Lane1 := func(args []string) error { return exec1(env, args) }
 			if phaseErr == nil {
-				phaseErr = runPhases(testsJobs, 1, serialOnly, last, exec1Lane1, func() error { return nil })
+				laneErr = errors.Join(laneErr, runTail(ctx, tailWidth(pageK), dir, peerRun, env, fixtureCmdIn, pageUp, last, serialOnly, exec1))
 			}
 			if phaseErr != nil && ctx.Err() == nil {
 				fmt.Fprintln(os.Stderr, "optest:", phaseErr)
@@ -436,21 +400,19 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 			down = errors.Join(down, fmt.Errorf("%d devices left on the dev tailnet", left))
 		}
 	}
-	if guard {
-		after, err := readCanary(record)
-		if err != nil {
-			return 1, fmt.Errorf("canary: own node changed: %w", err)
-		}
-		switch {
-		case before.pid != after.pid:
-			return 1, errors.New("canary: own node changed: pid")
-		case before.socket != after.socket || !os.SameFile(before.info, after.info):
-			return 1, errors.New("canary: own node changed: socket")
-		case !slices.Equal(before.sessions, after.sessions):
-			return 1, errors.New("canary: own node changed: sessions")
-		}
-		fmt.Printf("canary: own node unchanged (pid %d, sessions %d)\n", after.pid, len(after.sessions))
+	after, err := readCanary(record)
+	if err != nil {
+		return 1, fmt.Errorf("canary: own node changed: %w", err)
 	}
+	switch {
+	case before.pid != after.pid:
+		return 1, errors.New("canary: own node changed: pid")
+	case before.socket != after.socket || !os.SameFile(before.info, after.info):
+		return 1, errors.New("canary: own node changed: socket")
+	case !slices.Equal(before.sessions, after.sessions):
+		return 1, errors.New("canary: own node changed: sessions")
+	}
+	fmt.Printf("canary: own node unchanged (pid %d, sessions %d)\n", after.pid, len(after.sessions))
 	if down != nil {
 		return 1, fmt.Errorf("fixture down: %w", down)
 	}
@@ -459,6 +421,9 @@ func runInPlaceDir(ctx context.Context, dir, run, netw, browser string, dev *dev
 	}
 	if laneErr != nil && ctx.Err() == nil {
 		return 1, laneErr
+	}
+	if errors.Is(context.Cause(ctx), errRunLimit) {
+		fmt.Fprintln(os.Stderr, "optest:", errRunLimit)
 	}
 	return finish(ctx, counts.pass, counts.fail, counts.skip, len(testsJobs), up, testsTime, secs(start), skipLine, nil)
 }
@@ -595,7 +560,7 @@ func inPlaceBrowser(chromium bool) (string, error) {
 	return path, nil
 }
 
-// browserThreadEnv keeps WebKit's helper threads to one each. A worker container has --pids-limit 1024 (docs/SECURITY-MODEL.md) and
+// browserThreadEnv keeps WebKit's helper threads to one each. A worker container has --pids-limit 2048 (docs/SECURITY-MODEL.md) and
 // threads count against it (so GOMAXPROCS is capped too: op nodes and test binaries are Go); at the defaults one web process per context takes about sixty on a many-core host, and the run dies with
 // "Resource temporarily unavailable" (std::system_error from pthread_create) and a "Page crashed".
 var browserThreadEnv = []string{
@@ -615,30 +580,4 @@ func hasWire(jobs []job) bool {
 		}
 	}
 	return false
-}
-
-// kvmHost refuses a --kvm run where no VM can start: off Linux, or without read and write access to /dev/kvm.
-func kvmHost() error {
-	if runtime.GOOS != "linux" {
-		return errors.New("--kvm runs only on a Linux KVM host")
-	}
-	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("--kvm needs read and write access to /dev/kvm: %w", err)
-	}
-	return f.Close()
-}
-
-// canRunRealPass returns "" when this host can run the real-engine pass (Linux KVM and a working docker daemon),
-// else a short reason for skipping it.
-func canRunRealPass(ctx context.Context) string {
-	if err := kvmHost(); err != nil {
-		return err.Error()
-	}
-	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := exec.CommandContext(pctx, "docker", "info").Run(); err != nil {
-		return fmt.Sprintf("docker info: %v", err)
-	}
-	return ""
 }

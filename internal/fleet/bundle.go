@@ -14,20 +14,18 @@ import (
 	"slices"
 
 	"barelyworkingcode/operator/internal/chiefpin"
+	"barelyworkingcode/operator/internal/driver"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mcp"
 	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/secret"
-	"barelyworkingcode/operator/internal/software"
-	"barelyworkingcode/operator/internal/template"
-	"barelyworkingcode/operator/internal/workers"
 )
 
 // alwaysSent are the stored names a node gets whether or not the configuration binds them.
 var alwaysSent = []string{"tailscale-oauth", "pushover-token", "pushover-user"}
 
 // neverSent are chief-only secrets that never leave the chief, even when a configuration binds them.
-var neverSent = []string{"tailscale-oauth-chief"}
+var neverSent = []string{"tailscale-oauth-chief", "apns-key"}
 
 type hostRow struct {
 	Name string `json:"name"`
@@ -66,31 +64,22 @@ func build(stateDir string, store secret.Store, caller string) (*chiefpin.Bundle
 		return nil, err
 	}
 	filtered := projectsForCaller(pf.Projects, caller)
-	templates, err := loadTemplates(stateDir)
-	if err != nil {
-		return nil, err
-	}
 	b := &chiefpin.Bundle{}
 	for _, f := range []struct {
 		to *json.RawMessage
 		v  any
-	}{{&b.Tools, tools}, {&b.HostSecrets, bindings}, {&b.Hosts, rows}, {&b.Projects, filtered}, {&b.Templates, templates}} {
+	}{{&b.Tools, tools}, {&b.HostSecrets, bindings}, {&b.Hosts, rows}, {&b.Projects, filtered}} {
 		if *f.to, err = json.Marshal(f.v); err != nil {
 			return nil, err
 		}
-	}
-	if b.Software, err = rawFile(software.UserPath(stateDir)); err != nil {
-		return nil, err
 	}
 	if isolation != nil {
 		if b.Isolation, err = json.Marshal(isolation); err != nil {
 			return nil, err
 		}
-	}
-	if ws, err := workers.ReadSetting(stateDir); err != nil {
-		return nil, err
-	} else {
-		b.WorkerTemplate = ws.Template
+		if b.Drivers, err = driversFor(stateDir, isolation); err != nil {
+			return nil, err
+		}
 	}
 	if b.Secrets, err = secretsFor(store, bindings, tools, filtered); err != nil {
 		return nil, err
@@ -146,37 +135,6 @@ func orEmpty[T any](s []T) []T {
 		return []T{}
 	}
 	return s
-}
-
-func loadTemplates(stateDir string) ([]template.Template, error) {
-	names, err := template.List(stateDir)
-	if err != nil {
-		return nil, err
-	}
-	all := make([]template.Template, 0, len(names))
-	for _, n := range names {
-		t, err := template.Load(stateDir, n)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, t)
-	}
-	return all, nil
-}
-
-// rawFile is the file's JSON as it is, or null when there is none.
-func rawFile(path string) (json.RawMessage, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return json.RawMessage("null"), nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !json.Valid(data) {
-		return nil, fmt.Errorf("%s is not valid JSON", path)
-	}
-	return json.RawMessage(slices.Clone(data)), nil
 }
 
 // secretsFor holds the stored values of the names this configuration binds, and of alwaysSent, excluding
@@ -291,6 +249,35 @@ func mcpFor(stateDir, caller string, projects []project.Project) (json.RawMessag
 		}
 	}
 	return raw, grants, nil
+}
+
+// driversFor reads every external driver referenced by isolation.Offers fresh from <stateDir>/drivers.
+func driversFor(stateDir string, iso *hosts.Isolation) ([]chiefpin.Driver, error) {
+	if iso == nil || len(iso.Offers) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, engine := range iso.Offers {
+		if name, ok := driver.ParseEngine(engine); ok && !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil, nil
+	}
+	slices.Sort(names)
+	store := driver.Open(stateDir)
+	out := make([]chiefpin.Driver, 0, len(names))
+	for _, name := range names {
+		body, sha, err := store.Read(name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chiefpin.Driver{Name: name, SHA256: sha, Body: body})
+	}
+	return out, nil
 }
 
 // ProjectReaches reports whether this node's configuration sends the project to the node called node.

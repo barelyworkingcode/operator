@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+driver_label=com.barelyworkingcode.op.driver
+node_label=com.barelyworkingcode.op.node-id
+project_label=com.barelyworkingcode.op.project
+topic_label=com.barelyworkingcode.op.topic
+template_label=com.barelyworkingcode.op.template
+built_label=com.barelyworkingcode.op.built
+volume_label=com.barelyworkingcode.op
+ownership='def managed:
+  .Config.Labels as $l |
+  $l[$driver] == "docker" and ($l[$node] | type == "string" and length > 0);'
+inspect_shape='def container:
+  (.Id | type == "string" and test("^[a-f0-9]{64}$")) and (.Name | type == "string") and
+  (.Config.Image | type == "string") and (.Config.Labels | type == "object" or type == "null") and
+  (.State.Running | type == "boolean") and (.State.Status | type == "string") and
+  (.State.FinishedAt | type == "string");'
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+missing() {
+  case "${2##*$'\n'}" in
+    "Error: No such container: $1"|"Error response from daemon: No such container: $1") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+inspect_one() {
+  local ref=$1 out
+  # Keep pipe's stdin available for the final exec.
+  if out=$(docker inspect --type container -- "$ref" </dev/null 2>&1); then
+    jq -ecs "$inspect_shape
+      if length == 1 and (.[0] | type == \"array\" and length == 1 and all(.[]; container))
+      then .[0][0] else error(\"invalid Docker inspect response\") end" <<<"$out"
+  elif ! missing "$ref" "$out"; then
+    die "$out"
+  fi
+}
+
+managed() {
+  jq -r --arg driver "$driver_label" --arg node "$node_label" \
+    "$ownership managed" <<<"$1"
+}
+
+find_worker() {
+  row=$(inspect_one "$name")
+  id=""
+  if [[ -n $row ]]; then
+    if [[ $(jq -r '.Name' <<<"$row") == "/$name" && $(managed "$row") == true ]]; then
+      id=$(jq -r '.Id' <<<"$row")
+    elif [[ $verb == status ]]; then
+      exit 4
+    else
+      die "refusing to $verb unmanaged Docker container '$name'"
+    fi
+  fi
+}
+
+cmd_info() {
+  local arch
+  arch=$(docker info --format '{{.Architecture}}')
+  case "$arch" in
+    amd64|x86_64) arch=amd64 ;;
+    arm64|aarch64) arch=arm64 ;;
+    *) die "unsupported Docker daemon architecture '$arch'" ;;
+  esac
+  jq -nc --arg arch "$arch" '{api_version:1, isolation:"shared-kernel", arch:$arch, build:true}'
+}
+
+start_worker() {
+  local current
+  docker start -- "$id" >/dev/null || return 1
+  current=$(inspect_one "$id") || return 1
+  if [[ -z $current ]] || ! jq -e --arg id "$id" '.Id == $id and .State.Running' <<<"$current" >/dev/null; then
+    printf 'Docker worker %s (%s) is not running after start\n' "$name" "$id" >&2
+    return 1
+  fi
+  # A fresh volume at /work has a root-owned top folder; chown on an owned folder changes nothing.
+  if jq -e '(.Mounts // []) | any(.[]; .Destination == "/work" and .Type == "volume")' <<<"$current" >/dev/null; then
+    docker exec --user root -- "$id" chown dev:dev /work >/dev/null || return 1
+  fi
+}
+
+# add_labels <json object> appends --label flags to label_args.
+add_labels() {
+  local lines encoded label
+  lines=$(jq -c 'to_entries[] | .key + "=" + .value' <<<"$1")
+  while IFS= read -r encoded; do
+    # The final dot preserves trailing newlines during command substitution.
+    label=$(jq -jr '. + "."' <<<"$encoded")
+    label_args+=(--label "${label%.}")
+  done <<<"$lines"
+}
+
+resolve_image() {
+  local template ids
+  template=$(jq -r '.template // "" | if . == "driver" then "" else . end' <<<"$req")
+  if [[ -n $template ]] && docker image inspect -- "$template" </dev/null >/dev/null 2>&1; then
+    image=$template
+    return 0
+  fi
+  image=${OP_DOCKER_IMAGE:-}
+  [[ -z $image ]] || return 0
+  ids=$(docker image ls --quiet --no-trunc --filter "label=$template_label" </dev/null)
+  if [[ -n $ids ]]; then
+    mapfile -t ids <<<"$ids"
+    image=$(docker image inspect -- "${ids[@]}" </dev/null | jq -r --arg label "$template_label" --arg built "$built_label" --arg t "$template" '
+      map(select((.Config.Labels[$label] // "") as $v | $v != "" and ($t == "" or $v == $t)))
+      | sort_by([(.Config.Labels[$built] // ""), .Created]) | last
+      | if . == null then empty else ((.RepoTags // []) | map(select(. != "<none>:<none>")) | first) // .Id end')
+  fi
+  [[ -n $image ]] || die "no local Docker image for template '$template'; build it on this host or set OP_DOCKER_IMAGE"
+}
+
+remove_worker() {
+  local out
+  if ! out=$(docker rm --force -v -- "$id" 2>&1) && ! missing "$id" "$out"; then
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+}
+
+cmd_up() {
+  local resume digest labels cpus memory tz err cleanup_err image mount mounts worker
+  local label_args=()
+  resume=$(jq -er 'if .resume == null then "false" elif (.resume | type) == "boolean" then (.resume | tostring)
+    else error("resume must be boolean") end' <<<"$req")
+  if [[ $resume == true ]]; then
+    find_worker
+    [[ -n $id ]] || die "cannot resume '$name': Docker worker not found"
+  else
+    jq -e --arg node "$node_label" '
+      def text: type == "string" and (contains("\u0000") | not);
+      def nonempty: type == "string" and length > 0;
+      .image == "driver:docker" and (.host_key_sha256 | text and nonempty) and
+      (.labels | type == "object" and all(to_entries[];
+        (.key | text and nonempty and (contains("=") | not)) and (.value | text))) and
+      (.labels[$node] | nonempty) and
+      ((.net | if . == null then "" else . end) == "") and
+      ((.mounts | if . == null then [] else . end) | type == "array" and
+        all(.[]; (.readonly == null or (.readonly | type == "boolean")) and
+          (.target | text and startswith("/") and (test("[,\"]") | not)) and
+          (.source | text and nonempty and (test("[,\"]") | not)) and
+          (if .volume == true then (.source | test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"))
+           elif .volume == false or .volume == null then (.source | startswith("/"))
+           else false end)))
+    ' <<<"$req" >/dev/null || die "unsupported request for '$name': expected a Docker container with default networking and absolute bind or named-volume mounts"
+
+    find_worker
+    digest=$(jq -r '.host_key_sha256' <<<"$req")
+    labels=$(jq -c --arg driver "$driver_label" '.labels + {($driver):"docker"}' <<<"$req")
+    if [[ -n $id ]]; then
+      jq -e --argjson labels "$labels" --arg node "$node_label" --arg project "$project_label" \
+        --arg topic "$topic_label" --arg digest "OP_HOST_KEY_SHA256=$digest" '
+          .Config as $c |
+          all($node, $project, $topic; $c.Labels[.] == $labels[.]) and
+          (($c.Env // []) | index($digest) != null)
+        ' <<<"$row" >/dev/null || die "Docker worker '$name' ($id) has a different creation identity"
+    else
+      resolve_image
+      cpus=$(jq -r '.cpus // 0' <<<"$req")
+      memory=$(jq -r '.memory // empty' <<<"$req")
+      tz=$(jq -r '.tz // empty' <<<"$req")
+      worker=$(jq -r --arg project "$project_label" '(.labels[$project] // "") != ""' <<<"$req")
+
+      # A project label marks a worker or project host: hardened, and its node ends with its session.
+      local args=(--name "$name" --pull never --init)
+      [[ $worker != true ]] || args+=(--cap-drop ALL --security-opt no-new-privileges --pids-limit 2048)
+      args+=(--user dev --workdir /work --entrypoint "" --env OP_CONTAINER=1 --env "OP_HOST_KEY_SHA256=$digest")
+      [[ $cpus == 0 ]] || args+=(--cpus "$cpus")
+      [[ -z $memory ]] || args+=(--memory "$memory")
+      [[ -z $tz ]] || args+=(--env "TZ=$tz")
+      mounts=$(jq -r '(.mounts // [])[] | "type=" + (if .volume == true then "volume" else "bind" end) +
+        ",source=" + .source + ",target=" + .target + (if .readonly == true then ",readonly" else "" end)' <<<"$req")
+      while IFS= read -r mount; do
+        [[ -z $mount ]] || args+=(--mount "$mount")
+      done <<<"$mounts"
+      add_labels "$labels"
+      args+=("${label_args[@]}")
+
+      local node_cmd=(/usr/local/bin/op node up --foreground)
+      [[ $worker != true ]] || node_cmd+=(--end-with-session 10s)
+      id=$(docker create "${args[@]}" -- "$image" "${node_cmd[@]}")
+      [[ $id =~ ^[a-f0-9]{64}$ ]] || die "Docker create returned an invalid ID for '$name'"
+      if ! err=$(start_worker 2>&1); then
+        if ! cleanup_err=$(remove_worker 2>&1); then
+          die "could not start Docker worker '$name' ($id): ${err//$'\n'/ }; rollback failed: ${cleanup_err//$'\n'/ }"
+        fi
+        die "removed Docker worker '$name' ($id) after start failed: ${err//$'\n'/ }"
+      fi
+      [[ -z $err ]] || printf '%s\n' "$err" >&2
+    fi
+  fi
+  if [[ -n $row && $(jq -r '.State.Running' <<<"$row") != true ]]; then
+    start_worker || exit 1
+  fi
+  jq -nc --arg name "$name" '{name:$name, state:"running"}'
+}
+
+cmd_stop() {
+  local out
+  if [[ -n $id && $(jq -r '.State.Running' <<<"$row") == true ]]; then
+    if ! out=$(docker stop -- "$id" 2>&1) && ! missing "$id" "$out"; then
+      die "$out"
+    fi
+  fi
+  jq -nc --arg name "$name" '{name:$name, state:"stopped"}'
+}
+
+cmd_status() {
+  [[ -n $id ]] || exit 4
+  jq -c --arg name "$name" '
+    def resource: if type == "number" and . >= 0 and . == floor then .
+      else error("invalid Docker resource limit") end;
+    {
+    name:$name, state:(if .State.Running then "running" else "stopped" end),
+    image:.Config.Image, labels:.Config.Labels,
+    cpus:((.HostConfig.NanoCpus // 0 | resource) / 1000000000 | floor),
+    memory_bytes:(.HostConfig.Memory // 0 | resource)
+    }' <<<"$row"
+}
+
+cmd_list() {
+  local ids out label ref
+  ids=$(docker ps --all --quiet --no-trunc --filter "label=$driver_label=docker")
+  if [[ -z $ids ]]; then
+    printf '[]\n'
+    return
+  fi
+  local containers=()
+  while IFS= read -r ref; do
+    [[ $ref =~ ^[a-f0-9]{64}$ ]] || die "invalid Docker inventory ID"
+    containers+=("$ref")
+  done <<<"$ids"
+  out=$(docker inspect --type container -- "${containers[@]}")
+  label=$(jq -er 'if .label == null then "" else .label | strings end' <<<"$req")
+  jq -ecs --arg label "$label" --arg driver "$driver_label" --arg node "$node_label" \
+    "$inspect_shape $ownership"'
+      if length != 1 or (.[0] | type != "array" or any(.[]; container | not))
+      then error("invalid Docker inspect response")
+      else .[0] | map(select(managed and ($label == "" or (.Config.Labels | has($label)))) | {
+        name:(.Name | ltrimstr("/")), state:(if .State.Running then "running" else .State.Status end),
+        image:.Config.Image, labels:.Config.Labels,
+        finished_at:(if .State.Status == "exited" then .State.FinishedAt else "" end)
+      }) end
+    ' <<<"$out"
+}
+
+# volume_state prints absent, ours or foreign for the volume named $1.
+volume_state() {
+  local out
+  if ! out=$(docker volume inspect --format '{{json .Labels}}' -- "$1" </dev/null 2>&1); then
+    case "${out##*$'\n'}" in
+      *[Nn]"o such volume"*) printf 'absent\n'; return ;;
+      *) die "$out" ;;
+    esac
+  fi
+  jq -r --arg key "$volume_label" 'if type == "object" and .[$key] == "1" then "ours" else "foreign" end' <<<"$out"
+}
+
+cmd_volume() {
+  local state
+  state=$(volume_state "$name")
+  jq -nc --arg name "$name" --arg state "$state" '{name:$name, state:$state}'
+}
+
+cmd_volume_create() {
+  local label_args=() out
+  jq -e 'def text: type == "string" and (contains("\u0000") | not);
+    (.labels // {}) | type == "object" and all(to_entries[];
+      (.key | text and length > 0 and (contains("=") | not)) and (.value | text))' <<<"$req" >/dev/null ||
+    die "invalid labels for volume '$name'"
+  add_labels "$(jq -c --arg key "$volume_label" '(.labels // {}) + {($key):"1"}' <<<"$req")"
+  out=$(docker volume create "${label_args[@]}" -- "$name" 2>&1) || die "$out"
+  jq -nc --arg name "$name" '{name:$name, created:true}'
+}
+
+cmd_build() {
+  local ref op_bin base ctx tool_count setup_cmds setup_cmd built_at
+  ref=$(jq -r '.ref | strings | select(length > 0 and (test("[[:space:]]") | not))' <<<"$req")
+  [[ -n $ref ]] || die "build requires a non-empty ref"
+  op_bin=$(jq -r '.op_bin | strings | select(length > 0)' <<<"$req")
+  [[ -n $op_bin && -f $op_bin ]] || die "build requires a readable op_bin file"
+  base=$(jq -r '.spec.base.linux // "" | if . == "" then "debian:trixie-slim" else . end' <<<"$req")
+
+  if docker image inspect -- "$ref" </dev/null >/dev/null 2>&1; then
+    jq -nc --arg image "$ref" '{image:$image}'
+    return 0
+  fi
+
+  ctx=$(mktemp -d)
+  trap 'rm -rf "${ctx:-}"' RETURN
+  cp "$op_bin" "$ctx/op"
+  chmod 0755 "$ctx/op"
+
+  {
+    printf 'FROM %s\n' "$base"
+    cat <<'EOF'
+RUN set -eu; \
+  if command -v apt-get >/dev/null 2>&1; then \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git && rm -rf /var/lib/apt/lists/*; \
+  fi; \
+  if ! id -u dev >/dev/null 2>&1; then \
+    useradd -m -s /bin/bash dev; \
+  fi; \
+  mkdir -p /work /home/dev/.op/node/tailnet && chown dev:dev /work && chown -R dev:dev /home/dev/.op
+COPY op /usr/local/bin/op
+RUN chmod 0755 /usr/local/bin/op
+EOF
+    tool_count=$(jq -r '(.spec.tools // {}) | length' <<<"$req")
+    if [[ $tool_count -gt 0 ]]; then
+      {
+        printf '[tools]\n'
+        jq -r '(.spec.tools // {}) | to_entries | sort_by(.key)[] | (.key | tojson) + " = " + (.value | tojson)' <<<"$req"
+      } >"$ctx/mise.toml"
+      cat <<'EOF'
+RUN su - dev -c 'curl -fsSL https://mise.run | sh'
+RUN mkdir -p /home/dev/.config/mise && chown -R dev:dev /home/dev/.config
+COPY --chown=dev:dev mise.toml /home/dev/.config/mise/config.toml
+RUN su - dev -c 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; mise trust /home/dev/.config/mise/config.toml && mise install --yes'
+ENV MISE_DATA_DIR=/home/dev/.local/share/mise
+ENV MISE_CONFIG_DIR=/home/dev/.config/mise
+EOF
+    fi
+    printf '%s\n' 'ENV PATH="/home/dev/.local/share/mise/shims:/home/dev/.local/bin:${PATH}"'
+    setup_cmds=$(jq -r '(.spec.setup.linux // [])[]' <<<"$req")
+    while IFS= read -r setup_cmd; do
+      [[ -z $setup_cmd ]] || printf 'RUN %s\n' "$setup_cmd"
+    done <<<"$setup_cmds"
+    cat <<'EOF'
+ENV OP_CONTAINER=1
+USER dev
+WORKDIR /work
+CMD ["/usr/local/bin/op", "node", "up", "--foreground"]
+EOF
+  } >"$ctx/Containerfile"
+
+  built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  docker build --file "$ctx/Containerfile" --tag "$ref" \
+    --label "$driver_label=docker" --label "$built_label=$built_at" "$ctx" >&2
+  jq -nc --arg image "$ref" '{image:$image}'
+}
+
+cmd_volume_rm() {
+  local out removed=false
+  if [[ $(volume_state "$name") == ours ]]; then
+    out=$(docker volume rm -- "$name" 2>&1) || die "$out"
+    removed=true
+  fi
+  jq -nc --arg name "$name" --argjson removed "$removed" '{name:$name, removed:$removed}'
+}
+
+verb=${1:-}
+shift || true
+command -v docker >/dev/null || die "required binary not found on PATH: docker"
+command -v jq >/dev/null || die "required binary not found on PATH: jq"
+
+if [[ $verb == pipe ]]; then
+  name=${1:-}
+  [[ $# == 1 || ( $# == 2 && $2 == --attach ) ]] || die "usage: docker driver pipe <name> [--attach]"
+  shift
+else
+  req=$(jq -ecs 'select(length == 1) | .[0] | select(type == "object" and .api_version == 1)' 2>/dev/null) ||
+    die "expected one Docker driver request with api_version 1"
+  case "$verb" in
+    info) cmd_info; exit ;;
+    build) cmd_build; exit ;;
+    list) cmd_list; exit ;;
+    up|stop|destroy|status|volume|volume-create|volume-rm)
+      name=$(jq -r '.name | strings | select(test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"))' <<<"$req") ;;
+    *) die "unknown Docker driver verb '$verb'" ;;
+  esac
+fi
+
+[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "$verb requires a valid Docker name"
+case "$verb" in
+  volume) cmd_volume; exit ;;
+  volume-create) cmd_volume_create; exit ;;
+  volume-rm) cmd_volume_rm; exit ;;
+esac
+if [[ $verb != up ]]; then
+  find_worker
+fi
+case "$verb" in
+  up) cmd_up ;;
+  stop) cmd_stop ;;
+  destroy)
+    [[ -z $id ]] || remove_worker
+    jq -nc --arg name "$name" '{name:$name, destroyed:true}' ;;
+  status) cmd_status ;;
+  pipe)
+    [[ -n $id ]] || die "cannot open pipe to '$name': Docker worker not found"
+    exec docker exec -i --user dev --workdir /work -- "$id" /usr/local/bin/op node pipe "$@" ;;
+esac

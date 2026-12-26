@@ -81,7 +81,6 @@ func TestInPlaceRefusals(t *testing.T) {
 		mention   string
 	}{
 		{"outside a container", "", "", []string{"--pkg", "./e2e/verbs/meta"}, "OP_CONTAINER"},
-		{"in-place kvm outside a container", "", "", []string{"--kvm", "--pkg", "./e2e/verbs/host"}, "OP_CONTAINER"},
 		{"net tailscale without dev bindings", "1", "", []string{"--net", "tailscale", "--pkg", "./e2e/verbs/meta"}, "explicit TS_DEV_TAILNET"},
 		{"place", "1", "", []string{"--place", "docker", "--pkg", "./e2e/verbs/meta"}, "place"},
 		{"keep", "1", "", []string{"--keep", "--pkg", "./e2e/verbs/meta"}, "keep"},

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -17,17 +18,17 @@ import (
 	"barelyworkingcode/operator/internal/cli/hostjoin"
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/cli/sessions"
-	tmplcli "barelyworkingcode/operator/internal/cli/template"
 	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/container"
 	"barelyworkingcode/operator/internal/hosts"
+	"barelyworkingcode/operator/internal/install"
 	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/projecthost"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/session"
 	"barelyworkingcode/operator/internal/telemetry"
-	"barelyworkingcode/operator/internal/template"
+	"barelyworkingcode/operator/internal/transport"
 	"barelyworkingcode/operator/internal/workers"
 )
 
@@ -130,8 +131,8 @@ type launchRun struct {
 	config        hosts.ToolConfig
 	configSecrets []session.Secret
 	rt            container.Runtime
-	tmpl          template.Template
-	rev           string
+	cpus          int
+	memory        string
 	image         string
 	host          hosts.Host
 	spec          container.CreateSpec
@@ -176,9 +177,6 @@ func Launch(deps base.Deps, trace string, plan ProjectPlan, o Options) (started 
 		}
 	}()
 	if err := hostenv.RuntimeCheck(r.ctx, r.rt); err != nil {
-		return Started{}, err
-	}
-	if err := r.prepareTemplate(); err != nil {
 		return Started{}, err
 	}
 	if err := r.prepareHost(); err != nil {
@@ -260,40 +258,97 @@ func (r *launchRun) readConfiguration() error {
 	return nil
 }
 
-// prepareTemplate loads the project's template and builds its image when absent.
-func (r *launchRun) prepareTemplate() error {
-	p := r.plan.Project
-	name := p.Template
-	if name == "" {
-		if h, ok := r.existingRow(); ok {
-			name = h.Container.Template
-		}
+// prepareImage picks the image of the project's container. A driver that builds gets the project's
+// env (or the default env) built into an image; any other driver supplies its own image.
+func (r *launchRun) prepareImage() error {
+	env := project.DefaultEnv()
+	if r.plan.Project.Env != nil {
+		env = *r.plan.Project.Env
 	}
-	if name == "" {
-		name = p.WorkerTemplate
-	}
-	if name == "" {
-		setting, err := workers.ReadSetting(r.deps.StateDir)
+	eff := env.WithDefaults()
+	r.cpus, r.memory, r.image = eff.CPUs, eff.Memory, r.rt.Name()
+	if eb, ok := r.rt.(container.EnvBuilder); ok && eb.SupportsBuild() {
+		img, err := PrepareEnvImage(r.ctx, r.deps, r.rt, eb, r.plan.Project.Name, env)
 		if err != nil {
-			return base.Failed("fix or delete ~/.op/workers.json", "%v", err)
+			return err
 		}
-		name = projecthost.WorkerTemplate(nil, r.plan.Dir, setting)
+		r.image = img.Image
 	}
-	t, err := template.Load(r.deps.StateDir, name)
-	if errors.Is(err, template.ErrNotFound) {
-		return &base.Error{
-			Message: fmt.Sprintf("template %q, named by project %q, does not exist", name, p.Name),
-			Hint:    "run: op template create " + name, Code: base.CodeNotFound,
-		}
-	}
+	return nil
+}
+
+// EnvImage is a built project environment.
+type EnvImage struct {
+	CPUs   int
+	Memory string
+	Image  string
+}
+
+// PrepareEnvImage builds env into an image through the driver's build verb, under a per-hash build lock.
+// The hash folds in the op binary being baked in, so a host upgrade rebuilds instead of reusing a stale image.
+func PrepareEnvImage(ctx context.Context, deps base.Deps, rt container.Runtime, eb container.EnvBuilder, key string, env project.Env) (EnvImage, error) {
+	arch, err := rt.Arch(ctx)
 	if err != nil {
-		return tmplcli.ShowError(name, err)
+		return EnvImage{}, hostenv.HostRuntimeError(rt, err)
 	}
-	img, err := tmplcli.EnsureBuilt(r.ctx, r.deps, r.rt, t, "launch", nil)
+	targetOS := "linux"
+	if rt.Name() == "driver:tart" {
+		targetOS = "darwin"
+	}
+	self, err := hostenv.RunningOp(deps)
 	if err != nil {
+		return EnvImage{}, err
+	}
+	opBin, err := install.FindForImage(self, transport.Platform{OS: targetOS, Arch: arch})
+	if err != nil {
+		return EnvImage{}, base.Failed("run: scripts/build.sh", "the worker image needs an op binary for %s/%s: %v", targetOS, arch, err)
+	}
+	f, opSHA256, err := install.Open(opBin)
+	if err != nil {
+		return EnvImage{}, base.Failed("run: scripts/build.sh", "the worker image needs an op binary for %s/%s: %v", targetOS, arch, err)
+	}
+	f.Close()
+	eff := env.WithDefaults()
+	hash := eff.ImageHash(opSHA256)
+	unlock, err := projecthost.Lock(ctx, filepath.Join(deps.StateDir, "env-builds", hash+".build"))
+	if err != nil {
+		return EnvImage{}, base.Failed("check that "+deps.StateDir+" is writable, then run the command again", "cannot take the build lock for env %s: %v", hash, err)
+	}
+	defer unlock()
+	built, err := eb.BuildEnv(ctx, container.EnvBuildSpec{
+		Name:       key,
+		Ref:        "op-env-" + key + ":" + hash,
+		Hash:       hash,
+		OS:         targetOS,
+		Arch:       arch,
+		OpBin:      opBin,
+		BaseLinux:  eff.Base.Linux,
+		BaseMacOS:  eff.Base.MacOS,
+		Tools:      eff.Tools,
+		SetupLinux: eff.Setup.Linux,
+		SetupMacOS: eff.Setup.MacOS,
+	})
+	if err != nil {
+		return EnvImage{}, hostenv.HostRuntimeError(rt, err)
+	}
+	return EnvImage{CPUs: eff.CPUs, Memory: eff.Memory, Image: built}, nil
+}
+
+// makeSpec picks the image, building it when the engine builds, and sets the host row and create spec.
+// It runs only on a path that creates a container, so a reused host never waits for a build.
+func (r *launchRun) makeSpec() error {
+	if err := r.prepareImage(); err != nil {
 		return err
 	}
-	r.tmpl, r.rev, r.image = t, img.Rev, img.Image
+	nodeID, err := authz.NodeID(r.deps.StateDir)
+	if err != nil {
+		return base.Failed("check the node's authz folder", "%v", err)
+	}
+	r.host, r.spec = projecthost.Spec(r.plan.Project, r.plan.Dir, r.cpus, r.memory, r.image, nodeID)
+	if r.image != r.rt.Name() {
+		r.spec.Labels[container.TemplateLabel] = r.image // up.template carries the built ref to the driver
+	}
+	r.host.Container.Runtime = r.rt.Name()
 	return nil
 }
 
@@ -301,12 +356,6 @@ func (r *launchRun) prepareTemplate() error {
 // lock, before the container is created.
 func (r *launchRun) prepareHost() error {
 	p := r.plan.Project
-	nodeID, err := authz.NodeID(r.deps.StateDir)
-	if err != nil {
-		return base.Failed("check the node's authz folder", "%v", err)
-	}
-	r.host, r.spec = projecthost.Spec(p, r.plan.Dir, r.tmpl, r.image, r.rev, nodeID)
-	r.host.Container.Runtime = r.rt.Name()
 	file, err := hostenv.HostLoad(r.deps)
 	if err != nil {
 		return err
@@ -354,9 +403,9 @@ func (r *launchRun) reuseHost(h hosts.Host) error {
 		}
 		return r.create(true)
 	}
-	if len(c.Mounts) != 1 || c.Mounts[0].Source != r.plan.Dir || c.TemplateRevision != r.rev {
+	if len(c.Mounts) != 1 || c.Mounts[0].Source != r.plan.Dir {
 		return &base.Error{
-			Message: fmt.Sprintf("host %q was made for another folder or another revision of template %q", h.Name, c.Template),
+			Message: fmt.Sprintf("host %q was made for another folder", h.Name),
 			Hint:    "run: op container rm " + h.Name, Code: base.CodeExists,
 		}
 	}
@@ -367,8 +416,15 @@ func (r *launchRun) reuseHost(h hosts.Host) error {
 	return nil
 }
 
-// create writes the row when row is true, then creates the container.
+// create builds the image and spec, writes the row when row is true, then creates the container.
 func (r *launchRun) create(row bool) error {
+	kept := r.host
+	if err := r.makeSpec(); err != nil {
+		return err
+	}
+	if !row {
+		r.host = kept // a reused host keeps its recorded row
+	}
 	if row {
 		if err := hosts.Add(r.deps.StateDir, r.host); err != nil {
 			if errors.Is(err, hosts.ErrExists) {
@@ -408,7 +464,7 @@ func (r *launchRun) start() (Started, error) {
 	// and is ephemeral for an ephemeral project. A node already on the tailnet is
 	// confirmed with no key. A machine with no op setup leaves the node off the tailnet; the failure
 	// of a mint or a join fails the launch and the undo removes what it created.
-	tn, err := hostjoin.HostJoinTailnet(r.ctx, r.deps, r.host, conn)
+	tn, err := hostjoin.HostJoinTailnet(r.ctx, r.deps, r.host, state != "running", r.trace, conn)
 	if tn.Fresh && r.made.Row {
 		r.made.Device = tn.DeviceID
 	}

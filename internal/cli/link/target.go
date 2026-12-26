@@ -106,7 +106,9 @@ func ConnectHostVia(ctx context.Context, deps base.Deps, host, trace string, pee
 		return nil, loadErr
 	}
 	if !found {
-		return nil, hostenv.HostNotFound(host)
+		e := hostenv.HostNotFound(host)
+		e.Silent = true
+		return nil, e
 	}
 	rt, err := hostenv.HostRuntime(deps, h)
 	if err != nil {
@@ -196,6 +198,7 @@ func silentPeer(err error) bool {
 type peerMiss struct {
 	Reason string
 	Err    *base.Error
+	Silent bool // no such peer is online, or it gave no reply
 }
 
 // ConnectPeer reaches a tailnet peer through this machine's node. It returns nothing at all when
@@ -258,19 +261,24 @@ func peerAttempt(ctx context.Context, deps base.Deps, name, trace string) (*clie
 	}
 	var perr *protocol.Error
 	miss := func(reason string, e *base.Error) (*client.Conn, *peerMiss, error) {
-		return nil, &peerMiss{Reason: reason, Err: e}, nil
+		return nil, &peerMiss{Reason: reason, Err: e, Silent: e.Silent}, nil
 	}
 	switch {
 	case errors.As(err, &perr) && perr.Code == protocol.CodeNotFound:
-		return miss("no peer named "+name, nil)
+		return nil, &peerMiss{Reason: "no peer named " + name, Silent: true}, nil
 	case errors.As(err, &perr) && perr.Code == protocol.CodeFailed:
-		return miss(perr.Message, base.Failed(hintOr(perr.Hint, "run: op node ls"), "%s", perr.Message))
+		e := base.Failed(hintOr(perr.Hint, "run: op node ls"), "%s", perr.Message)
+		// Only this node's forwarder writes this message; two peers with one name fail too, and are not silent.
+		e.Silent = strings.HasPrefix(perr.Message, "node "+name+" (") && strings.Contains(perr.Message, ") does not answer")
+		return miss(perr.Message, e)
 	case errors.As(err, &perr) && perr.Code == protocol.CodeCallerOutdated:
 		return miss(perr.Message, base.Failed("update op on this machine", "node %q refuses this op: %s", name, perr.Message))
 	case errors.Is(err, client.ErrHostOutdated):
 		return miss(err.Error(), base.Failed("run on the chief: op release add <build>", "host %q runs an older op: %v", name, err))
 	}
-	return miss(err.Error(), base.Failed("run: op node ls", "cannot talk to the op on node %q: %v", name, err))
+	e := base.Failed("run: op node ls", "cannot talk to the op on node %q: %v", name, err)
+	e.Silent = perr == nil
+	return miss(err.Error(), e)
 }
 
 // NodeCallError maps an answer of the node to the exit code and hint a person acts on.
@@ -278,7 +286,9 @@ func peerAttempt(ctx context.Context, deps base.Deps, name, trace string) (*clie
 func NodeCallError(host string, err error) *base.Error {
 	var perr *protocol.Error
 	if !errors.As(err, &perr) {
-		return base.Failed("run: op node up --foreground to see the node's own output", "%v", err)
+		e := base.Failed("run: op node up --foreground to see the node's own output", "%v", err)
+		e.Silent = true
+		return e
 	}
 	if host == hosts.Local {
 		return MapNodeError(perr, "run: op ps")
@@ -367,6 +377,11 @@ func hintOr(hint, fallback string) string {
 // CallNode connects, makes one call and closes.
 func CallNode(deps base.Deps, host, trace, method string, params, result any) error {
 	return callNode(context.Background(), deps, host, trace, method, params, result)
+}
+
+// CallNodeContext is CallNode bounded by ctx.
+func CallNodeContext(ctx context.Context, deps base.Deps, host, trace, method string, params, result any) error {
+	return callNode(ctx, deps, host, trace, method, params, result)
 }
 
 // CallNodeStarting is CallNode with WithStart.

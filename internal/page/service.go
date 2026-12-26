@@ -48,7 +48,7 @@ const (
 // script-src 'self' stays the last wall if that sanitiser fails. img, connect and font stay 'self', so CSS cannot
 // send data out. base-uri and form-action do not fall back to default-src, so they are set to 'none'; frame-src
 // would fall back to 'self', which allows the page in a frame; object-src is explicit. frame-src is the one path
-// where a mockup lives, on the request's own host, so the page can frame a mockup and nothing else.
+// where a mockup, a file pane or a theme pack backdrop lives, on the request's own host, so the page can frame those and nothing else.
 func pageCSP(r *http.Request) string {
 	return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; frame-src " + mockupFrameSrc(r) + "; object-src 'none'"
 }
@@ -63,7 +63,7 @@ func mockupFrameSrc(r *http.Request) string {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	return scheme + "://" + r.Host + MockupRoute
+	return scheme + "://" + r.Host + MockupRoute + " " + scheme + "://" + r.Host + FileRoute + " " + scheme + "://" + r.Host + themeRoute
 }
 
 type Options struct {
@@ -116,9 +116,10 @@ type Service struct {
 	pk      *passkeySignIn // nil when the node offers no passkey sign-in
 	askCh   challenges     // the challenges that may answer an ask, each bound to one ask
 	mockups *mockupStore   // the mockup panes and their tokens
+	files   *fileStore     // the file panes and their tokens
 
-	chiefRepoOnce sync.Once
-	chiefRepo     string
+	chiefIssuesOnce sync.Once
+	chiefIssues     string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -142,7 +143,7 @@ func NewService(opts Options) *Service {
 	if opts.Clock == nil {
 		opts.Clock = time.Now
 	}
-	s := &Service{opts: opts, ctx: ctx, cancel: cancel, sockets: map[*wsConn]string{}, mockups: newMockupStore()}
+	s := &Service{opts: opts, ctx: ctx, cancel: cancel, sockets: map[*wsConn]string{}, mockups: newMockupStore(), files: newFileStore()}
 	s.source = opts.Source
 	if s.source == nil {
 		src := NewLocalSource(opts.StateDir, opts.DialNode)
@@ -198,6 +199,7 @@ func (s *Service) Register(srv *serve.Server) {
 	srv.Handle("mockup.list", s.mockupListHandler)
 	srv.Handle("mockup.open", s.mockupOpenHandler)
 	srv.Handle("page.focus", s.focusHandler)
+	srv.Handle("page.open", s.fileOpenHandler)
 	srv.AddNodeRoles(s.roles)
 	if s.opts.TLS != nil {
 		s.opts.TLS.OnReady(s.tlsReady)
@@ -418,6 +420,9 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", pageCSP(r))
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Content-Type-Options", "nosniff")
+	if strings.HasPrefix(r.URL.Path, FileRoute) {
+		setFileHeaders(w, "") // every answer on a file URL, an early refusal included, carries the file policy
+	}
 	if r.TLS != nil {
 		if pol := s.hostPolicy(); !pol.allows(r.Host, true) {
 			refuseHost(w, pol, r)
@@ -432,21 +437,28 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveMockup(w, r)
 		return
 	}
-	if s.serveDevice(w, r) || s.serveLogin(w, r) || s.serveSignIn(w, r) || s.serveAppPair(w, r) || s.serveAppAsk(w, r) {
+	if s.serveDevice(w, r) || s.serveLogin(w, r) || s.serveSignIn(w, r) || s.serveAppPair(w, r) || s.serveAppAsk(w, r) || s.serveAppPush(w, r) {
 		return
 	}
 	if dev, handled := s.deviceSignIn(w, r); handled {
 		if dev != "" {
 			s.logRoute(r, "")
-			s.serveWS(w, r, dev, false)
+			s.serveWS(w, r, dev, "")
 		}
 		return
 	}
 	ok, set := s.signIn.Allow(r)
-	human := false
+	human := ""
 	if !ok {
-		_, human = s.tailnetHuman(r)
-		ok = human
+		if l, admitted := s.tailnetHuman(r); admitted {
+			human, ok = l, true
+		}
+	}
+	if strings.HasPrefix(r.URL.Path, FileRoute) && (!ok || set != nil) {
+		// a file URL never gets the sign-in page or a cookie, only the file policy
+		s.logRoute(r, "refused")
+		http.Error(w, "sign in to the page first", http.StatusUnauthorized)
+		return
 	}
 	if !ok {
 		s.logRoute(r, "refused")
@@ -479,8 +491,12 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/ws":
 		s.serveWS(w, r, "", human)
+	case strings.HasPrefix(r.URL.Path, FileRoute):
+		s.serveFilePane(w, r)
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/asks/"):
 		s.serveAsk(w, r)
+	case strings.HasPrefix(r.URL.Path, themeRoute):
+		s.serveThemes(w, r)
 	case r.Method != http.MethodGet && r.Method != http.MethodHead:
 		h.Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -533,12 +549,13 @@ func (s *Service) serveManifest(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
-func (s *Service) serveWS(w http.ResponseWriter, r *http.Request, device string, human bool) {
+// human is the label of a device tailnetHuman admitted, or "".
+func (s *Service) serveWS(w http.ResponseWriter, r *http.Request, device, human string) {
 	if !sameOrigin(r) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
-	ownerVerified := device != "" || human
+	ownerVerified := device != "" || human != ""
 	if s.pk != nil && !ownerVerified {
 		ownerVerified, _ = s.pk.Allow(r)
 	}
@@ -558,7 +575,7 @@ func (s *Service) serveWS(w http.ResponseWriter, r *http.Request, device string,
 	defer s.wg.Done()
 
 	ctx, cancel := context.WithCancel(s.ctx)
-	rel := newRelay(s, ws, ctx, ownerVerified, device)
+	rel := newRelay(s, ws, ctx, ownerVerified, device, human)
 	done := make(chan struct{})
 	go ws.keepAlive(done)
 	for {
@@ -587,9 +604,13 @@ func sameOrigin(r *http.Request) bool {
 	return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
 }
 
-// logRoute names the route, never the query string, where the key travels.
+// logRoute names the route, never the query string, where the key travels, and never a file token.
 func (s *Service) logRoute(r *http.Request, note string) {
-	e := telemetry.Entry{Time: time.Now(), Level: "info", Msg: "page " + r.Method + " " + r.URL.Path, Op: "page.http", Status: "ok", Trace: telemetry.NewTrace()}
+	path := r.URL.Path
+	if strings.HasPrefix(path, FileRoute) {
+		path = FileRoute + "<redacted>" // the path holds a file token
+	}
+	e := telemetry.Entry{Time: time.Now(), Level: "info", Msg: "page " + r.Method + " " + path, Op: "page.http", Status: "ok", Trace: telemetry.NewTrace()}
 	if note == "refused" {
 		e.Level, e.Status, e.Error = "warn", "error", "not signed in"
 	}

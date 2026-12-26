@@ -1,17 +1,15 @@
 package node
 
 // verb: node sweep
-// owns: internal/cli/node/node_sweep.go, internal/sweep/, internal/container/engine/inventory.go
+// owns: internal/cli/node/node_sweep.go, internal/sweep/
 
 import (
-	_ "embed"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,10 +19,9 @@ import (
 )
 
 const (
-	sweepNodeLabel = "com.barelyworkingcode.op.node-id"
-	sweepTmplLabel = "com.barelyworkingcode.op.template"
-	sweepBuilt     = "com.barelyworkingcode.op.built"
-	sweepOpLabel   = "com.barelyworkingcode.op"
+	sweepNodeLabel   = "com.barelyworkingcode.op.node-id"
+	sweepOpLabel     = "com.barelyworkingcode.op"
+	sweepDriverLabel = "com.barelyworkingcode.op.driver=docker"
 )
 
 type sweepItem struct {
@@ -77,13 +74,9 @@ func dockerHas(kind, name string) bool {
 	return exec.Command("docker", kind, "inspect", name).Run() == nil
 }
 
-//go:embed testdata/TestNodeSweepOK.golden
-var testNodeSweepOKGolden string
-
 // TestNodeSweepOK: a node's first automatic sweep is dry and writes sweep.json; op node sweep then removes this node's
-// exited container, unused volume and oldest surplus image, and keeps what is not this node's. Of two stopped worker
-// rows with a tailnet device, a plain op container rm drops the first one's device and node volume and keeps its /work,
-// and the sweep retires the second.
+// exited container and keeps what is not this node's. A plain op container rm of
+// a stopped worker row with a tailnet device drops its device and node volume and keeps its /work.
 func TestNodeSweepOK(t *testing.T) {
 	f := fx.Load(t)
 	// Work checks of a worker run `docker exec ... op node pipe`, which the fake engine does not run: a shim answers the
@@ -114,17 +107,9 @@ func TestNodeSweepOK(t *testing.T) {
 
 	pre := fx.Name(t, "optest-"+f.Run+"-sw")
 	own, plain, other := pre+"-own", pre+"-plain", pre+"-other"
-	vol, legacyOld, legacyInUse := pre+"-vol", "op-history-"+pre+"-old", "op-cache-"+pre+"-inuse"
-	imgs := []string{pre + ":1", pre + ":2", pre + ":3"}
 	t.Cleanup(func() {
 		for _, c := range []string{own, plain, other} {
 			exec.Command("docker", "rm", "-f", c).Run()
-		}
-		for _, v := range []string{vol, legacyOld, legacyInUse} {
-			exec.Command("docker", "volume", "rm", "-f", v).Run()
-		}
-		for _, i := range imgs {
-			exec.Command("docker", "rmi", "-f", i).Run()
 		}
 	})
 	exited := func(name string, labels ...string) {
@@ -135,32 +120,9 @@ func TestNodeSweepOK(t *testing.T) {
 		}
 		sweepDocker(t, "", append(args, "debian:trixie-slim", "true")...)
 	}
-	sweepDocker(t, "", "volume", "create", "--label", sweepOpLabel+"=1", legacyInUse)
-	exited(own, sweepNodeLabel+"="+nodeID, "com.barelyworkingcode.op.project="+pre)
-	sweepDocker(t, "", "run", "--name", plain, "--mount", "type=volume,src="+legacyInUse+",dst=/cache", "debian:trixie-slim", "true")
-	exited(other, sweepNodeLabel+"=ffffffffffffffff", "com.barelyworkingcode.op.project="+pre)
-	sweepDocker(t, "", "volume", "create", "--label", sweepOpLabel+"=1", "--label", sweepNodeLabel+"="+nodeID, vol)
-	sweepDocker(t, "", "volume", "create", "--label", sweepOpLabel+"=1", legacyOld)
-	ids := make([]string, len(imgs))
-	for i, ref := range imgs {
-		ids[i] = sweepDocker(t, "FROM scratch\n", "build", "-q", "-t", ref, "-f", "-", "--label", "com.barelyworkingcode.op.built-by="+nodeID,
-			"--label", sweepTmplLabel+"="+pre, "--label", sweepBuilt+"=2026-01-0"+strconv.Itoa(i+1)+"T00:00:00Z", t.TempDir())
-	}
-
-	var lsDoc struct {
-		Hosts []struct {
-			Name      string
-			DiskBytes int64 `json:"disk_bytes"`
-		}
-	}
-	ls := n.MustOpJSON(t, &lsDoc, "node", "ls", "--json")
-	if len(lsDoc.Hosts) == 0 || lsDoc.Hosts[0].Name != "local" || lsDoc.Hosts[0].DiskBytes != 5000000 {
-		t.Fatalf("node ls local disk_bytes: %s, want 5000000 (own container, volume, three images)", ls.Stdout)
-	}
-	txt := n.Op(t, "node", "ls")
-	if i := strings.Index(txt.Stdout, "local"); i < 0 || !strings.Contains(strings.SplitN(txt.Stdout[i:], "\n", 2)[0], "disk ") {
-		t.Fatalf("node ls local line has no disk figure:\n%s", txt.Stdout)
-	}
+	exited(own, sweepDriverLabel, sweepNodeLabel+"="+nodeID, "com.barelyworkingcode.op.project="+pre)
+	exited(plain, sweepDriverLabel)
+	exited(other, sweepDriverLabel, sweepNodeLabel+"=ffffffffffffffff", "com.barelyworkingcode.op.project="+pre)
 
 	// Two stopped workers with a recorded tailnet device. The API stand-in only records deletes.
 	var mu sync.Mutex
@@ -191,10 +153,10 @@ func TestNodeSweepOK(t *testing.T) {
 	}
 	n.MustOpStdin(t, "tskey-client-standin-secret\n", "secret", "add", "tailscale-oauth")
 	wk := fx.Name(t, "optest-"+f.Run+"-wk")
-	w1, w2, tmpl := wk+"-a", wk+"-b", wk+"-t"
+	w1, tmpl := wk+"-a", wk+"-t"
 	image := "op-" + tmpl + ":1"
 	t.Cleanup(func() {
-		for _, c := range []string{w1, w2} {
+		for _, c := range []string{w1} {
 			exec.Command("docker", "rm", "-f", c).Run()
 			exec.Command("docker", "volume", "rm", "-f", c+"-work", c+"-node").Run()
 		}
@@ -209,13 +171,13 @@ func TestNodeSweepOK(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, w := range []string{w1, w2} {
+	for _, w := range []string{w1} {
 		for _, v := range []string{w + "-work", w + "-node"} {
 			sweepDocker(t, "", "volume", "create", "--label", sweepOpLabel+"=1", "--label", sweepNodeLabel+"="+nodeID, v)
 		}
-		sweepDocker(t, "", "run", "--name", w, "--label", sweepNodeLabel+"="+nodeID, "--label", "com.barelyworkingcode.op.project="+wk, image, "true")
+		sweepDocker(t, "", "run", "--name", w, "--label", sweepDriverLabel, "--label", sweepNodeLabel+"="+nodeID, "--label", "com.barelyworkingcode.op.project="+wk, image, "true")
 		hostsDoc.Hosts = append(hostsDoc.Hosts, map[string]any{"name": w, "kind": "container", "container": map[string]any{
-			"template": tmpl, "image": image, "lifetime": "persistent", "runtime": "docker", "worker": true, "project": wk,
+			"template": tmpl, "image": image, "lifetime": "persistent", "runtime": "driver:docker", "worker": true, "project": wk,
 			"volume": w + "-work", "node_volume": w + "-node", "device_id": "dev-" + w,
 		}})
 	}
@@ -247,41 +209,31 @@ func TestNodeSweepOK(t *testing.T) {
 		n.MustOpJSON(t, &d, append([]string{"node", "sweep", "--json"}, args...)...)
 		return d
 	}
-	if d := sweep("--dry-run"); !d.kept(legacyOld, "young") || !dockerHas("volume", legacyOld) {
-		t.Fatalf("default-age sweep kept %+v, want %s as young", d.Kept, legacyOld)
+	if d := sweep("--dry-run"); !d.kept(own, "young") || !dockerHas("container", own) {
+		t.Fatalf("default-age sweep kept %+v, want %s as young", d.Kept, own)
 	}
-	if r := n.MustOp(t, "node", "sweep", "--dry-run", "--older-than", "0s"); !strings.Contains(r.Stdout, "would remove volume "+legacyOld) {
+	if r := n.MustOp(t, "node", "sweep", "--dry-run", "--older-than", "0s"); !strings.Contains(r.Stdout, "would remove container "+own) {
 		t.Fatalf("dry-run text:\n%s", r.Stdout)
 	}
 	d := sweep("--dry-run", "--older-than", "0s")
-	if !d.DryRun || !d.removed(own) || !d.removed(vol) || !d.removed(legacyOld) || len(d.Images) == 0 {
-		t.Fatalf("dry run lists %+v, want the own container, the volumes and an image", d)
+	if !d.DryRun || !d.removed(own) {
+		t.Fatalf("dry run lists %+v, want the own container", d)
 	}
-	if !dockerHas("container", own) || !dockerHas("volume", vol) || !dockerHas("volume", legacyOld) || !dockerHas("image", imgs[0]) {
+	if !dockerHas("container", own) {
 		t.Fatal("a dry run removed something")
 	}
 
 	d = sweep("--older-than", "0s")
-	if d.DryRun || !d.removed(own) || !d.removed(vol) || !d.removed(legacyOld) {
-		t.Fatalf("sweep lists %+v, want the own container and the volumes removed", d)
+	if d.DryRun || !d.removed(own) {
+		t.Fatalf("sweep lists %+v, want the own container removed", d)
 	}
-	if !d.removed(w2) {
-		t.Fatalf("sweep lists %+v, want the idle stopped worker %s retired", d, w2)
+	if dockerHas("container", own) {
+		t.Fatal("the own container is still there after the sweep")
 	}
-	if r := n.Op(t, "container", "show", w2); r.Exit != 3 {
-		t.Fatalf("container show %s after the sweep: exit %d, want 3: %s%s", w2, r.Exit, r.Stdout, r.Stderr)
+	if !dockerHas("container", plain) || !dockerHas("container", other) {
+		t.Fatal("the sweep removed a container that must be kept")
 	}
-	if dockerHas("container", own) || dockerHas("volume", vol) || dockerHas("volume", legacyOld) || dockerHas("image", imgs[0]) {
-		t.Fatal("the own container, a sweepable volume or the oldest image is still there after the sweep")
+	if d.removed(other) {
+		t.Fatalf("sweep lists %+v, want other node's container kept", d)
 	}
-	if !dockerHas("image", imgs[1]) || !dockerHas("image", imgs[2]) {
-		t.Fatal("the two newest images were removed")
-	}
-	if !dockerHas("container", plain) || !dockerHas("container", other) || !dockerHas("volume", legacyInUse) {
-		t.Fatal("the sweep removed a container or in-use volume that must be kept")
-	}
-	if !d.kept(plain) || !d.kept(other) || !d.kept(legacyInUse, "in_use") {
-		t.Fatalf("kept %+v, want the unlabelled container, other node's container and in-use volume", d.Kept)
-	}
-	fx.Golden(t, testNodeSweepOKGolden, fx.EngineCalls(t, pre, ids[0]), map[string]string{pre: "<pre>"})
 }

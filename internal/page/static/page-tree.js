@@ -278,8 +278,8 @@ function topicRow(r,expanded){
   right.appendChild(el("span","tage",esc(agoShort(topicAgeIso(r)))));
   let iss="";
   if(r.rec.issue){
-    const ref=(r.rec.project||"")+"#"+r.rec.issue, repo=r.rec.project && REFS.repos[r.rec.project] || "";
-    iss=repo ? `<a class="tiss" href="https://github.com/${esc(repo)}/issues/${esc(r.rec.issue)}" target="_blank" rel="noopener">${esc(ref)}</a>` : `<span class="tiss">${esc(ref)}</span>`;
+    const ref=(r.rec.project||"")+"#"+r.rec.issue, tpl=r.rec.project && REFS.urls[r.rec.project] || "";
+    iss=tpl ? `<a class="tiss" href="${esc(issueHref(tpl,r.rec.issue))}" target="_blank" rel="noopener">${esc(ref)}</a>` : `<span class="tiss">${esc(ref)}</span>`;
   }
   const meta=el("div","tmeta ell",[iss,esc("PM "+(lead?topicStateWord(eff(lead)):"none")),esc(topicWorkersSummary(r,lead))].filter(Boolean).join(" · "));
   let third;
@@ -372,12 +372,11 @@ function patchTopicTree(b){
   const want=[], expanded=treeOpenSet(), groups=topicTree();
   if(!NODES.length) want.push({key:"loading",sig:"",make:()=>el("div","empty-note","Loading nodes…")});
   const ended=Object.values(S).filter(clearable);
-  if(ended.length) want.push({key:"clear",sig:"",make:()=>clearEndedBtn(ended.length)});
   const sessSig=s=>JSON.stringify([s,open.includes(s.id),s.id===chief,swiped===s.id,!!busyAct[s.id],isDown(s.node),agoShort(s.last_message_at||s.since)]);
   const memberWant=(prefix,s)=>({key:prefix+s.id,sig:sessSig(s),make:()=>memberRow(s,chief)});
   groups.open.forEach(r=>{
-    const x=expanded.has(r.rec.id), repo=r.rec.project && REFS.repos[r.rec.project] || "";
-    want.push({key:"t:"+r.rec.id,sig:JSON.stringify([r.rec.title,r.rec.id,r.rec.issue,r.rec.project,repo,r.needs,r.light,x,canMarkDone(r.rec),pmRunning(r.rec),topicUnread(r.rec.id),r.rec.waiting_on_owner,r.rec.status,agoShort(topicAgeIso(r)),r.members.map(s=>[s.id,s.name,s.lead_of,s.role,eff(s),s.last_line,s.latest_question&&s.latest_question.question])]),make:()=>topicRow(r,x)});
+    const x=expanded.has(r.rec.id), tpl=r.rec.project && REFS.urls[r.rec.project] || "";
+    want.push({key:"t:"+r.rec.id,sig:JSON.stringify([r.rec.title,r.rec.id,r.rec.issue,r.rec.project,tpl,r.needs,r.light,x,canMarkDone(r.rec),pmRunning(r.rec),topicUnread(r.rec.id),r.rec.waiting_on_owner,r.rec.status,agoShort(topicAgeIso(r)),r.members.map(s=>[s.id,s.name,s.lead_of,s.role,eff(s),s.last_line,s.latest_question&&s.latest_question.question])]),make:()=>topicRow(r,x)});
     if(x) r.members.forEach(s=>want.push({key:"m:"+r.rec.id+":"+s.id,sig:sessSig(s),make:()=>topicMemberRow(s,chief,r.rec.id)}));
   });
   if(groups.none.length){
@@ -409,6 +408,7 @@ function patchTopicTree(b){
     }
   }
   const rf=refusedPart(); if(rf) want.push({key:"refused",sig:rf.outerHTML,make:()=>rf});
+  if(ended.length) want.push({key:"clear",sig:"",make:()=>clearEndedBtn(ended.length)});
   syncKeyed(w,want);
   syncClearEnded(w,ended.length);
   patchUsage(b,w);
@@ -421,7 +421,7 @@ function topicPM(id){
   const live=Object.keys(S).find(sid=>S[sid].lead_of===id);
   if(live) return live;
   if(rec && rec.lead){
-    const cid=LOCAL+"/"+rec.lead;
+    const cid=leadSid(rec);
     return rec.status==="done" ? (S[cid] ? cid : "") : cid;
   }
   return "";

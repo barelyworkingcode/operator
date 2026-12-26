@@ -1,9 +1,6 @@
 package link
 
 import (
-	"context"
-	"errors"
-	"fmt"
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/hostenv"
 	"barelyworkingcode/operator/internal/client"
@@ -12,6 +9,9 @@ import (
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/tools"
 	"barelyworkingcode/operator/internal/transport"
+	"context"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -117,7 +117,7 @@ func DialHost(ctx context.Context, deps base.Deps, trace, name string) (hosts.Ho
 func ConnectError(name string, t transport.Transport, err error) *base.Error {
 	upgrade := "run on the chief: op release add <build>"
 	if t.Kind() == "container-exec" {
-		upgrade = "rebuild its image: op template build <template>"
+		upgrade = "recreate it with a current image: op container rm <host>, then op container add container <host> --image <ref>"
 	}
 	var perr *protocol.Error
 	switch {

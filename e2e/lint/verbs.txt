@@ -41,6 +41,7 @@ goal add
 goal ls
 goal done
 goal rm
+snapshot
 release add
 release ls
 secret add
@@ -67,6 +68,8 @@ mcp add
 mcp ls
 mcp rm
 mcp bridge
+mcp call
+mcp use
 service add
 service ls
 service rm
@@ -82,15 +85,6 @@ container ls
 container show
 container set
 container shell
-template create
-template add
-template rm
-template show
-template build
-template apply
-template destroy
-template ls
-template update
 node up
 node down
 node add
@@ -117,8 +111,23 @@ page link
 page focus
 page apps
 page apps rm
+page counts
 page mockup
+page open
+cp
+port add
+port ls
+port rm
+port share define
+port share ls
+port share enable
+port share disable
+port share rm
 notify test
 notify send
 notify log
 usage
+schedule add
+schedule ls
+schedule rm
+schedule run

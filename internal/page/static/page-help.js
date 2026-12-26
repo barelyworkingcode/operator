@@ -1,10 +1,8 @@
 "use strict";
-// ---------- help: the ? button and the Help panel ----------
+// ---------- help: the Help panel, opened from the Settings drawer's Help row ----------
 // The text lives in help-data.js (HELP). Everything is set with textContent; the indicator shapes come from indSvg in page-head.js.
 (function () {
-  const btn = document.getElementById("helpBtn");
-  if (!btn) return;
-  if (typeof panelOpen !== "function" || typeof HELP === "undefined") { btn.remove(); return; }
+  if (typeof panelOpen !== "function" || typeof HELP === "undefined") return;
 
   const SHAPES = {dotted: ["idle", null], arc: ["idle", 60], dashed: ["busy", null], disc: ["asked", null], bar: ["exited", null], cross: ["dead", null]};
   const TOKEN = /\{(tap|key:prev|key:next|key:up|light:[\w-]+|shape:\w+)\}/;
@@ -91,11 +89,7 @@
     return f;
   }
 
-  let panel = null;
-  btn.setAttribute("aria-controls", "helpPanel");
-  btn.setAttribute("aria-expanded", "false");
-  btn.addEventListener("click", () => {
-    if (panel && panel.isConnected && panel.dataset.state !== "closing") { panelCloseAll(); panel = null; return; }
-    panel = panelOpen({id: "helpPanel", title: "Help", body: build(), footer: footer(), opener: btn}).el;
-  });
+  window.openHelp = function () {
+    panelOpen({id: "helpPanel", title: "Help", body: build(), footer: footer(), opener: document.getElementById("gearBtn")});
+  };
 })();

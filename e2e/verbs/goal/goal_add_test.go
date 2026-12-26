@@ -45,6 +45,18 @@ func TestGoalAddOK(t *testing.T) {
 		})
 	}
 	peekHas("notice: goals", `"Ship release checklist"`)
+	// An owner message cancels a turn a notice started and is answered first; the notice goes again after it.
+	fifo := fx.MkFIFO(t, "", "hold")
+	n.MustOp(t, "send", "chief", "standin hold-notice "+fifo)
+	n.MustOp(t, "wait", "chief", "--timeout", "15s")
+	n.WaitState(t, "chief", "busy")
+	n.MustOp(t, "send", "chief", "owner first")
+	fx.Eventually(t, 20*time.Second, func() bool {
+		p := n.Op(t, "peek", "chief", "-n", "200").Stdout
+		i := strings.Index(p, "echo: owner first")
+		return i >= 0 && i < strings.LastIndex(p, "sent again")
+	})
+	n.WaitState(t, "chief", "idle")
 	if r := n.AsClaim(t, "chief", "ask", "Confirm deploy?"); r.Exit != 0 {
 		t.Fatalf("chief ask: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}
@@ -55,6 +67,15 @@ func TestGoalAddOK(t *testing.T) {
 	n.MustOp(t, "send", "chief", "standin crash")
 	peekHas("tool_died", "auto-resumed")
 	n.WaitState(t, "chief", "idle")
+	ops := n.Session(t)
+	n.WaitState(t, ops, "idle")
+	if err := os.WriteFile(filepath.Join(n.Home, ".op", "watch.json"), []byte(`{"tick":"1s","goal_remind":"2s","notices_target":"`+ops+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx.Eventually(t, 20*time.Second, func() bool {
+		p := n.Op(t, "peek", ops, "-n", "200")
+		return p.Exit == 0 && strings.Contains(p.Stdout, "notice: goals") && strings.Contains(p.Stdout, `"Ship release checklist"`)
+	})
 	n.MustOp(t, "slash", "chief", "/clear")
 	n.MustOp(t, "stop", "chief")
 	n.WaitState(t, "chief", "exited")

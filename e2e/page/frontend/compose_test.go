@@ -28,11 +28,12 @@ func composePane(t *testing.T, v *page.View, say []string) (*page.Tab, string, s
 }
 
 // TestComposeSize: on the tablet the handle drags the message box taller and the box keeps that height, clamped to 60% of the pane; on
-// the phone there is no handle and the box sizes by its content. At both widths the box's buttons fit inside it.
+// the phone there is no handle, an empty unfocused box collapses to a 1-line bar, focusing expands it, blurring while empty collapses it
+// again, blurring with a draft keeps the draft visible until cleared, and a send collapses it. At both widths the box's buttons fit inside it.
 func TestComposeSize(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
-		tab, pane, _ := composePane(t, v, nil)
-		ta, grip := pane+" .compose textarea", pane+" .boxgrip"
+		tab, pane, id := composePane(t, v, nil)
+		ta, grip, crow := pane+" .compose textarea", pane+" .boxgrip", pane+" .compose > .crow"
 		height := func(sel string) int {
 			var h int
 			tab.Eval(t, `Math.round(document.querySelector(`+"`"+sel+"`"+`).getBoundingClientRect().height)`, &h)
@@ -54,14 +55,70 @@ func TestComposeSize(t *testing.T) {
 			if shown != "none" {
 				t.Errorf("the phone shows the resize handle (display %q)", shown)
 			}
+			var ph string
+			tab.Eval(t, `document.querySelector(`+"`"+ta+"`"+`).placeholder`, &ph)
+			wantPh := "Message " + id[strings.LastIndex(id, "/")+1:]
+			if ph != wantPh {
+				t.Errorf("collapsed placeholder = %q, want %q", ph, wantPh)
+			}
+			if hc := height(ta); hc < 34 || hc > 42 {
+				t.Fatalf("empty unfocused phone composer height %d, want 34..42", hc)
+			}
+			if hcrow := height(crow); hcrow != 0 {
+				t.Errorf("collapsed phone composer .crow height %d, want 0", hcrow)
+			}
+			var hSync int
+			tab.Eval(t, `(() => { const t = document.querySelector(`+"`"+ta+"`"+`); t.focus(); return Math.round(t.getBoundingClientRect().height); })()`, &hSync)
+			if hSync >= 85 {
+				t.Errorf("phone composer jumped synchronously to %d px on focus instead of animating", hSync)
+			}
+			tab.Wait(t, `(s) => Math.round(document.querySelector(s).getBoundingClientRect().height) >= 85`, ta)
+			tab.Wait(t, `(s) => { const r = document.querySelector(s).getBoundingClientRect(); return Math.round(r.height) >= 85 && Math.round(r.width) >= 50; }`, crow)
+			fits()
 			var bad []string
-			tab.Eval(t, `(() => { const q = s => document.querySelector(`+"`"+pane+" `+s"+`), r = e => e.getBoundingClientRect(), t = q("textarea"), c = q(".crow"), bs = [...c.querySelectorAll("button")].map(r).filter(x => x.width), bad = []; t.focus(); const o = getComputedStyle(t); if (bs.some((x, i) => x.left != bs[0].left || (i && x.top < bs[i - 1].bottom))) bad.push("buttons not stacked in one column"); if (Math.abs(r(t).top - r(c).top) > 1 || Math.abs(r(t).bottom - r(c).bottom) > 1) bad.push("box and stack differ in height"); if (parseFloat(o.outlineOffset) + parseFloat(o.outlineWidth) > 0) bad.push("focus ring outside the box"); return bad; })()`, &bad)
+			tab.Eval(t, `(() => { const q = s => document.querySelector(`+"`"+pane+" `+s"+`), r = e => e.getBoundingClientRect(), t = q("textarea"), c = q(".crow"), bs = [...c.querySelectorAll("button")].map(r).filter(x => x.width), bad = []; const o = getComputedStyle(t); if (bs.length < 2) bad.push("buttons hidden"); if (bs.some((x, i) => x.left != bs[0].left || (i && x.top < bs[i - 1].bottom))) bad.push("buttons not stacked in one column"); if (Math.abs(r(t).top - r(c).top) > 1 || Math.abs(r(t).bottom - r(c).bottom) > 1) bad.push("box and stack differ in height"); if (parseFloat(o.outlineOffset) + parseFloat(o.outlineWidth) > 0) bad.push("focus ring outside the box"); return bad; })()`, &bad)
 			if len(bad) > 0 {
 				t.Errorf("phone compose row: %v", bad)
 			}
+			tab.Eval(t, `(document.querySelector(`+"`"+ta+"`"+`).blur(), true)`, new(bool))
+			tab.Wait(t, `(s) => Math.round(document.querySelector(s).getBoundingClientRect().height) <= 42`, ta)
+			if hb := height(ta); hb < 34 || hb > 42 {
+				t.Errorf("blurred empty phone composer height %d, want 34..42", hb)
+			}
+			tab.Wait(t, `(s) => Math.round(document.querySelector(s).getBoundingClientRect().height) === 0`, crow)
+			tab.Fill(t, ta, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8")
+			tab.Wait(t, `(s) => Math.round(document.querySelector(s).getBoundingClientRect().height) >= 110`, ta)
+			if hg := height(ta); hg > 122 {
+				t.Errorf("long-input phone composer height %d past 120 px cap", hg)
+			}
+			tab.Fill(t, ta, "unsent draft")
+			tab.Eval(t, `(document.querySelector(`+"`"+ta+"`"+`).blur(), true)`, new(bool))
+			tab.Wait(t, `(s) => document.activeElement !== document.querySelector(s)`, ta)
+			tab.Wait(t, `(s) => Math.round(document.querySelector(s).getBoundingClientRect().height) >= 85`, ta)
+			tab.Wait(t, `(s) => Math.round(document.querySelector(s).getBoundingClientRect().height) >= 85`, crow)
+			var val string
+			tab.Eval(t, `document.querySelector(`+"`"+ta+"`"+`).value`, &val)
+			if val != "unsent draft" || height(ta) < 85 || height(crow) < 85 {
+				t.Fatalf("blurred draft composer: value=%q height=%d crow=%d, want %q visible and expanded", val, height(ta), height(crow), "unsent draft")
+			}
+			tab.Fill(t, ta, "")
+			tab.Eval(t, `(document.querySelector(`+"`"+ta+"`"+`).blur(), true)`, new(bool))
+			tab.Wait(t, `(s) => Math.round(document.querySelector(s).getBoundingClientRect().height) <= 42`, ta)
+			if hc := height(ta); hc < 34 || hc > 42 {
+				t.Errorf("cleared blurred phone composer height %d, want 34..42", hc)
+			}
+			tab.Fill(t, ta, "collapse on send")
+			tab.Press(t, ta, "Enter")
+			tab.Wait(t, `(s) => { const e = document.querySelector(s); return document.activeElement !== e && e.value === "" && Math.round(e.getBoundingClientRect().height) <= 42; }`, ta)
 			return
 		}
 		h0 := height(ta)
+		if h0 < 70 {
+			t.Fatalf("tablet unfocused empty composer height %d, want >= 70", h0)
+		}
+		if hcrow := height(crow); hcrow < 70 {
+			t.Fatalf("tablet unfocused empty composer .crow height %d, want >= 70", hcrow)
+		}
 		tab.DragStart(t, grip)
 		tab.DragMove(t, 0, -120)
 		tab.DragEnd(t)

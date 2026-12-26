@@ -14,13 +14,13 @@ import (
 	"barelyworkingcode/operator/e2e/fx"
 )
 
-// stubHost starts a node on a docker stand-in and writes a container host row with the given mounts into its hosts.json.
+// stubHost starts a node and writes a container host row with the given mounts into its hosts.json.
 func stubHost(t *testing.T, f *fx.Fixture, mounts []any) (*fx.Node, string) {
 	t.Helper()
-	n := f.StartNode(t, "op4", fx.NoJoin(), fx.DockerStub(t))
+	n := f.StartNode(t, "op4", fx.NoJoin())
 	name := fx.Name(t, "h")
 	row := map[string]any{"name": name, "kind": "container", "container": map[string]any{
-		"template": "worker", "image": "stand-in", "lifetime": "persistent", "runtime": "docker", "mounts": mounts,
+		"template": "worker", "template_revision": "1", "image": "driver:docker", "lifetime": "persistent", "runtime": "driver:docker", "mounts": mounts,
 	}}
 	b, _ := json.Marshal(map[string]any{"hosts": []any{row}})
 	if err := os.WriteFile(filepath.Join(n.Home, ".op", "hosts.json"), b, 0o600); err != nil {

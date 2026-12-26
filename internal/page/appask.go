@@ -30,7 +30,7 @@ func approveKey(enc string) *ecdsa.PublicKey {
 }
 
 // serveAppAsk answers POST /app/asks/<id>/yes on the tailnet HTTPS listener. A paired app (Op-Device) proves
-// the yes with its approve key's signature over "op-app-ask/1\n<id>"; an admitted tag:op-human device with no
+// the yes with its approve key's signature over "op-app-ask/1\n<id>"; a device tailnetHuman admits with no
 // Op-Device header answers directly. The ask takes one answer and its id is never reused. It reports whether r
 // was the route.
 func (s *Service) serveAppAsk(w http.ResponseWriter, r *http.Request) bool {

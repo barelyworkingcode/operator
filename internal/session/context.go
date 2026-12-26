@@ -26,8 +26,8 @@ func briefOf(c *ContextFill) ContextBrief {
 }
 
 // windowOf is the window of the session's model: the one window the harness gave, else the entry
-// the model names, else the only entry, else 0.
-func windowOf(c adapter.Context, model string) int {
+// the model names, else the only entry, else the adapter's own window for the model, else 0.
+func windowOf(c adapter.Context, model string, a adapter.Adapter) int {
 	if c.Window > 0 {
 		return c.Window
 	}
@@ -38,6 +38,9 @@ func windowOf(c adapter.Context, model string) int {
 		for _, w := range c.Windows {
 			return w
 		}
+	}
+	if mw, ok := a.(adapter.ModelWindower); ok {
+		return mw.ModelWindow(model)
 	}
 	return 0
 }

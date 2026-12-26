@@ -39,6 +39,10 @@ type Options struct {
 	DialNode transport.DialNode
 	NodeName func(stateDir string) (string, bool)
 	PageBase func() string
+	// Pushes lists the iPhones registered for APNs; nil reaches no one.
+	Pushes func() ([]owner.AppPush, error)
+	// Prune removes a registration APNs reports retired, with Apple's reason; nil removes nothing.
+	Prune func(owner.AppPush, string)
 	// Add takes the notifier's scan job; the node's scheduler. Nil runs no scan.
 	Add func(schedule.Job) error
 }
@@ -53,6 +57,8 @@ type StartResult struct {
 type TestResult struct {
 	Kind    string `json:"kind"`
 	Outcome string `json:"outcome"`
+	// APNsDevices is the registrations Apple accepted; set only when the notifier is +apns and the outcome is sent.
+	APNsDevices *int `json:"apns_devices,omitempty"`
 }
 
 // MaxMessage is the longest text, in bytes, that notify.send accepts.
@@ -159,7 +165,7 @@ func (s *Service) configure() (Config, error) {
 	if cerr := telemetry.ConfigError(err, ok, "this node is not the notifier: ~/.op/notify.json does not exist", fixHint, startHint); cerr != nil {
 		return cfg, cerr
 	}
-	n, err := New(cfg, s.opts.Store, s.opts.PageBase)
+	n, err := New(cfg, s.opts.Store, s.opts.PageBase, s.opts.Pushes, s.opts.Prune)
 	if err != nil {
 		var be *BuildError
 		if errors.As(err, &be) {
@@ -181,7 +187,7 @@ func (s *Service) startHandler(ctx context.Context, _ serve.Request) (any, error
 	s.ensureLoop()
 	nodes, also := s.scan(ctx, true)
 	s.log("info", "notify.start", nil)
-	return StartResult{Kind: cfg.Kind, QuietMS: cfg.QuietPeriod().Milliseconds(), Nodes: nodes, AlsoNotifying: also}, nil
+	return StartResult{Kind: s.activeNotifier().Kind(), QuietMS: cfg.QuietPeriod().Milliseconds(), Nodes: nodes, AlsoNotifying: also}, nil
 }
 
 func (s *Service) deliverRPC(ctx context.Context, note Notification, errPrefix string) (any, error) {
@@ -194,11 +200,11 @@ func (s *Service) deliverRPC(ctx context.Context, note Notification, errPrefix s
 	if note.State == StateTest {
 		note.Text = "test from " + note.Node
 	}
-	outcome, err := s.deliver(ctx, n, note, false)
+	outcome, devices, err := s.deliver(ctx, n, note, false)
 	if err != nil {
 		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("%s: %v", errPrefix, err), Hint: "run: op notify log"}
 	}
-	return TestResult{Kind: n.Kind(), Outcome: outcome}, nil
+	return TestResult{Kind: n.Kind(), Outcome: outcome, APNsDevices: devices}, nil
 }
 
 func (s *Service) testHandler(ctx context.Context, _ serve.Request) (any, error) {
@@ -241,7 +247,7 @@ func (s *Service) AskOwner(a owner.Ask) {
 	}
 	note := Notification{Time: time.Now().UTC(), Node: name, Session: a.Session, State: StateMessage, Class: ClassQuestion, Text: text}
 	go func() {
-		if _, err := s.deliver(s.ctx, n, note, false); err != nil {
+		if _, _, err := s.deliver(s.ctx, n, note, false); err != nil {
 			s.log("warn", "notify.ask", err)
 		}
 	}()
@@ -262,7 +268,7 @@ func (s *Service) ReleaseAutoApproved(u owner.ReleaseGrantUse) error {
 	name := s.localName()
 	text := fmt.Sprintf("%s: auto-approved %s (%s, %d/%d of %s)", name, u.Command, short, u.Used, u.MaxReleases, u.GrantID)
 	note := Notification{Time: time.Now().UTC(), Node: name, State: StateMessage, Class: ClassMessage, Text: text}
-	outcome, err := s.deliver(s.ctx, n, note, false)
+	outcome, _, err := s.deliver(s.ctx, n, note, false)
 	if err != nil {
 		s.log("warn", "notify.release_grant", err)
 		return err
@@ -510,7 +516,7 @@ func (s *Service) nodeDown(key string) {
 	s.mu.Unlock()
 	name := s.nameOf(key)
 	note := Notification{Time: time.Now().UTC(), Node: name, State: StateDown, Class: ClassBroken, Text: name + " is down"}
-	_, _ = s.deliver(s.ctx, n, note, true)
+	_, _, _ = s.deliver(s.ctx, n, note, true)
 }
 
 func (s *Service) handle(node string, ev stateEvent) {
@@ -541,7 +547,7 @@ func (s *Service) handle(node string, ev stateEvent) {
 		return
 	}
 	note := Notification{Time: time.Now().UTC(), Node: node, Session: ev.Session, State: state, Reason: ev.Reason, Seq: ev.Seq, Class: class, Text: text}
-	_, _ = s.deliver(s.ctx, n, note, true)
+	_, _, _ = s.deliver(s.ctx, n, note, true)
 }
 
 // allowed re-reads notify.json for its classes list, so an edit takes effect without a restart. An
@@ -562,10 +568,10 @@ func (s *Service) allowed(note Notification) bool {
 // deliver sends one notification and journals the outcome in one line. A notification whose class
 // the classes list leaves out is journalled held and not sent. A quiet-checked notification that
 // repeats inside the quiet period is journalled and not sent.
-func (s *Service) deliver(ctx context.Context, n Notifier, note Notification, checkQuiet bool) (string, error) {
+func (s *Service) deliver(ctx context.Context, n Notifier, note Notification, checkQuiet bool) (string, *int, error) {
 	if !s.allowed(note) {
 		s.write(Entry{Notification: note, Kind: n.Kind(), Outcome: OutcomeHeld})
-		return OutcomeHeld, nil
+		return OutcomeHeld, nil, nil
 	}
 	key := quietKey{note.Node, note.Session, note.State}
 	if checkQuiet {
@@ -575,24 +581,34 @@ func (s *Service) deliver(ctx context.Context, n Notifier, note Notification, ch
 		s.mu.Unlock()
 		if ok && time.Since(last) < quiet {
 			s.write(Entry{Notification: note, Kind: n.Kind(), Outcome: OutcomeQuiet})
-			return OutcomeQuiet, nil
+			return OutcomeQuiet, nil, nil
 		}
 	}
 	sctx, cancel := context.WithTimeout(ctx, sendTimeout)
-	err := n.Send(sctx, note)
+	var err error
+	var devices *int
+	if c, ok := n.(interface {
+		SendCount(context.Context, Notification) (int, error)
+	}); ok {
+		var count int
+		count, err = c.SendCount(sctx, note)
+		devices = &count
+	} else {
+		err = n.Send(sctx, note)
+	}
 	cancel()
 	if err != nil {
 		s.log("error", "notify.send", err)
 		s.write(Entry{Notification: note, Kind: n.Kind(), Outcome: OutcomeFailed, Error: err.Error()})
-		return OutcomeFailed, err
+		return OutcomeFailed, nil, err
 	}
 	if checkQuiet {
 		s.mu.Lock()
 		s.lastSent[key] = time.Now()
 		s.mu.Unlock()
 	}
-	s.write(Entry{Notification: note, Kind: n.Kind(), Outcome: OutcomeSent})
-	return OutcomeSent, nil
+	s.write(Entry{Notification: note, Kind: n.Kind(), Outcome: OutcomeSent, APNsDevices: devices})
+	return OutcomeSent, devices, nil
 }
 
 func (s *Service) write(e Entry) {

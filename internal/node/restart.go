@@ -57,7 +57,7 @@ func (u *upgrader) restart(_ context.Context, req serve.Request, b *serve.Bytes)
 		}
 	}
 	if isContainerMain() {
-		return nil, upgradeFailed("rebuild its image: op template build <template>",
+		return nil, upgradeFailed("recreate it with a current image: op container rm <host>, then op container add container <host> --image <ref>",
 			"this node is the main process of a container and cannot restart itself")
 	}
 	if u.self == "" {

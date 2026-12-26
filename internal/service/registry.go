@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"path/filepath"
+	"slices"
 
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/serve"
@@ -40,6 +42,14 @@ func (r *Registry) roles() []string {
 }
 
 func (r *Registry) list(_ context.Context, req serve.Request) (any, error) {
+	worker := req.Caller.Role == protocol.RoleWorker
+	var services []string
+	if worker {
+		var err error
+		if _, services, err = granted(filepath.Dir(r.store.Path()), req.Caller); err != nil {
+			return nil, err
+		}
+	}
 	entries, err := r.store.Load()
 	if err != nil {
 		telemetry.LogOp(r.log, "error", "service.list", err)
@@ -47,6 +57,9 @@ func (r *Registry) list(_ context.Context, req serve.Request) (any, error) {
 	}
 	out := ListResult{Services: []Descriptor{}}
 	for _, e := range entries {
+		if worker && !slices.Contains(services, e.Interface) {
+			continue
+		}
 		out.Services = append(out.Services, e.Public())
 	}
 	return out, nil

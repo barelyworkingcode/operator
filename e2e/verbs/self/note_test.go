@@ -6,6 +6,7 @@ package self
 
 import (
 	"testing"
+	"time"
 
 	"barelyworkingcode/operator/e2e/fx"
 )
@@ -15,7 +16,9 @@ type psRow struct {
 	Title   string `json:"title"`
 	Note    string `json:"note"`
 	Waiting *struct {
-		What string `json:"what"`
+		Until time.Time `json:"until"`
+		What  string    `json:"what"`
+		Since time.Time `json:"since"`
 	} `json:"waiting"`
 }
 

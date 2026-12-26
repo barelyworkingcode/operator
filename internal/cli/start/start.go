@@ -1,7 +1,6 @@
 package start
 
 import (
-	"cmp"
 	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/cli/attach"
 	"barelyworkingcode/operator/internal/cli/base"
@@ -11,6 +10,7 @@ import (
 	"barelyworkingcode/operator/internal/cli/sessions"
 	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/client"
+	"cmp"
 
 	"context"
 	"errors"
@@ -50,7 +50,7 @@ func Verb(deps base.Deps) base.Verb {
 	return base.Verb{
 		Name:    "start",
 		Summary: "start a session on a host",
-		Usage:   `op start chief [--json] | op start <host> <tool> (--dir <dir> | --project <name>) [--name <name>] [--stall <duration>] [--idle <duration>] [--role <role>] [--agent <name>] [--config <name>] [--model <name>] [--effort <level>] [--topic <id>] [--terminal] [--attach [--timeout <duration>]] [<message>] [--json]`,
+		Usage:   `op start chief [--json] | op start <host> <tool> (--dir <dir> | --project <name>) [--name <name>] [--stall <duration>] [--idle <duration>] [--role <role>] [--agent <name>] [--config <name>] [--model <name>] [--effort <level>] [--topic <id>] [--refresh] [--terminal] [--attach [--timeout <duration>]] [<message>] [--json]`,
 		Args: []base.Arg{
 			{Name: "host", Summary: "a host name from op node ls", Required: true},
 			{Name: "tool", Summary: "claude, codex, pi, agy or a tool recorded with op tool add; required with a host"},
@@ -61,11 +61,12 @@ func Verb(deps base.Deps) base.Verb {
 			{Name: "--dir", Value: "dir", Summary: "the folder the tool works in"},
 			{Name: "--project", Value: "name", Summary: "start in this project's folder on the host and use its worker setting; --dir may then be left out"},
 			{Name: "--name", Value: "name", Summary: "the session name, at most 24 characters; default <tool>-<n>, or <role>-<word>-<word> on a node that joined a mesh"},
-			{Name: "--stall", Value: "duration", Summary: "report the session as stalled after this long without output, such as 40m or 2400 (seconds); default 15m with a tool call running, 5m without"},
+			{Name: "--stall", Value: "duration", Summary: "report the session as stalled after this long without output, such as 40m or 2400 (seconds); default 15m with a tool call running, 5m without, 3m for the root chief"},
 			{Name: "--idle", Value: "duration", Summary: "tell the chief the session sits idle after this long, such as 20m or 1200 (seconds); default the idle_notice setting, 30m"},
 			{Name: "--model", Value: "name", Summary: "run the session on this model, such as claude-haiku-5-5; default the tool's own"},
 			{Name: "--effort", Value: "level", Summary: "run the session at this effort, such as high (claude, codex and agy); default the tool's own"},
 			{Name: "--topic", Value: "id", Summary: "move the new session to that topic; only the operator or a chief may; id, P#N or last 6 hex"},
+			{Name: "--refresh", Summary: "destroy an idle pinned worker container or VM and provision a fresh one"},
 			{Name: "--agent", Value: "name", Summary: "give the session the instructions of this named agent with the brief; see op agent ls"},
 			{Name: "--role", Value: "role", Summary: "chief for a session that may control other sessions, or worker; default worker"},
 			{Name: "--terminal", Summary: "start the tool directly in its terminal UI and open the page in Terminal view; takes no first message"},
@@ -250,6 +251,9 @@ func startPeerWorker(deps base.Deps, c base.Call, plan StartPlan) (SessionStarte
 	var topicID string
 	node := plan.host
 	res, err := projectcli.StartPeerWorker(deps, node, c.Trace, p, projects.Projects, params, func(res session.StartResult) error {
+		if res.MCP != nil {
+			fmt.Fprint(os.Stderr, res.MCP.Line())
+		}
 		plan.host = res.Host
 		var err error
 		// The topic lists the worker under the node that holds its container, which topic.reap and topic.stop dial.
@@ -489,10 +493,11 @@ func prepareStart(deps base.Deps, c base.Call, imageTool, dirFromPeer bool, peer
 			return StartPlan{}, err
 		}
 	}
+	_, refresh := c.Flags["--refresh"]
 	return StartPlan{
 		host: host, effort: effort, record: rec, projectName: projectName, projectSetsMode: projectSetsMode,
 		params: session.StartParams{
-			Name: name, Dir: abs, Git: peerGit, Message: message, Secrets: secrets, StallMS: stallMS, IdleMS: idleMS, Role: role, Model: model, Agent: snap, Topic: topicID, Terminal: terminal,
+			Name: name, Dir: abs, Git: peerGit, Message: message, Secrets: secrets, StallMS: stallMS, IdleMS: idleMS, Role: role, Model: model, Agent: snap, Topic: topicID, Terminal: terminal, Refresh: refresh,
 			Tool: session.ToolSpec{Name: rec.Name, Path: rec.Path, Adapter: rec.Adapter, Args: rec.Args, Config: configName},
 		},
 		topic: topicID,
@@ -830,7 +835,11 @@ func bindRemoteTopic(deps base.Deps, trace string, plan StartPlan, bindHost, nam
 	if plan.host == hosts.Local || plan.params.Role == session.SessionRoleChief {
 		return "", nil
 	}
-	return link.JoinAndBind(deps, trace, bindHost, plan.params.Topic, name, target, plan.params.Tool.Name, brief != "", bind, hostenv.HostReadyTimeout)
+	agent := ""
+	if s := plan.params.Agent; s != nil {
+		agent = s.Name
+	}
+	return link.JoinAndBind(deps, trace, bindHost, plan.params.Topic, name, target, plan.params.Tool.Name, agent, brief != "", bind, hostenv.HostReadyTimeout)
 }
 
 // sessionDir: a path in another host cannot be resolved here, so it must already be absolute.
@@ -922,7 +931,7 @@ func recordedTool(deps base.Deps, host, tool string) (hosts.Tool, error) {
 	}
 	hint := "run: op tool add " + addHost + " " + tool + hostenv.AdapterHint(tool)
 	if h.Container != nil {
-		hint = fmt.Sprintf("run: op template add %s %s", h.Container.Template, tool)
+		hint = fmt.Sprintf("add it to the project's environment: op project set <project> --env-tool %s=<version>", tool)
 	}
 	return hosts.Tool{}, &base.Error{
 		Message: fmt.Sprintf("tool %s is not installed on %s", tool, host),

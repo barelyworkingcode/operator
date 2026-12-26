@@ -148,6 +148,8 @@ func parseAgyLimits(b []byte, now time.Time) ([]LimitWindow, int64, error) {
 				Label:    agyLimitLabel(bk.ID, g.Name, bk.Window),
 				Used:     used,
 				ResetsAt: resetsAt,
+				Mins:     agyWindowMins[bk.Window],
+				Pool:     g.Name,
 			})
 		}
 	}
@@ -157,16 +159,18 @@ func parseAgyLimits(b []byte, now time.Time) ([]LimitWindow, int64, error) {
 	return wins, now.Unix(), nil
 }
 
+var agyWindowMins = map[string]int{"5h": 300, "weekly": 10080}
+
 func agyLimitLabel(id, group, window string) string {
 	switch id {
 	case "gemini-5h":
 		return "Gemini 5 hr"
 	case "gemini-weekly":
-		return "Gemini weekly"
+		return "Gemini 7 day"
 	case "3p-5h":
 		return "3p 5 hr"
 	case "3p-weekly":
-		return "3p weekly"
+		return "3p 7 day"
 	}
 	if group != "" && window != "" {
 		if window == "5h" {

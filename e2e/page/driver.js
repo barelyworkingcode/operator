@@ -67,7 +67,9 @@ const ops = {
   async wait(c, tab) {
     // expr is a JS function (with arg) or an expression; the wait polls it in the page until it is truthy.
     const f = c.arg === undefined || c.arg === null ? c.expr : new Function("return (" + c.expr + ")")();
-    await tab.page.waitForFunction(f, c.arg, { timeout: c.timeout || 30000 });
+    const opts = { timeout: c.timeout || 30000 };
+    if (c.polling !== undefined) opts.polling = c.polling; // a timer poll, for a predicate that must be re-read without a frame
+    await tab.page.waitForFunction(f, c.arg, opts);
     return {};
   },
   async eval(c, tab) { return { value: await tab.page.evaluate(c.expr) }; },

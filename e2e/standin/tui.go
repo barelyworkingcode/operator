@@ -14,14 +14,13 @@ import (
 // line echoed back, and the new size after a resize. It writes no stream-json.
 // It never returns. SIGHUP and SIGTERM end it by their default action.
 func runInteractive(args []string) {
-	var id string
-	var agyTerminal bool
+	var id, tool string
 	var err error
 	codexTerminal := slices.Contains(args, "--dangerously-bypass-approvals-and-sandbox")
 	if codexTerminal {
 		id, err = codexTerminalID(args)
 	} else {
-		id, agyTerminal, err = parseInteractiveArgs(args)
+		id, tool, err = parseInteractiveArgs(args)
 	}
 	if err == nil && !stdinIsTerminal() {
 		err = fmt.Errorf("stdin is not a terminal")
@@ -32,15 +31,22 @@ func runInteractive(args []string) {
 	}
 	// Like the real tool, a start flag the conversation state refuses prints
 	// the tool's own message and exits 1.
-	if !codexTerminal && !agyTerminal {
+	if tool == "claude" {
 		if err := checkConversation(id, args); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	}
 	fdDigest = readTokenFD()
-	if agyTerminal {
+	switch {
+	case tool == "agy":
 		agyTyped(id)
+	case tool == "pi":
+		piTyped(id)
+	case codexTerminal:
+		codexTyped(id)
+	default:
+		claudeTyped(id)
 	}
 
 	size, _ := stdinSize()
@@ -81,7 +87,6 @@ func runInteractive(args []string) {
 			if codexTerminal {
 				writeRollout(id)
 			}
-			rememberTyped(id, line)
 			write([]byte("typed: " + line + "\n"))
 		}
 	}
@@ -121,8 +126,9 @@ func flood(arg string) {
 }
 
 // parseInteractiveArgs accepts --dangerously-skip-permissions and either Claude's
-// --resume/--session-id or agy's --conversation/--add-dir/--effort flags.
-func parseInteractiveArgs(args []string) (string, bool, error) {
+// --resume/--session-id or agy's --conversation/--effort flags, or pi's --session-id alone.
+// It returns the conversation and the tool: claude, agy or pi.
+func parseInteractiveArgs(args []string) (string, string, error) {
 	id, conv, bypass := "", "", false
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
@@ -130,54 +136,51 @@ func parseInteractiveArgs(args []string) (string, bool, error) {
 			bypass = true
 		case a == "--resume" || a == "--session-id":
 			if i+1 >= len(args) {
-				return "", false, fmt.Errorf("%s needs a value", a)
+				return "", "", fmt.Errorf("%s needs a value", a)
 			}
 			i++
 			id = args[i]
 		case a == "--conversation":
 			if i+1 >= len(args) {
-				return "", false, fmt.Errorf("%s needs a value", a)
+				return "", "", fmt.Errorf("%s needs a value", a)
 			}
 			i++
 			conv = args[i]
-		case a == "--add-dir":
-			if i+1 >= len(args) {
-				return "", false, fmt.Errorf("%s needs a value", a)
-			}
-			i++
-			loadAddDirInstructions(args[i])
 		case a == "--append-system-prompt":
 			if i+1 >= len(args) {
-				return "", false, fmt.Errorf("%s needs a value", a)
+				return "", "", fmt.Errorf("%s needs a value", a)
 			}
 			i++
 			appended, appendedSet = args[i], true
 		case a == "--model":
 			if i+1 >= len(args) {
-				return "", false, fmt.Errorf("%s needs a value", a)
+				return "", "", fmt.Errorf("%s needs a value", a)
 			}
 			i++
 			modelArg = args[i]
 		case a == "--effort":
 			if i+1 >= len(args) {
-				return "", false, fmt.Errorf("%s needs a value", a)
+				return "", "", fmt.Errorf("%s needs a value", a)
 			}
 			i++
 		case strings.HasPrefix(a, "--effort="):
 		default:
-			return "", false, fmt.Errorf("unknown flag %q", a)
+			return "", "", fmt.Errorf("unknown flag %q", a)
 		}
 	}
+	if !bypass && id != "" && !slices.Contains(args, "--resume") {
+		return id, "pi", nil // pi runs its terminal with --session-id and no permission flag
+	}
 	if !bypass {
-		return "", false, fmt.Errorf("needs --dangerously-skip-permissions and --resume <id> or --session-id <id>")
+		return "", "", fmt.Errorf("needs --dangerously-skip-permissions and --resume <id> or --session-id <id>")
 	}
 	if id == "" {
 		if conv == "" {
-			conv = "agy-new"
+			conv = newUUID() // as agy, a terminal with no --conversation begins a new one
 		}
-		return conv, true, nil
+		return conv, "agy", nil
 	}
-	return id, false, nil
+	return id, "claude", nil
 }
 
 type termSize struct{ cols, rows uint16 }

@@ -8,6 +8,8 @@ import (
 
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/hostenv"
+	"barelyworkingcode/operator/internal/cli/hostjoin"
+	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/serve"
@@ -24,6 +26,9 @@ type runParams struct {
 	Verb    string `json:"verb"`
 	Name    string `json:"name"`
 	Destroy bool   `json:"destroy"`
+	// Worker, rm only: act only on a row with container.worker set.
+	Worker     bool   `json:"worker,omitempty"`
+	TailnetKey string `json:"tailnet_key,omitempty"` // up of a worker row only: a single-use join key
 }
 
 // runResult is the answer of container.run; Result is the verb's --json document.
@@ -36,16 +41,14 @@ type runResult struct {
 }
 
 type lsHost struct {
-	Name     string `json:"name"`
-	Template string `json:"template"`
-	Revision string `json:"revision"`
+	Name string `json:"name"`
 }
 
 type lsDocument struct {
 	Hosts []lsHost `json:"hosts"`
 }
 
-// RunService handles the node's container.run method: ls, show, down and rm of its own container rows.
+// RunService handles the node's container.run method: ls, show, up, down and rm of its own container rows.
 type RunService struct{ deps base.Deps }
 
 func NewRunService(deps base.Deps) *RunService { return &RunService{deps: deps} }
@@ -58,18 +61,24 @@ func (s *RunService) handle(ctx context.Context, req serve.Request) (any, error)
 	var p runParams
 	dec := json.NewDecoder(strings.NewReader(string(req.Params)))
 	dec.DisallowUnknownFields()
-	bad := &protocol.Error{Code: protocol.CodeBadParams, Message: `container.run params are {"verb": "ls|show|down|rm", "name": "<host>", "destroy": false}`, Hint: "run: op help container"}
+	bad := &protocol.Error{Code: protocol.CodeBadParams, Message: `container.run params are {"verb": "ls|show|up|down|rm", "name": "<host>", "destroy": false, "worker": false, "tailnet_key": "<key>"}`, Hint: "run: op help container"}
 	if len(req.Params) == 0 || dec.Decode(&p) != nil {
 		return nil, bad
 	}
 	switch p.Verb {
 	case "ls":
-	case "show", "down", "rm":
+	case "show", "up", "down", "rm":
 		if hosts.ValidName(p.Name) != nil {
 			return nil, bad
 		}
 	default:
 		return nil, bad
+	}
+	if p.Worker && p.Verb != "rm" {
+		return nil, bad
+	}
+	if req.Caller.Role == protocol.RoleChief && req.Caller.Lead && !s.leadMay(p, req.Caller.Topic) {
+		return nil, &protocol.Error{Code: protocol.CodeForbidden, Message: "a topic's PM may remove only its own topic's worker containers"}
 	}
 	var out runResult
 	out.State, out.Reason, out.Text, out.Result = s.run(ctx, req.Trace, p)
@@ -84,17 +93,24 @@ func (s *RunService) run(ctx context.Context, trace string, p runParams) (state,
 	} else {
 		var file hosts.File
 		if file, err = hostenv.HostLoad(s.deps); err == nil {
-			if h, ok := file.Find(p.Name); !ok || h.Kind != hosts.KindContainer {
+			h, ok := file.Find(p.Name)
+			if !ok || h.Kind != hosts.KindContainer {
 				return runNotFound, "no container host " + p.Name, "", nil
+			}
+			if p.Worker && !h.Container.Worker {
+				return runSkipped, "not a worker container", "", nil
 			}
 			c := base.Call{Args: []string{p.Name}, Flags: map[string]string{}, JSON: true, Trace: trace}
 			handler := map[string]func(base.Deps) func(base.Call) (base.Result, error){
-				"show": hostShowHandler, "down": hostDown, "rm": func(d base.Deps) func(base.Call) (base.Result, error) { return hostRmWith(d, false) },
+				"show": hostShowHandler, "up": hostUp, "down": hostDown, "rm": func(d base.Deps) func(base.Call) (base.Result, error) { return hostRmWith(d, false) },
 			}[p.Verb]
 			if p.Destroy && p.Verb == "rm" {
 				c.Flags["--destroy"], c.Flags["--yes"] = "", ""
 			}
 			res, err = handler(s.deps)(c)
+			if err == nil && p.Verb == "up" && p.TailnetKey != "" && h.Container.Worker {
+				err = joinWorker(ctx, s.deps, h, p.TailnetKey, trace)
+			}
 		}
 	}
 	if err != nil {
@@ -114,6 +130,18 @@ func (s *RunService) run(ctx context.Context, trace string, p runParams) (state,
 	return runOK, "", res.Text, doc
 }
 
+// joinWorker joins a started worker's node to the tailnet: an ephemeral node drops its identity when it stops.
+func joinWorker(ctx context.Context, deps base.Deps, h hosts.Host, key, trace string) error {
+	conn, release, err := hostenv.HostConnect(ctx, deps, h, trace)
+	if err != nil {
+		return err
+	}
+	defer release()
+	defer conn.Close()
+	_, err = hostjoin.JoinNode(ctx, deps, h.Name, hostjoin.JoinWant{Name: h.Name, Tag: vault.WorkerTag, Ephemeral: true, Key: key, Trace: trace, Retry: "op container down " + h.Name + ", then op resume again"}, conn)
+	return err
+}
+
 // ls lists this node's container rows.
 func (s *RunService) ls() (base.Result, error) {
 	file, err := hostenv.HostLoad(s.deps)
@@ -123,8 +151,25 @@ func (s *RunService) ls() (base.Result, error) {
 	doc := lsDocument{Hosts: []lsHost{}}
 	for _, h := range file.Hosts {
 		if h.Kind == hosts.KindContainer {
-			doc.Hosts = append(doc.Hosts, lsHost{h.Name, h.Container.Template, h.Container.TemplateRevision})
+			doc.Hosts = append(doc.Hosts, lsHost{h.Name})
 		}
 	}
 	return base.Result{Data: doc}, nil
+}
+
+// leadMay is true when a topic's PM may make this call: rm --destroy of a worker row of its own topic, or a name this
+// node holds no container row of (not_found).
+func (s *RunService) leadMay(p runParams, topic string) bool {
+	if p.Verb != "rm" || !p.Destroy || !p.Worker {
+		return false
+	}
+	file, err := hostenv.HostLoad(s.deps)
+	if err != nil {
+		return false
+	}
+	h, ok := file.Find(p.Name)
+	if !ok || h.Kind != hosts.KindContainer {
+		return true
+	}
+	return h.Container.Worker && h.Container.Topic != "" && h.Container.Topic == topic
 }

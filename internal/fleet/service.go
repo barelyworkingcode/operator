@@ -13,12 +13,12 @@ import (
 
 	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/client"
+	"barelyworkingcode/operator/internal/driver"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/secret"
 	"barelyworkingcode/operator/internal/serve"
 	"barelyworkingcode/operator/internal/telemetry"
-	"barelyworkingcode/operator/internal/template"
 	"barelyworkingcode/operator/internal/zero"
 )
 
@@ -47,9 +47,6 @@ type Options struct {
 	Find func(ctx context.Context, held string) (string, error)
 	// Facts is what this node reports about itself in each pull; nil sends none.
 	Facts func(ctx context.Context) protocol.NodeFacts
-	// Rebuild rebuilds the images of the templates whose recipe changed that this node uses; it keeps fleet free of
-	// the container runtime. Its failures are its own to log: a pull that changed the copy has succeeded.
-	Rebuild func(ctx context.Context, changed []template.Template)
 	// Wake asks the scheduler for a sync round now; config.sync calls it.
 	Wake func()
 	// Peers names the online peers a nudge goes to.
@@ -82,7 +79,6 @@ type Service struct {
 	// The first release check since start: a node that finds a build to install takes no work until the swap starts.
 	startVer string // the version the first check found; empty when none
 	checked  bool   // the first check has ended
-	rebuilt  bool   // post-start template rebuild check has been triggered
 }
 
 func New(o Options) *Service {
@@ -274,7 +270,6 @@ func (s *Service) syncOnce(ctx context.Context) (string, error) {
 	if err := s.checkRelease(ctx, zc); err != nil {
 		return "", errors.Join(zerr, err)
 	}
-	s.maybeRebuild(updated, true)
 	detail := map[bool]string{true: "updated", false: "unchanged"}[updated]
 	if len(migrated) > 0 {
 		detail += " (migrated: " + strings.Join(migrated, ", ") + ")"
@@ -283,31 +278,6 @@ func (s *Service) syncOnce(ctx context.Context) (string, error) {
 		detail += "; " + znote
 	}
 	return detail, zerr
-}
-
-func (s *Service) maybeRebuild(changed, fromBundle bool) {
-	if s.o.Rebuild == nil || (s.o.Upgrade != nil && s.o.Upgrade.Waiting() != "") {
-		return
-	}
-	s.mu.Lock()
-	first := !s.rebuilt
-	s.rebuilt = true
-	s.mu.Unlock()
-	if !first && !changed {
-		return
-	}
-	var ts []template.Template
-	if fromBundle {
-		ts = templatesOf(chiefpin.Held())
-	} else {
-		names, _ := template.List(s.o.StateDir)
-		for _, n := range names {
-			if t, err := template.Load(s.o.StateDir, n); err == nil {
-				ts = append(ts, t)
-			}
-		}
-	}
-	go s.o.Rebuild(context.Background(), ts)
 }
 
 func (s *Service) callChief(ctx context.Context, chief string, params pullParams, out any) (int, error) {
@@ -421,6 +391,9 @@ func (s *Service) pullOnce(ctx context.Context, chief string) (bool, error) {
 	for _, n := range dropped {
 		s.log("warn", "config.apply", "dropped", fmt.Sprintf("tool %s from the chief node is not installed on this node and was dropped", n))
 	}
+	if err := driver.Materialize(s.o.StateDir, b.Drivers); err != nil {
+		return false, fmt.Errorf("materialize drivers: %w", err)
+	}
 	saved := b
 	saved.Tools = raw
 	s.mu.Lock()
@@ -491,14 +464,6 @@ func (s *Service) log(level, op, status, msg string) {
 type pullParams struct {
 	Rev   string              `json:"rev"`
 	Facts *protocol.NodeFacts `json:"facts,omitempty"`
-}
-
-func templatesOf(b *chiefpin.Bundle) []template.Template {
-	var all []template.Template
-	if len(b.Templates) > 0 && string(b.Templates) != "null" {
-		_ = json.Unmarshal(b.Templates, &all)
-	}
-	return all
 }
 
 func (s *Service) closeConnLocked() {

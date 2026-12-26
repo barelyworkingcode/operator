@@ -4,6 +4,7 @@
 package pane
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -54,6 +55,9 @@ func TestAnswerQuestion(t *testing.T) {
 			tab, pane := v.OpenPane(t, op1, name)
 			tab.WaitSel(t, pane+` .qbar .qcount[data-count="2"]`)
 			tab.WaitSel(t, item(pane, q1)+".open")
+			// the question bar is a card directly above the message box: after the log, before the composer
+			tab.Wait(t, `(p) => { const q = document.querySelector(p + " .qbar"), l = document.querySelector(p + " .log"), c = document.querySelector(p + " form.compose");
+				return !!(q && l && c && (l.compareDocumentPosition(q) & 4) && (q.compareDocumentPosition(c) & 4)); }`, pane)
 			if n := tab.Count(t, item(pane, q2)+".open"); n != 0 {
 				t.Fatalf("the newer question is open by default")
 			}
@@ -94,7 +98,8 @@ func TestAnswerQuestion(t *testing.T) {
 	}
 }
 
-// TestStopResume: End session in the pane stops the session (ps says exited); the Resume button brings it back live with the same session.
+// TestStopResume: End session in the pane stops the session (ps says exited); the ended pane shows no Resume button and its box reads
+// "Reply to continue...", and a message sent there resumes it and arrives once.
 func TestStopResume(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		op1 := fx.Load(t).Node(0)
@@ -105,12 +110,22 @@ func TestStopResume(t *testing.T) {
 		tab.Tap(t, menuRow(t, tab, pane, "end"))
 		op1.WaitState(t, name, "exited")
 
-		resume := pane + ` [data-act="resume"]`
-		tab.WaitSel(t, resume)
-		tab.Tap(t, resume)
+		// the ended pane has no Resume button; a message typed in its box resumes it and arrives once
+		box := pane + ` textarea[name="message"]`
+		tab.WaitSel(t, box+`:not([disabled])[placeholder="Reply to continue..."]`)
+		if n := tab.Count(t, pane+` [data-act="resume"]`); n != 0 {
+			t.Fatalf("ended pane has %d Resume buttons, want none", n)
+		}
+		text := "after-end-" + strings.ReplaceAll(name, "/", "-")
+		tab.Fill(t, box, text)
+		tab.Tap(t, pane+` form.compose button[type="submit"]`)
+		tab.Wait(t, `(a) => [...document.querySelectorAll(a.p+" .msg.op:not(.pending)")].some(x=>x.textContent.includes(a.t))`,
+			map[string]string{"p": pane, "t": text})
 		op1.WaitState(t, name, "idle")
-		tab.WaitSel(t, pane+` .mark[data-state="idle"]`)
-		tab.Wait(t, "(s) => !document.querySelector(s)", resume)
+		tab.WaitSel(t, box+`[placeholder="Message `+name[strings.LastIndex(name, "/")+1:]+`"]`)
+		if got := peekCount(t, op1, name, text); got != 1 {
+			t.Fatalf("peek holds the line %d times, want once", got)
+		}
 		tab.Close()
 
 		tool := fx.Name(t, "agy")

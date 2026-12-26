@@ -14,6 +14,8 @@ import (
 	"barelyworkingcode/operator/e2e/fx"
 )
 
+var imageEnv string
+
 var (
 	root   = fx.Root()
 	standi = fx.Bin("claude")
@@ -45,6 +47,7 @@ func opAtStdin(home, cred, stdin string, args ...string) (string, error) {
 		c.Stdin = strings.NewReader(stdin)
 	}
 	c.Env = append(os.Environ(), "HOME="+home, "OP_CREDENTIAL="+cred, "OP_SESSION=", "OP_USAGE_POLL=off")
+	c.Env = append(c.Env, imageEnv)
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
 	err := c.Run()
@@ -67,6 +70,10 @@ func up(args []string) error {
 		return fmt.Errorf("--net %s: loop or tailscale", *net)
 	}
 	total := time.Now()
+	var err error
+	if imageEnv, err = fx.DriverImageEnv(); err != nil {
+		return err
+	}
 	peerWait := 10 * time.Second
 	if *net == "tailscale" {
 		peerWait = 90 * time.Second
@@ -92,7 +99,10 @@ func up(args []string) error {
 		if err := os.MkdirAll(stateDir, 0o700); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(stateDir, "hosts.json"), []byte(`{"hosts":[{"name":"local","kind":"local","isolation":{"minimum":"host","offers":{"container":"docker"}}}]}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(stateDir, "hosts.json"), []byte(`{"hosts":[{"name":"local","kind":"local","isolation":{"minimum":"host","offers":{"container":"driver:docker"}}}]}`), 0o600); err != nil {
+			return err
+		}
+		if err := fx.InstallDriverScript(stateDir, "docker"); err != nil {
 			return err
 		}
 		upArgs := []string{"node", "up"}
@@ -150,16 +160,6 @@ func up(args []string) error {
 	if _, err := opAt(op1.Home, cred, "chief", "set", "--tool", "claude", "--dir", chiefDir); err != nil {
 		return err
 	}
-	if os.Getenv("OP_RUNTIME") != "" {
-		start := time.Now()
-		name := "optest-" + *run + "-t"
-		for _, a := range [][]string{{"template", "create", name}, {"template", "build", name}} {
-			if _, err := opAt(op1.Home, cred, a...); err != nil {
-				return err
-			}
-		}
-		step("template", start)
-	}
 	if _, err := opAt(op1.Home, cred, "start", "chief"); err != nil {
 		return err
 	}
@@ -182,9 +182,9 @@ func up(args []string) error {
 	}
 	step("peers online", t)
 	// A pinned node learns its isolation record from its row on the chief, so the chief records every peer's row: the
-	// minimum host and docker for container, which every test node had before the record moved to the chief.
+	// minimum host and driver:docker for container, which every test node had before the record moved to the chief.
 	for _, nd := range d.Nodes[1:] {
-		for _, args := range [][]string{{"node", "add", nd.Name}, {"node", "set", nd.Name, "--isolation", "host", "--offers", "container=docker"}} {
+		for _, args := range [][]string{{"node", "add", nd.Name}, {"node", "set", nd.Name, "--isolation", "host", "--offers", "container=driver:docker"}} {
 			if _, err := opAt(d.Nodes[0].Home, "", args...); err != nil {
 				return fmt.Errorf("chief op %s: %w", strings.Join(args, " "), err)
 			}

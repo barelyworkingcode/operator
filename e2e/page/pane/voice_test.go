@@ -94,6 +94,7 @@ func logLines(t *testing.T, path string) []string {
 
 // TestVoiceMic: with stt/1 offered the mic button shows; a recording sent to the service returns text that lands in the compose box.
 // stt/1 is node-wide, so both views share one registration and the service must see one submit per view.
+// The phone view runs in the iOS app with its rail up and dictates through the rail.
 func TestVoiceMic(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	dir := t.TempDir()
@@ -130,16 +131,37 @@ func TestVoiceMic(t *testing.T) {
 		tab, pane := v.OpenPaneWith(t, op1, name, func(t *testing.T) *page.Tab {
 			tab := v.Open(t)
 			tab.InitScript(t, micScript)
+			if !v.IsTablet() {
+				tab.IOSHost(t)
+			}
 			return tab
 		})
 		mic := pane + " form.compose .micbtn"
 		ta := pane + ` textarea[name="message"]`
 		tab.WaitSel(t, mic)
-		tab.Tap(t, mic)
+		// The phone runs in the iOS app with its rail up: the box hides its mic, the rail's mic dictates by op-host-compose,
+		// and each composer post tells the rail the mic's state and whether the box holds text.
+		tap := func() { tab.Tap(t, mic) }
+		posted := func(want string) {}
+		if !v.IsTablet() {
+			tab.Eval(t, `(document.documentElement.setAttribute("data-rail", ""), true)`, new(bool))
+			tab.Wait(t, `p => getComputedStyle(document.querySelector(p + " form.compose > .crow")).display === "none"`, pane)
+			tap = func() {
+				tab.Eval(t, `(document.dispatchEvent(new CustomEvent("op-host-compose", {detail: "dictate"})), true)`, new(bool))
+			}
+			posted = func(want string) {
+				tab.Wait(t, `w => { const m=(window.__hostPosts || []).filter(m => m.type === "composer").at(-1);
+					return !!m && JSON.stringify([m.visible, m.hasText, m.micAvailable, m.micState]) === w }`, want)
+			}
+		}
+		posted(`[true,false,true,"idle"]`)
+		tap()
 		tab.Wait(t, `(s) => { const b=document.querySelector(s); return b && b.dataset.state==="recording" && Number(b.dataset.frames)>0 }`, mic)
-		tab.Tap(t, mic)
+		posted(`[true,false,true,"recording"]`)
+		tap()
 		tab.Wait(t, `(s) => document.querySelector(s).value.includes("heard-by-fake")`, ta)
 		tab.Wait(t, `(s) => document.querySelector(s).dataset.state==="idle"`, mic)
+		posted(`[true,true,true,"idle"]`)
 	})
 }
 
@@ -184,5 +206,97 @@ func TestVoiceSpeaker(t *testing.T) {
 		if want := "RIFF:" + strconv.Itoa(len(tinyWAV())); head != want {
 			t.Fatalf("audio element source holds %q, want the fake's wav %q", head, want)
 		}
+	})
+}
+
+// TestVoiceHost: under a host that offers voice, the rail's mic dictates through the host (start, live text in the box, stop, cancel)
+// and a reply's speaker reads aloud through the host. The test plays the host: it dispatches the op-host-stt and op-host-tts events.
+func TestVoiceHost(t *testing.T) {
+	op1 := fx.Load(t).Node(0)
+	name := op1.Session(t, fx.Message("speak-this-reply"))
+	op1.MustOp(t, "wait", name, "--timeout", "30s")
+	page.Views(t, func(t *testing.T, v *page.View) {
+		if v.IsTablet() { // The host voice path is the iOS app's, which runs the phone layout.
+			return
+		}
+		tab, pane := v.OpenPaneWith(t, op1, name, func(t *testing.T) *page.Tab {
+			tab := v.Open(t)
+			tab.IOSHost(t, true)
+			return tab
+		})
+		mic, spk := pane+" form.compose .micbtn", pane+" .speakbtn"
+		ta := pane + ` textarea[name="message"]`
+		tab.WaitSel(t, mic)
+		tab.Eval(t, `(document.documentElement.setAttribute("data-rail", ""), true)`, new(bool))
+		fire := func(kind, detail string) {
+			tab.Eval(t, `(document.dispatchEvent(new CustomEvent(`+page.JS(kind)+`, {detail: `+detail+`})), true)`, new(bool))
+		}
+		dictate := func() { fire("op-host-compose", `"dictate"`) }
+		state := func(want string) {
+			tab.Wait(t, `(a) => document.querySelector(a[0]).dataset.state === a[1]`, []any{mic, want})
+		}
+		value := func(want string) {
+			tab.Wait(t, `(a) => document.querySelector(a[0]).value === a[1]`, []any{ta, want})
+		}
+		// commands waits until the voice commands posted so far are exactly want.
+		commands := func(want string) {
+			tab.Wait(t, `w => JSON.stringify((window.__hostPosts || []).filter(m => m.type === "voice").map(m => m.command)) === w`, want)
+		}
+
+		// 1: the mic is offered without a service, and dictate starts the host's dictation.
+		tab.Wait(t, `() => { const m=(window.__hostPosts || []).filter(m => m.type === "composer").at(-1); return !!m && m.micAvailable === true }`, true)
+		box := func(s string) {
+			tab.Eval(t, `(() => { const e = document.querySelector(`+page.JS(ta)+`); e.value = `+page.JS(s)+`; e.setSelectionRange(e.value.length, e.value.length); return true })()`, new(bool))
+		}
+		box("Note: ")
+		dictate()
+		commands(`["sttStart"]`)
+		state("recording")
+
+		// 2: live text replaces its own range as it grows.
+		fire("op-host-stt", `{state: "recording", text: "hello wor"}`)
+		value("Note: hello wor")
+		fire("op-host-stt", `{state: "recording", text: "hello world"}`)
+		value("Note: hello world")
+
+		// 3: stop asks the host to finish; its final text lands and the mic is idle.
+		dictate()
+		commands(`["sttStart","sttStop"]`)
+		state("working")
+		fire("op-host-stt", `{state: "done", text: "Hello world."}`)
+		value("Note: Hello world.")
+		state("idle")
+
+		// 4: tapping while working cancels and removes the live text.
+		box("Note: ")
+		dictate()
+		fire("op-host-stt", `{state: "recording", text: "xyz"}`)
+		value("Note: xyz")
+		dictate()
+		state("working")
+		dictate()
+		commands(`["sttStart","sttStop","sttStart","sttStop","sttCancel"]`)
+		value("Note: ")
+		state("idle")
+
+		// Text not ending in a space gets one before the dictation.
+		box("Note:")
+		dictate()
+		fire("op-host-stt", `{state: "done", text: "ok"}`)
+		value("Note: ok")
+
+		// 5: the speaker reads the reply through the host until the host reports idle.
+		tab.WaitSel(t, spk)
+		tab.Tap(t, spk)
+		tab.Wait(t, `() => (window.__hostPosts || []).some(m => m.type === "voice" && m.command === "ttsSpeak" && m.text === "echo: speak-this-reply")`, true)
+		tab.Wait(t, `s => document.querySelector(s).dataset.state === "playing"`, spk)
+		fire("op-host-tts", `{state: "idle"}`)
+		tab.Wait(t, `s => document.querySelector(s).dataset.state === "idle"`, spk)
+
+		// Leaving the pane while dictating cancels the host's dictation.
+		dictate()
+		tab.Wait(t, `() => (window.__hostPosts || []).filter(m => m.type === "voice").at(-1).command === "sttStart"`, true)
+		tab.Tap(t, `#crumbs .back`)
+		tab.Wait(t, `() => (window.__hostPosts || []).filter(m => m.type === "voice").at(-1).command === "sttCancel"`, true)
 	})
 }

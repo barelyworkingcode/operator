@@ -1,6 +1,7 @@
 package session
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +11,13 @@ import (
 )
 
 const lastLineRunes = 120
+
+var mdLink = regexp.MustCompile(`\[([^\]\n]*)\]\([^)\s]*\)`)
+
+// plainLinks shows each Markdown link [label](url) as its label, so a preview keeps the text.
+func plainLinks(s string) string {
+	return mdLink.ReplaceAllString(s, "$1")
+}
 
 // unknownModelNoteRunes holds the harness's whole refusal of a model, name included.
 const unknownModelNoteRunes = 200
@@ -39,6 +47,14 @@ func (p *proc) FirstOutput() <-chan string {
 
 // handle records one line of harness output and applies what it means for the state.
 func (p *proc) handle(line []byte) {
+	if f, ok := p.a.(adapter.Forker); ok {
+		if out, side := f.Side(line); side {
+			if out != nil {
+				go p.writeSide(out)
+			}
+			return
+		}
+	}
 	p.mu.Lock()
 	drop := p.stopReason != "" && !p.inTurn
 	if !drop {
@@ -108,17 +124,18 @@ func (p *proc) handle(line []byte) {
 	defer p.syncCold()
 	lastLine := func(s *Status) {
 		if len(rec.Lines) > 0 {
-			s.LastLine = cut(rec.Lines[len(rec.Lines)-1], lastLineRunes)
+			s.LastLine = cut(plainLinks(rec.Lines[len(rec.Lines)-1]), lastLineRunes)
 		}
 		if rec.Assistant && len(rec.Lines) > 0 {
 			t := time.Now().UTC()
 			s.LastMessageAt = &t
 		}
 	}
+	queued := rec.Input != "" && p.a.Caps().ReplaysInput && p.takeInput(rec.Input, true)
 	var err error
 	switch {
-	case (rec.Assistant || rec.TurnActive) && !p.inTurn:
-		// A turn began that no receipt began, such as one a finished background tool call started.
+	case (rec.Assistant || rec.TurnActive || queued) && !p.inTurn:
+		// A turn began that no receipt began, such as one a finished background tool call or a queued message started.
 		p.inTurn = true
 		p.endCancel()
 		err = p.rec.Update(Event{Kind: EventState, State: Busy, Reason: "turn_start"}, func(s *Status) {
@@ -134,8 +151,12 @@ func (p *proc) handle(line []byte) {
 	// A slash command settles here, at its result line, and never at an init line: the harness
 	// writes init first for /clear, /model and /compact, and the result follows (PROTOCOL.md, slash).
 	if rec.Kind == adapter.KindTurnEnd {
-		p.rec.setReply(p.turnReply(rec))
+		reply := p.turnReply(rec)
+		p.rec.setReply(reply)
 		p.afterTurn(rec.Usage, rec.Context, rec.Cache, rec.Interrupted)
+		if h := p.rec.turnWatch.Load(); h != nil {
+			h.turnEnd(p.rec, p.rec.Status().Turns, reply)
+		}
 	}
 }
 
@@ -150,18 +171,26 @@ func (p *proc) handle(line []byte) {
 func (p *proc) afterTurn(u adapter.Usage, c adapter.Context, cache adapter.Cache, interrupted bool) {
 	p.finishClear()
 	restReason := p.settleCancel(interrupted, "turn_end")
-	p.turnText = false
+	p.turnText, p.noticeTurn = false, ""
 	empty, err := p.rec.InboxEmpty()
 	if err != nil {
 		p.logError("session.inbox", err)
 		empty = true
 	}
 	turns := p.rec.Status().Turns + 1
+	if !p.a.Caps().ReplaysInput {
+		// A harness that folded messages into one turn leaves the count too high; each later turn end drains it.
+		p.rec.backlog.Store(max(p.rec.backlog.Load()-1, 0) + p.turnJoined)
+		p.turnJoined = 0
+	} else {
+		p.takenOpen = false
+		p.storeBacklog()
+	}
 	if err = p.rec.Update(Event{Kind: EventTurn, Turn: turns, Usage: &u}, func(s *Status) {
 		s.Turns = turns
 		s.OpenCall, s.CancelAt = "", nil
 		if c.Used > 0 {
-			s.Context = &ContextFill{Used: c.Used, Window: cappedWindow(windowOf(c, s.Model), p.rec.Meta().Dir), Model: s.Model}
+			s.Context = &ContextFill{Used: c.Used, Window: cappedWindow(windowOf(c, s.Model, p.a), p.rec.Meta().Dir), Model: s.Model}
 		}
 		if cache.Touched {
 			tier := cache.Tier
@@ -176,6 +205,10 @@ func (p *proc) afterTurn(u adapter.Usage, c adapter.Context, cache adapter.Cache
 	if empty {
 		p.inTurn = false
 		_, err = p.rec.settle(nil, restReason, "", turns, func(s *Status) { s.Turns, s.Unanswered = turns, 0 })
+		if text := p.resend; text != "" && p.stopReason == "" && !p.held && !p.released {
+			p.resend = ""
+			go p.sendAgain(text)
+		}
 	} else if p.a.Caps().SequentialTurns && p.stopReason == "" && !p.held && !p.released {
 		go p.drainNext()
 	}

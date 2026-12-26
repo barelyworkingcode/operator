@@ -5,7 +5,6 @@ import (
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mount"
 	"barelyworkingcode/operator/internal/project"
-	"barelyworkingcode/operator/internal/template"
 )
 
 // Work is where the project folder sits in the container.
@@ -15,16 +14,15 @@ const Work = "/work"
 var NodeCmd = []string{"/usr/local/bin/op", "node", "up", "--foreground", "--end-with-session", "10s"}
 
 // Spec is the host row and the create spec of a project's container. The container gets one mount,
-// the resolved project folder at /work. The template's mounts are dropped, and the spec holds no
-// environment variable but TZ (a zone name), no port and no label but the project name and node id, so a secret has no way in.
-func Spec(p project.Project, dir string, t template.Template, image, rev, nodeID string) (hosts.Host, container.CreateSpec) {
+// the resolved project folder at /work. The spec holds no environment variable but TZ (a zone name), no port and no label but the project name and node id, so a secret has no way in.
+func Spec(p project.Project, dir string, cpus int, memory, image, nodeID string) (hosts.Host, container.CreateSpec) {
 	mode := p.EffectiveMode()
 	m := mount.Mount{Source: dir, Target: Work, Mode: "rw"}
 	return hardenedSpec(
 		p.Host,
 		&hosts.Container{
-			Template: t.Name, TemplateRevision: rev, Image: image, Lifetime: mode,
-			CPUs: t.CPUs, Memory: t.Memory, Mounts: []hosts.Mount{{Mount: m, Origin: hosts.OriginHost}},
+			Image: image, Lifetime: mode,
+			CPUs: cpus, Memory: memory, Mounts: []hosts.Mount{{Mount: m, Origin: hosts.OriginHost}},
 			Project: p.Name,
 		},
 		[]container.Mount{{Source: dir, Target: Work}},
@@ -39,7 +37,7 @@ func hardenedSpec(name string, c *hosts.Container, mounts []container.Mount, lab
 	spec := container.CreateSpec{
 		Name: name, Image: c.Image, CPUs: c.CPUs, Memory: c.Memory, Init: true,
 		Mounts: mounts, Labels: labels, AutoRemove: autoRemove,
-		CapDropAll: true, NoNewPrivs: true, PidsLimit: 1024,
+		CapDropAll: true, NoNewPrivs: true, PidsLimit: 2048,
 		Cmd: append([]string(nil), NodeCmd...), TZ: HostZone(),
 	}
 	c.HostKey, spec.HostKeySum = hosts.NewHostKey()

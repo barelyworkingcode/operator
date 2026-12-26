@@ -17,7 +17,10 @@ import (
 // markerType is the out.jsonl line the node writes before it sends a slash command.
 const markerType = "op_command"
 
-const reasonCommand = "command"
+const (
+	reasonCommand = "command"
+	reasonClear   = "clear"
+)
 
 var ErrNotIdle = errors.New("the session is not idle")
 
@@ -164,6 +167,15 @@ func (m *Manager) slash(ctx context.Context, req serve.Request) (any, error) {
 	if state := rec.Status().State; state != Idle {
 		return nil, notIdle(target, name, state)
 	}
+	if name == "clear" && a.Caps().ClearByRestart {
+		before, err := m.clearByRestart(ctx, p.Name, req.Trace, false)
+		if err != nil {
+			return nil, err
+		}
+		res.Command, res.StateBefore, res.StateAfter = "/clear", before, rec.Status().State
+		m.log(p.Name, "session.slash", "info", fmt.Sprintf("/clear restarted %s", p.Name), req.Trace, nil)
+		return res, nil
+	}
 	receipt, err := c.Command(ctx, text, req.Trace)
 	switch {
 	case errors.Is(err, ErrNotIdle), errors.Is(err, ErrAttached):
@@ -309,4 +321,60 @@ func (p *proc) setEffort(setter func(string), level, trace string, before State)
 	}
 	setter(level)
 	return Receipt{ReceivedAt: time.Now().UTC(), Before: before, After: before}, nil
+}
+
+// clearByRestart is /clear for a harness that refuses it on its input: the node ends the idle harness and
+// starts it again on a new conversation. The name, folder, transcript and instructions stay.
+func (m *Manager) clearByRestart(ctx context.Context, name, trace string, cold bool) (State, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, err := m.entry(name)
+	if err != nil {
+		return "", err
+	}
+	rec := e.rec
+	if state, reason, gone := ended(rec); gone || e.run == nil {
+		return "", notRunning(rec, state, reason)
+	}
+	a, err := adapterOf(rec)
+	if err != nil {
+		return "", err
+	}
+	before := rec.Status().State
+	held, err := e.run.Hold(trace)
+	if err != nil {
+		return "", failed(err)
+	}
+	if !held {
+		return "", notIdle("local/"+name, "clear", rec.Status().State)
+	}
+	if err := e.run.Release(ctx); err != nil {
+		return "", failed(err)
+	}
+	marker, _ := json.Marshal(map[string]string{"type": markerType, "command": "/clear", "at": time.Now().UTC().Format(time.RFC3339Nano)})
+	if err := rec.AppendOut(marker); err != nil {
+		m.log(name, "session.slash", "error", "cannot write the /clear marker of "+name, trace, err)
+	}
+	if err := rec.setConversation(""); err != nil {
+		m.log(name, "session.slash", "error", "cannot forget the conversation of "+name, trace, err)
+	}
+	at := time.Now().UTC()
+	if err := rec.Update(Event{}, func(s *Status) {
+		s.Context, s.Cache = nil, nil
+		if cold {
+			s.ColdClearAt = &at
+		}
+	}); err != nil {
+		m.log(name, "session.slash", "error", "cannot reset the context of "+name, trace, err)
+	}
+	if err := m.restartHeadless(ctx, e, a, false, false); err != nil {
+		return "", err
+	}
+	_, _ = rec.settle(func(s Status) bool { return s.State == Attached }, reasonClear, trace, 0, nil)
+	if cold {
+		m.log(name, "session.cold_restart", "info", fmt.Sprintf("session %s cleared: idle past its prompt cache (restarted)", name), trace, nil)
+	}
+	rested(e.run)
+	m.drainInbox(ctx, rec, e.run, trace)
+	return before, nil
 }

@@ -41,6 +41,8 @@ type Options struct {
 	StateDir string
 	Tool     string  // claude, codex, pi or agy; empty keeps the recorded tool, else claude
 	Config   *string // a configuration of Tool; nil keeps the recorded one, "" clears it
+
+	Assistant *string // the project that backs Voice Mode; nil keeps the recorded one, "" clears it
 }
 
 type Result struct {
@@ -48,6 +50,8 @@ type Result struct {
 	Tool   string `json:"tool"`
 	Config string `json:"config,omitempty"`
 	Note   string `json:"note,omitempty"`
+
+	AssistantProject string `json:"assistant_project,omitempty"`
 }
 
 // DefaultDir is the chief folder when none is given or recorded.
@@ -63,6 +67,10 @@ func Init(o Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	assistant := AssistantProject(o.StateDir)
+	if o.Assistant != nil {
+		assistant = *o.Assistant
+	}
 	var existed bool
 	if fi, err := os.Stat(dir); err == nil {
 		if !fi.IsDir() {
@@ -74,7 +82,7 @@ func Init(o Options) (Result, error) {
 	} else if err := os.MkdirAll(dir, 0o700); err != nil {
 		return Result{}, failed("check the permissions of "+dir, "%v", err)
 	}
-	res := Result{Dir: dir, Tool: tool, Config: config}
+	res := Result{Dir: dir, Tool: tool, Config: config, AssistantProject: assistant}
 	if existed {
 		es, err := os.ReadDir(dir)
 		if err != nil {
@@ -84,7 +92,7 @@ func Init(o Options) (Result, error) {
 			res.Note = "folder already has files; left them alone"
 		}
 	}
-	if err := saveRecord(o.StateDir, dir, tool, config); err != nil {
+	if err := saveRecord(o.StateDir, record{Dir: dir, Tool: tool, Config: config, AssistantProject: assistant}); err != nil {
 		return res, failed("fix the cause and run: op chief set", "%v", err)
 	}
 	return res, nil

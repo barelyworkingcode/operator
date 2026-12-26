@@ -139,8 +139,10 @@ func (m *Manager) resume(ctx context.Context, req serve.Request) (any, error) {
 	if p.ConfigValues != nil && meta.Project != "" {
 		return nil, badParams("config_values cannot accompany a project resume")
 	}
-	configSecrets, err := m.resolveConfigSecrets(req.Caller, meta.Tool, meta.Config, meta.Project, p.ConfigValues, p.ConfigSecrets)
-	if err != nil {
+	var configSecrets []Secret
+	if p.ConfigValues == nil && p.ConfigSecrets == nil && m.containerToolGone(meta.Tool) {
+		configSecrets = e.configSecrets
+	} else if configSecrets, err = m.resolveConfigSecrets(req.Caller, meta.Tool, meta.Config, meta.Project, p.ConfigValues, p.ConfigSecrets); err != nil {
 		return nil, err
 	}
 	err = rec.Update(Event{Kind: EventState, State: Starting, Reason: "resume", Trace: req.Trace}, func(s *Status) {
@@ -218,6 +220,17 @@ func (m *Manager) resume(ctx context.Context, req serve.Request) (any, error) {
 		Name: p.Name, SessionID: meta.SessionID, State: st.State, Reason: st.Reason, Dir: meta.Dir,
 		Title: st.Title, UnansweredIDs: ids, HeldIDs: held,
 	}, nil
+}
+
+// containerToolGone is true on a worker container node for a tool it does not record: the start delivered the
+// configuration and the node keeps its secrets in memory, since a contained start records no tool.
+func (m *Manager) containerToolGone(tool string) bool {
+	if os.Getenv("OP_CONTAINER") != "1" {
+		return false
+	}
+	_, err := m.recordedTool(tool, "")
+	var perr *protocol.Error
+	return errors.As(err, &perr) && perr.Code == protocol.CodeNotFound
 }
 
 // containerProjectGone is true on a worker container node for a project it does not hold: the start delivered the

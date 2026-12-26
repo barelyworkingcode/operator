@@ -1,7 +1,11 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,6 +18,26 @@ func TestPhases(t *testing.T) {
 	}
 	if !isPasskeyPkg("./e2e/page/serial/passkey") || isPasskeyPkg("./e2e/verbs/passkey") {
 		t.Fatal("passkey detection")
+	}
+
+	// the two parts of a page package run each of its tests once
+	t.Chdir("../../..")
+	pane := []job{{pkg: "./e2e/page/pane"}}
+	parts := splitPage([]phase{{0, []string{"pane.test", "-test.v"}}}, pane)
+	if len(parts) != 2 {
+		t.Fatalf("parts %v", parts)
+	}
+	runA := regexp.MustCompile(parts[0].args[len(parts[0].args)-1])
+	skipB := regexp.MustCompile(parts[1].args[len(parts[1].args)-1])
+	names := lastTests("./e2e/page/pane")
+	files, _ := filepath.Glob("e2e/page/pane/*_test.go")
+	for _, f := range files {
+		b, _ := os.ReadFile(f)
+		for _, m := range testFunc.FindAllStringSubmatch(string(b), -1) {
+			if !slices.Contains(names, m[1]) && runA.MatchString(m[1]) == !skipB.MatchString(m[1]) {
+				t.Errorf("%s runs in both parts or neither", m[1])
+			}
+		}
 	}
 }
 
@@ -33,17 +57,15 @@ func TestPageLanes(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		netw   string
-		kvm    bool
 		mem    int64
 		wantK  int
 		reason bool
 	}{
-		{"enough memory", "loop", false, 6 * gib, 2, false},
-		{"tailscale", "tailscale", false, 6 * gib, 2, false},
-		{"kvm", "loop", true, 6 * gib, 1, true},
-		{"low memory", "loop", false, 3 * gib, 1, true},
+		{"enough memory", "loop", 6 * gib, 2, false},
+		{"tailscale", "tailscale", 6 * gib, 2, false},
+		{"low memory", "loop", 3 * gib, 1, true},
 	} {
-		k, reason := pageLanes(2, 3, c.netw, c.kvm, c.mem)
+		k, reason := pageLanes(2, 3, c.netw, c.mem)
 		if k != c.wantK || (reason != "") != c.reason {
 			t.Errorf("%s: k %d reason %q", c.name, k, reason)
 		}
@@ -55,21 +77,25 @@ func TestPlanInPlaceLanes(t *testing.T) {
 	for _, c := range []struct {
 		name            string
 		lanes, ncli, np int
-		kvm, wire       bool
+		wire            bool
+		capVal          int64
 		mem             int64
 		cliK, pageK     int
 		parallel        bool
 	}{
-		{"two lanes parallel", 2, 51, 3, false, false, 6 * gib, 2, 2, true},
-		{"three lanes capped at 2+2", 3, 51, 3, false, false, 16 * gib, 2, 2, true},
-		{"cli only", 3, 51, 0, false, false, 6 * gib, 3, 0, false},
-		{"page only", 2, 0, 3, false, false, 6 * gib, 0, 2, false},
-		{"low memory runs sequentially", 2, 50, 3, false, false, 4 * gib, 2, 2, false},
-		{"one lane", 1, 51, 3, false, false, 16 * gib, 1, 1, false},
-		{"kvm", 2, 51, 3, true, false, 16 * gib, 1, 1, false},
-		{"wire", 2, 51, 3, false, true, 16 * gib, 1, 1, false},
+		{"two lanes parallel", 2, 51, 3, false, -1, 6 * gib, 2, 2, true},
+		{"three lanes no cap 8 GiB", 3, 51, 3, false, -1, 8 * gib, 2, 3, true},
+		{"three lanes pids cap 1024 16 GiB", 3, 51, 3, false, 1024, 16 * gib, 2, 3, true},
+		{"three lanes pids cap 512 16 GiB", 3, 51, 3, false, 512, 16 * gib, 2, 2, true},
+		{"three lanes 6 GiB", 3, 51, 3, false, -1, 6 * gib, 2, 2, true},
+		{"cli only", 3, 51, 0, false, -1, 8 * gib, 3, 0, false},
+		{"page only", 2, 0, 3, false, -1, 6 * gib, 0, 2, false},
+		{"low memory runs sequentially", 2, 50, 3, false, -1, 4 * gib, 2, 2, false},
+		{"one lane", 1, 51, 3, false, -1, 16 * gib, 1, 1, false},
+		{"wire", 2, 51, 3, true, -1, 16 * gib, 1, 1, false},
 	} {
-		cliK, pageK, par, reason := planInPlaceLanes(c.lanes, c.ncli, c.np, "loop", c.kvm, c.wire, c.mem)
+		lanes := lanesFit(c.lanes, c.capVal, c.mem)
+		cliK, pageK, par, reason := planInPlaceLanes(lanes, c.ncli, c.np, "loop", c.wire, c.mem)
 		if cliK != c.cliK || pageK != c.pageK || par != c.parallel {
 			t.Errorf("%s: got %d %d %v", c.name, cliK, pageK, par)
 		}

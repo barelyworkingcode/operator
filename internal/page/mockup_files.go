@@ -172,8 +172,8 @@ func (s *Service) serveMockup(w http.ResponseWriter, r *http.Request) {
 
 // mockupThemeLight and mockupThemeDark are the page's palette (page.css :root) as variables a mockup may use. The frame
 // is cross-site, so it cannot read the page's theme; it follows the same system light or dark setting the page does.
-const mockupThemeLight = "--bg:#eef0f2;--surface:#fbfbfc;--sunk:#e4e7ea;--line:#d3d8dd;--fg:#1b2228;--muted:#5d6872;--accent:#2d5f73;"
-const mockupThemeDark = "--bg:#0f1316;--surface:#171c20;--sunk:#12171a;--line:#283037;--fg:#dde3e8;--muted:#8b97a1;--accent:#7fb3c7;"
+const mockupThemeLight = "--bg:#eef0f2;--surface:#ffffff;--sunk:#e4e7ea;--line:#d3d8dd;--fg:#151b21;--muted:#5d6872;--accent:#2d5f73;"
+const mockupThemeDark = "--bg:#0f1316;--surface:#171c20;--sunk:#12171a;--line:#283037;--fg:#e4e9ee;--muted:#909ca7;--accent:#7fb3c7;"
 
 // mockupThemeStyle sits first in the document, so any style the author writes later wins. The colours go on body with no
 // specificity and never on html: a non-transparent html background stops an author's body background from filling the frame.

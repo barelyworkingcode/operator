@@ -129,6 +129,14 @@ func (r *Record) resumable() bool {
 	return hasConversation(r.Status()) && !r.Meta().ConversationEmpty
 }
 
+// Quote is a verbatim passage of message row N in topic Post's log. The node sets From from that row.
+type Quote struct {
+	Post string `json:"post"`
+	N    int    `json:"n"`
+	From string `json:"from,omitempty"`
+	Text string `json:"text"`
+}
+
 // Message is one inbox/ or sent/ file.
 type Message struct {
 	ID       string          `json:"id"`
@@ -146,6 +154,18 @@ type Message struct {
 	RawSlash bool `json:"raw_slash,omitempty"`
 	// NoTurnNote marks deliveries (such as op answer) that must not note chief turn topic input.
 	NoTurnNote bool `json:"no_turn_note,omitempty"`
+	// Voice marks an operator page send that was dictated; wrapMessage reads it only for that caller, never authz.
+	Voice bool `json:"voice,omitempty"`
+	// Quote is written by wrapMessage as a background-data block after Text; it adds no authority.
+	Quote *Quote `json:"quote,omitempty"`
+}
+
+// turnWatchHook reports to the status listener which turn each delivered message joined and what
+// each turn answered. Both funcs run under the session's lock and must never block.
+type turnWatchHook struct {
+	message func(rec *Record, id string, turn int, opensTurn bool)
+	forget  func(rec *Record, id string, turn int)
+	turnEnd func(rec *Record, turn int, reply string)
 }
 
 // Record is one session folder. It is safe for concurrent use.
@@ -156,6 +176,9 @@ type Record struct {
 	seq       *Sequencer
 	feed      atomic.Pointer[changeFeed]    // atomic: Viewers announces under its own lock, never Record.mu
 	rateLimit atomic.Pointer[rateLimitHook] // the manager's taker of a harness rate-limit report; nil on a record no manager owns
+	coldClear atomic.Pointer[coldClearHook] // the manager's cold clear for a harness that clears by restart; nil on a record no manager owns
+	turnWatch atomic.Pointer[turnWatchHook] // the status listener's watch of joined turns and turn ends; nil except on the root chief after its first waited send
+	backlog   atomic.Int32                  // messages the harness may still run as later turns: with ReplaysInput those not yet replayed, else those written mid-turn less one per turn end
 
 	answerMu sync.Mutex // one answer or dismissal at a time, from lookup to close
 
@@ -467,16 +490,22 @@ func (r *Record) ErrLogPath() string { return filepath.Join(r.dir, errLogFile) }
 // enqueue writes a message with images. The files are written first and removed again when the inbox
 // file cannot be written, so a message that was not queued leaves nothing behind.
 func (r *Record) enqueue(text string, imgs []checkedImage, from protocol.Caller, trace string) (Message, error) {
-	return r.enqueueAs(text, imgs, from, nil, trace, "", "")
+	return r.enqueueAs(text, imgs, from, nil, trace, "", "", nil)
 }
 
-// enqueueAs is enqueue with a reply link and the authority the node proved for the sender and the topic the node stamped.
-func (r *Record) enqueueAs(text string, imgs []checkedImage, from protocol.Caller, auth *authz.MessageAuthority, trace, re, topicID string) (Message, error) {
-	return r.enqueueRaw(text, imgs, from, auth, trace, re, topicID, false, false)
+// enqueueAs is enqueue with a reply link, the authority the node proved for the sender, the topic the node stamped
+// and the quote the node checked.
+func (r *Record) enqueueAs(text string, imgs []checkedImage, from protocol.Caller, auth *authz.MessageAuthority, trace, re, topicID string, quote *Quote) (Message, error) {
+	return r.enqueueMsg(Message{Text: text, From: from, Authority: auth, Trace: trace, Re: re, Topic: topicID, Quote: quote}, imgs)
 }
 
-// enqueueRaw is enqueueAs that also stores whether the text goes to the harness unwrapped and whether it skips chief turn noting.
-func (r *Record) enqueueRaw(text string, imgs []checkedImage, from protocol.Caller, auth *authz.MessageAuthority, trace, re, topicID string, raw, noNote bool) (Message, error) {
+// enqueueRaw is enqueueAs that also stores whether the text goes to the harness unwrapped, whether it skips chief turn noting, and whether it was spoken.
+func (r *Record) enqueueRaw(text string, imgs []checkedImage, from protocol.Caller, auth *authz.MessageAuthority, trace, re, topicID string, raw, noNote, voice bool) (Message, error) {
+	return r.enqueueMsg(Message{Text: text, From: from, Authority: auth, Trace: trace, Re: re, Topic: topicID, RawSlash: raw, NoTurnNote: noNote, Voice: voice}, imgs)
+}
+
+// enqueueMsg gives m its id and queue time and writes it, with its images, to the inbox.
+func (r *Record) enqueueMsg(m Message, imgs []checkedImage) (Message, error) {
 	// The lock stays held across the write, so a folder moved to the trash is never written into.
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -485,7 +514,7 @@ func (r *Record) enqueueRaw(text string, imgs []checkedImage, from protocol.Call
 	}
 	id := fmt.Sprintf("m-%06d", r.nextMsg)
 	r.nextMsg++
-	m := Message{ID: id, Text: text, From: from, Authority: auth, Trace: trace, QueuedAt: time.Now().UTC(), Re: re, Topic: topicID, RawSlash: raw, NoTurnNote: noNote}
+	m.ID, m.QueuedAt = id, time.Now().UTC()
 	if len(imgs) > 0 {
 		refs, err := r.storeImages(id, imgs)
 		if err != nil {

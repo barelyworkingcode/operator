@@ -88,12 +88,36 @@ func claudeLocal(argv, env []string, c *testllm.Config) ([]string, []string) {
 
 // HasConversation looks for <config dir>/projects/<folder>/<id>.jsonl in any project folder.
 func (c claude) HasConversation(env []string, id string) bool {
+	return c.TerminalLog(env, id) != ""
+}
+
+// TerminalLog is the conversation file, which the tool writes in its terminal as headless. The node names
+// a Claude conversation at launch, so "*" adopts nothing.
+func (c claude) TerminalLog(env []string, id string) string {
+	if id == "" || id == "*" {
+		return ""
+	}
 	dir, _ := envValue(env, "CLAUDE_CONFIG_DIR")
 	if dir == "" {
 		dir = c.Home(env)
 	}
-	found, _ := filepath.Glob(filepath.Join(dir, "projects", "*", id+".jsonl"))
-	return len(found) > 0
+	return firstGlob(filepath.Join(dir, "projects", "*", id+".jsonl"))
+}
+
+// TerminalLines copies user and assistant lines as they are: they carry the stream-json shape. The
+// user lines that record a slash command and its output (/exit) are not turns.
+func (claude) TerminalLines(log []byte, after int) ([][]byte, int) {
+	return lineLog(log, after, func(line []byte) []byte {
+		var l outLine
+		if json.Unmarshal(line, &l) != nil || (l.Type != "user" && l.Type != "assistant") {
+			return nil
+		}
+		if bs := blocks(l.Message.Content); l.Type == "user" && len(bs) > 0 &&
+			(strings.HasPrefix(bs[0].Text, "<command-") || strings.HasPrefix(bs[0].Text, "<local-command-")) {
+			return nil
+		}
+		return line
+	})
 }
 
 // claudeEnv drops the CLAUDE* variables except CLAUDE_CONFIG_DIR, so a session started from
@@ -282,6 +306,9 @@ func (claude) Parse(line []byte) Record {
 				rec.ToolEnds = append(rec.ToolEnds, b.ToolUseID)
 			}
 		}
+		if len(bs) == 1 && bs[0].Type == "text" {
+			rec.Input = bs[0].Text
+		}
 		rec.Assets = assetsOf(claudeEntries(l))
 		return rec
 	}
@@ -338,7 +365,7 @@ func claudeMetrics(usage, modelUsage json.RawMessage) (Context, Cache) {
 }
 
 func (claude) Caps() Capabilities {
-	return Capabilities{RawSlash: true, ReportsCache: true, EffortLevels: claudeEffortLevels, LaunchEffort: claude{}.LaunchEffort}
+	return Capabilities{RawSlash: true, ReportsCache: true, ReplaysInput: true, EffortLevels: claudeEffortLevels, LaunchEffort: claude{}.LaunchEffort}
 }
 
 // syntheticModel is the model name claude gives a message it wrote itself, such as an API error.

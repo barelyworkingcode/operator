@@ -84,7 +84,7 @@ func TestContainerRmFails(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(nodocker, "docker"), []byte("#!/bin/sh\necho 'permission denied while connecting to the docker socket' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env := []string{"OP_RUNTIME=docker", "PATH=" + nodocker + string(os.PathListSeparator) + os.Getenv("PATH")}
+	env := []string{"PATH=" + nodocker + string(os.PathListSeparator) + os.Getenv("PATH")}
 	for _, c := range []struct{ arg, device string }{{"op-" + base + "-1", base + "-1"}, {lone, lone}} {
 		r := ctl.MustOpEnv(t, env, "container", "rm", c.arg, "--destroy", "--yes")
 		if want := "deleted tailnet device op-" + c.device + " (id dev-" + c.device + ")"; !strings.Contains(r.Stdout, want) {

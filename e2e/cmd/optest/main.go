@@ -4,7 +4,10 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"os"
@@ -59,7 +62,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: optest run (--pkg <pkg>[,<pkg>...] [--run re] | --full) [--in-place [--lanes 1-3] [--kvm] | --kvm] [--net loop|tailscale] [--cover] [--keep] [--place p] | build [--run id] [--cover] | box smoke [--browser [--n k]] [--place p] | box script [--place p] <file> | box prune [--sweep run] [--place p]")
+	fmt.Fprintln(os.Stderr, "usage: optest run (--pkg <pkg>[,<pkg>...] [--run re] | --full) [--in-place [--lanes 1-3]] [--net loop|tailscale] [--cover] [--keep] [--place p] | build [--run id] [--cover] | box smoke [--browser [--n k]] [--place p] | box script [--place p] <file> | box prune [--sweep run] [--place p]")
 	os.Exit(2)
 }
 
@@ -96,29 +99,41 @@ func build(ctx context.Context, run string, next, cover bool) (string, error) {
 		root = filepath.Join(h, ".cache", "optest")
 	}
 	dir := filepath.Join(root, run, "bin")
-	return dir, buildInto(ctx, dir, next, cover, false, false)
+	return dir, buildInto(ctx, dir, next, cover, false)
 }
 
-func buildInto(ctx context.Context, dir string, next, cover, realEngine, optestTag bool) error {
+// releaseSigner writes a throwaway release key to dir for the tests to sign with and returns its public key, which
+// the fixture op trusts in place of the pinned one.
+func releaseSigner(dir string) (string, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return "", err
+	}
+	pub, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	// The box user reads it through a read-only mount.
+	err = os.WriteFile(filepath.Join(dir, "release-signer.key"), x509.MarshalPKCS1PrivateKey(key), 0o644)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub})), err
+}
+
+func buildInto(ctx context.Context, dir string, next, cover, optestTag bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	targets := [][3]string{{"op", "./cmd/op", ""}, {"claude", "./e2e/standin", ""}, {"fixture", "./e2e/cmd/fixture", ""}}
-	if !realEngine {
-		targets = append(targets, [3]string{"docker", "./e2e/cmd/fakeengine", ""})
+	signer, err := releaseSigner(dir)
+	if err != nil {
+		return err
 	}
+	targets := [][3]string{{"op", "./cmd/op", "-X 'barelyworkingcode/operator/internal/release.linkedSigner=" + signer + "'"}, {"claude", "./e2e/standin", ""}, {"fixture", "./e2e/cmd/fixture", ""}, {"docker", "./e2e/cmd/fakeengine", ""}}
 	if next {
 		// op-next differs from op by its build stamp only: the second build the install and upgrade journey upgrades to.
 		targets = append(targets, [3]string{"op-next", "./cmd/op", "-X barelyworkingcode/operator/internal/buildinfo.Version=next"})
 		// op-zero is a protocol jump: a chief on it refuses every hello from the current build.
 		targets = append(targets, [3]string{"op-zero", "./cmd/op", "-X barelyworkingcode/operator/internal/buildinfo.Version=zero -X barelyworkingcode/operator/internal/protocol.stampProto=99 -X barelyworkingcode/operator/internal/protocol.stampMinProto=99"})
 	}
-	_, poolErr := os.Stat("/etc/op-vm/pool.conf")
-	vmtest := realEngine && os.IsNotExist(poolErr)
 	var tags []string
-	if vmtest {
-		tags = append(tags, "vmtest")
-	}
 	if optestTag {
 		tags = append(tags, "optest")
 	}

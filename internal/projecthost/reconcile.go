@@ -16,7 +16,7 @@ type Reaped struct{ Rows, Containers []string }
 // Reconcile removes stale project host rows and stopped ephemeral containers. It acts only on
 // hosts.json rows for ephemeral project hosts and workers, inspecting the container named by each row:
 //
-//	missing                          drop the row
+//	missing                          drop the row; keep a worker row with a device id
 //	other project label, or none     leave the container, drop the row
 //	stopped ephemeral               destroy the container, drop the row
 //	stopped worker                  leave both
@@ -68,6 +68,9 @@ func reapRow(ctx context.Context, stateDir string, rts container.Resolver, h hos
 	c, err := rt.Inspect(ctx, h.Name)
 	switch {
 	case errors.Is(err, container.ErrNotFound):
+		if h.Container.Worker && h.Container.DeviceID != "" {
+			return nil // the row is the only record of the tailnet device: a relaunch or container rm deletes both
+		}
 	case err != nil:
 		return fmt.Errorf("host %s: %w", h.Name, err)
 	case c.Labels[container.ProjectLabel] != h.Container.Project:

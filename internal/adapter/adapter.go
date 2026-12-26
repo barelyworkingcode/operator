@@ -2,6 +2,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -78,6 +79,7 @@ type Record struct {
 	Conversation string      // the tool reports the id of its conversation
 	Assistant    bool        // the harness itself produced it, as opposed to a replayed message
 	TurnActive   bool        // the harness is actively working on a turn before assistant output arrives
+	Input        string      // a replayed message: its text as written to stdin; empty on any other line
 	Usage        Usage       // KindTurnEnd: the turn's token counts; zero when the harness gave none or op cannot read them
 	Context      Context     // KindTurnEnd: the fill after the turn's last call; zero when the harness gave none or op cannot read it
 	Cache        Cache       // KindTurnEnd: what the turn's last call did to the prompt cache; zero when the harness gave none
@@ -199,6 +201,24 @@ type ReplyMessager interface {
 	MessageWithReply(text string) ([]byte, <-chan PromptReply)
 }
 
+// SideReply is the answer of one fork: Text, or Error when the harness refused the fork or its prompt.
+// Echo is the out.jsonl line, newline included, that records the question and the answer.
+type SideReply struct {
+	Text, Error string
+	Echo        []byte
+}
+
+// Forker is an adapter whose harness forks its conversation and runs a prompt on the fork beside
+// the running turn. Fork, Side and Parse may run on different goroutines.
+type Forker interface {
+	// Fork returns the stdin line that forks the conversation for the question text, already wrapped,
+	// and a buffered channel that receives the fork's reply once.
+	Fork(text string) ([]byte, <-chan SideReply)
+	// Side reports whether a harness output line belongs to a fork. Such a line is not the conversation's:
+	// the node neither journals nor parses it, and writes out (nil for none) to stdin.
+	Side(line []byte) (out []byte, ok bool)
+}
+
 // Interrupter is an adapter whose harness takes a request to end the turn it runs. Interrupt and
 // Parse may run on two goroutines.
 type Interrupter interface {
@@ -219,6 +239,11 @@ type ModelProber interface {
 	ProbeModel(ctx context.Context, l Launch) string
 }
 
+// ModelWindower is an adapter that knows its models' context windows when the harness reports none.
+type ModelWindower interface {
+	ModelWindow(model string) int // tokens; 0 when the model is unknown
+}
+
 // ConversationKeeper is an adapter whose harness writes a conversation file before any message,
 // as claude does for the new conversation /clear starts. The harness refuses to start a new
 // conversation under an id whose file exists.
@@ -230,11 +255,44 @@ type ConversationKeeper interface {
 // TerminalLogger is an adapter whose tool, run in its terminal, keeps its conversation in a log the
 // node can read. The node copies the turns the terminal added into out.jsonl when the terminal ends.
 type TerminalLogger interface {
-	// TerminalLog is the log of conversation id under the home env gives; "" when id is "".
+	// TerminalLog is the log of conversation id under the home env gives; "" when id is "" or there is none.
+	// With id "*" it is the glob the node adopts a new-session terminal's conversation from: "" for a tool
+	// whose conversation the node names at launch.
 	TerminalLog(env []string, conversation string) string
 	// TerminalLines returns the out.jsonl lines (no newline), oldest first, for the turns in log whose
-	// step index is above after, and the highest step index in log (after when log has none).
+	// step index is above after, and the highest step index in log (after when log has none). A log
+	// whose lines carry no step index numbers them as lineLog does.
 	TerminalLines(log []byte, after int) (lines [][]byte, last int)
+}
+
+// lineLog is TerminalLines for a log of one entry per line: the step index of a line is its ordinal
+// among the non-empty lines, from 0. conv gives the out.jsonl line of an entry, or nil for none.
+func lineLog(log []byte, after int, conv func(line []byte) []byte) ([][]byte, int) {
+	var out [][]byte
+	last, n := after, -1
+	for _, line := range bytes.Split(log, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		n++
+		last = max(last, n)
+		if n <= after {
+			continue
+		}
+		if b := conv(line); b != nil {
+			out = append(out, bytes.TrimRight(b, "\n"))
+		}
+	}
+	return out, last
+}
+
+// firstGlob is the first path pattern matches, or "".
+func firstGlob(pattern string) string {
+	m, _ := filepath.Glob(pattern)
+	if len(m) == 0 {
+		return ""
+	}
+	return m[0]
 }
 
 // InitInfo is what an init line reports: the id of the conversation the harness runs and the
@@ -277,8 +335,10 @@ type Capabilities struct {
 	TerminalOnly        bool     // no headless protocol: the tool runs on a pty from its start
 	RawSlash            bool     // the headless input takes a line starting with / as the tool's own command, unwrapped
 	SequentialTurns     bool     // the harness processes one stdin message per turn; mid-turn sends queue in inbox/ until turn end
+	ReplaysInput        bool     // the harness replays each message on stdout when it takes it, mid-turn or as a later turn
 	ReportsConversation bool     // the harness reports its conversation id, so op never has to guess whether one exists
 	ReportsCache        bool     // the harness reports a cache tier
+	ClearByRestart      bool     // /clear is op's: the node starts the harness again on a new conversation, since its headless input refuses /clear
 	EffortLevels        []string // the fixed levels /effort takes; nil when it takes none
 	// LaunchEffort is the effort the launch args ask for, the last one when they repeat; empty when they
 	// carry none. Nil when the adapter reads no effort from args.
@@ -295,6 +355,7 @@ var adapters = map[string]func() Adapter{
 	codexName:    func() Adapter { return newCodex() },
 	piName:       func() Adapter { return newPi() },
 	agyName:      func() Adapter { return newAgy() },
+	agyACPName:   func() Adapter { return newAgyACP() },
 	terminalName: func() Adapter { return terminal{} },
 }
 

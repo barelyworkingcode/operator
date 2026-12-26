@@ -30,15 +30,19 @@ func TestTopicLogOK(t *testing.T) {
 	}
 	fx.Eventually(t, 60e9, func() bool {
 		r := op1.Op(t, "topic", "log", rec.ID, "--json")
-		if r.Exit != 0 || !strings.Contains(r.Stdout, text) || strings.Count(r.Stdout, mark) != 3 {
+		if r.Exit != 0 || !strings.Contains(r.Stdout, text) {
 			return false
 		}
+		sent := 0
 		for _, line := range strings.Split(strings.TrimSpace(r.Stdout), "\n") {
 			var obj map[string]any
 			if json.Unmarshal([]byte(line), &obj) != nil {
 				t.Fatalf("topic log --json line is not an object: %q", line)
 			}
+			if obj["kind"] == "message" && obj["from"] == "operator" && strings.Contains(line, mark) {
+				sent++
+			}
 		}
-		return true
+		return sent == 3
 	})
 }

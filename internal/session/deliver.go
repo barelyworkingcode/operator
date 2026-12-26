@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"barelyworkingcode/operator/internal/adapter"
+	"barelyworkingcode/operator/internal/protocol"
+	"barelyworkingcode/operator/internal/telemetry"
 )
 
 const titleRunes = 60
@@ -24,6 +27,7 @@ var ErrAttached = errors.New("the session is attached; the message waits in the 
 // finish ends when the harness does, which Stop makes happen. A message that did not reach the
 // harness leaves the inbox, so no later wait mistakes it for work in flight.
 func (p *proc) Deliver(ctx context.Context, m Message) (Receipt, error) {
+	p.preempt(ctx, m)
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
 
@@ -73,7 +77,24 @@ func (p *proc) deliverOne(ctx context.Context, m Message, before State, turns in
 		turns = p.rec.Status().Turns
 	}
 
-	wire, echo, reply := p.wire(m)
+	wire, echo, reply, wrapped := p.wire(m)
+	h := p.rec.turnWatch.Load()
+	p.mu.Lock()
+	opensTurn := !p.inTurn
+	track := p.a.Caps().ReplaysInput && wrapped != ""
+	switch {
+	case track:
+		p.untaken = append(p.untaken, untakenMsg{text: wrapped, opens: opensTurn && len(p.untaken) == 0 && !p.takenOpen})
+		p.storeBacklog()
+	case p.inTurn:
+		p.turnJoined++
+	}
+	watchTurn := p.rec.Status().Turns + 1
+	if h != nil {
+		// Before the write, so a fast turn end finds the message already bound.
+		h.message(p.rec, m.ID, watchTurn, opensTurn)
+	}
+	p.mu.Unlock()
 	if !m.NoTurnNote && m.From.Carrier != noticeCarrier && isChiefRecord(p.rec) {
 		noteChiefInput(p.rec, m.Topic)
 	}
@@ -88,10 +109,21 @@ func (p *proc) deliverOne(ctx context.Context, m Message, before State, turns in
 			p.pendingEcho = nil
 			p.mu.Unlock()
 		}
+		if track {
+			p.mu.Lock()
+			p.takeInput(wrapped, false)
+			p.mu.Unlock()
+		}
+		if h != nil {
+			h.forget(p.rec, m.ID, watchTurn)
+		}
 		p.rec.discard(m.ID)
 		return Receipt{}, fmt.Errorf("write to the harness of %s: %w", p.rec.Name(), err)
 	}
 	handled, err := p.awaitReply(ctx, m.ID, reply)
+	if h != nil && (handled || err != nil) {
+		h.forget(p.rec, m.ID, watchTurn)
+	}
 	if err != nil {
 		return Receipt{}, err
 	}
@@ -100,6 +132,14 @@ func (p *proc) deliverOne(ctx context.Context, m Message, before State, turns in
 	defer p.mu.Unlock()
 	p.flushEchoLocked()
 	ended := p.rec.Status().State.Ended()
+	if !handled && !ended {
+		switch {
+		case m.From.Carrier != noticeCarrier:
+			p.noticeTurn = ""
+		case opensTurn && p.rec.Status().Turns == turns:
+			p.noticeTurn = m.Text
+		}
+	}
 	if !handled {
 		p.inTurn = !ended
 	}
@@ -290,7 +330,8 @@ func (r *Record) queued(id string) bool {
 // wire is the harness input for m: wrapped text, or the typed line for a raw slash send. A harness
 // that does not echo user messages also gets the out.jsonl line to append once stdin.Write succeeds.
 // A harness that answers a prompt without a turn also gets a channel for that answer.
-func (p *proc) wire(m Message) ([]byte, []byte, <-chan adapter.PromptReply) {
+// The last value is the wrapped text, empty for a raw slash send.
+func (p *proc) wire(m Message) ([]byte, []byte, <-chan adapter.PromptReply, string) {
 	var echo []byte
 	if m.RawSlash {
 		if e, ok := p.a.(adapter.UserEchoer); ok {
@@ -298,15 +339,15 @@ func (p *proc) wire(m Message) ([]byte, []byte, <-chan adapter.PromptReply) {
 		}
 		if rm, ok := p.a.(adapter.ReplyMessager); ok {
 			b, ch := rm.MessageWithReply(m.Text)
-			return b, echo, ch
+			return b, echo, ch, ""
 		}
-		return p.a.Message(m.Text), echo, nil
+		return p.a.Message(m.Text), echo, nil, ""
 	}
 	wrapped := wrapMessage(m, p.rec.Dir())
 	if e, ok := p.a.(adapter.UserEchoer); ok {
 		echo = e.EchoUser(wrapped)
 	}
-	return p.a.Message(wrapped), echo, nil
+	return p.a.Message(wrapped), echo, nil, wrapped
 }
 
 // awaitReply waits, outside p.mu, for the harness's answer to a raw prompt. Handled is true when the harness
@@ -327,4 +368,75 @@ func (p *proc) awaitReply(ctx context.Context, id string, reply <-chan adapter.P
 	}
 	p.rec.discard(id)
 	return false, fmt.Errorf("%s gave no answer to the message", p.rec.Name())
+}
+
+// preemptNote ends a notice that an owner message interrupted, when the node sends it again.
+const preemptNote = "(preempted by an owner message; sent again)"
+
+// preempt cancels an open turn a notice started when the owner's message arrives, so the owner never waits
+// behind a monitor turn. The notice goes again once the session rests after the owner's turn.
+func (p *proc) preempt(ctx context.Context, m Message) {
+	if !m.From.Human {
+		return
+	}
+	if _, ok := p.a.(adapter.Interrupter); !ok {
+		return
+	}
+	p.mu.Lock()
+	text := p.noticeTurn
+	if !p.inTurn || text == "" || p.held {
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	if _, err := p.Cancel(ctx, CancelBy{Role: protocol.RoleOperator}, m.Trace, true); err != nil {
+		p.logError("session.preempt", err)
+		return
+	}
+	p.mu.Lock()
+	p.resend = strings.TrimSuffix(text, "\n") + "\n" + preemptNote
+	p.mu.Unlock()
+}
+
+// sendAgain delivers a preempted notice as a new notice.
+func (p *proc) sendAgain(text string) {
+	msg, err := p.rec.enqueue(text, nil, protocol.Caller{Carrier: noticeCarrier, Role: roleMonitor}, telemetry.NewTrace())
+	if err == nil {
+		_, err = p.Deliver(context.Background(), msg)
+	}
+	if err != nil && !errors.Is(err, ErrAttached) {
+		p.logError("session.notice", err)
+	}
+}
+
+// untakenMsg is a message written to a harness that replays its input, until the harness replays it.
+type untakenMsg struct {
+	text  string
+	opens bool // written while nothing was open or untaken, so its receipt, not its replay, starts its turn
+}
+
+// takeInput drops the oldest untaken message whose text is text. With taken, the harness replayed it,
+// so its turn runs until the next turn end. It reports whether that message waited behind other
+// input, so its replay starts a turn no receipt began. The caller holds p.mu.
+func (p *proc) takeInput(text string, taken bool) bool {
+	i := slices.IndexFunc(p.untaken, func(u untakenMsg) bool { return u.text == text })
+	if i < 0 {
+		return false
+	}
+	queued := !p.untaken[i].opens
+	p.untaken = slices.Delete(p.untaken, i, i+1)
+	p.takenOpen = p.takenOpen || taken
+	p.storeBacklog()
+	return queued
+}
+
+// storeBacklog publishes what a harness that replays its input may still run: the messages it has not
+// taken, and one for a taken message whose turn has not ended. One store, so a reader never sees a
+// taken message counted in neither. The caller holds p.mu.
+func (p *proc) storeBacklog() {
+	n := int32(len(p.untaken))
+	if p.takenOpen {
+		n++
+	}
+	p.rec.backlog.Store(n)
 }

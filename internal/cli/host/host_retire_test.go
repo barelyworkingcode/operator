@@ -50,7 +50,7 @@ func (e *vmRetireEngine) Destroy(context.Context, string) error {
 	return nil
 }
 func (*vmRetireEngine) Inspect(context.Context, string) (container.Container, error) {
-	return container.Container{Image: "op-worker:abc", State: "running", Labels: map[string]string{container.ProjectLabel: "p", container.TopicLabel: "t-vm"}}, nil
+	return container.Container{Image: "op-worker:abc", State: "running", Labels: map[string]string{container.ProjectLabel: "p", container.TopicLabel: "t-vm", container.NodeIDLabel: "n"}}, nil
 }
 func (e *vmRetireEngine) Open(ctx context.Context, _ string, _ container.OpenSpec) (container.Channel, error) {
 	srv := serve.New(telemetry.NewJSONL(os.DevNull), protocol.Caller{Carrier: "pipe", Role: protocol.RoleOperator})
@@ -103,12 +103,17 @@ func (reapEngine) RemoveImageID(context.Context, string) error             { ret
 
 // An engine that does not answer is passed over, and the engines after it are still reaped.
 func TestReapRowlessSkipsUnavailableEngine(t *testing.T) {
+	t.Setenv("OP_CONTAINER", "")
 	state := t.TempDir()
 	id, err := authz.NodeID(state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := container.Known()[0]
+	first := "driver:cloudhv"
+	if err := hosts.Save(state, hosts.File{Hosts: []hosts.Host{{Name: hosts.Local, Kind: hosts.KindLocal,
+		Isolation: &hosts.Isolation{Minimum: "container", Offers: map[string]string{"container": "driver:docker", "vm": first}}}}}); err != nil {
+		t.Fatal(err)
+	}
 	deps := base.Deps{StateDir: state, Runtimes: func(name string) (container.Runtime, error) {
 		return reapEngine{name: name, nodeID: id, down: name == first}, nil
 	}}
@@ -126,7 +131,7 @@ func TestReapRowlessSkipsUnavailableEngine(t *testing.T) {
 	}
 	if err := hosts.Save(state, hosts.File{Hosts: []hosts.Host{{
 		Name: "p-1", Kind: hosts.KindContainer,
-		Container: &hosts.Container{Project: "p", Template: "worker", Image: "op-worker:abc", Lifetime: "ephemeral", Worker: true, NodeMain: true, Runtime: container.CloudHV},
+		Container: &hosts.Container{Project: "p", Template: "worker", Image: "op-worker:abc", Lifetime: "ephemeral", Worker: true, NodeMain: true, Runtime: "driver:cloudhv"},
 	}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +167,7 @@ func TestReapRowlessSkipsUnavailableEngine(t *testing.T) {
 	}
 	seedVM := func(dir, name string) {
 		if err := hosts.Save(dir, hosts.File{Hosts: []hosts.Host{{Name: name, Kind: hosts.KindContainer, Container: &hosts.Container{
-			Project: "p", Template: "worker", Image: "op-worker:abc", Lifetime: "persistent", Worker: true, Topic: "t-vm", NodeMain: true, Runtime: container.CloudHV,
+			Project: "p", Template: "worker", Image: "op-worker:abc", Lifetime: "persistent", Worker: true, Topic: "t-vm", NodeMain: true, Runtime: "driver:cloudhv",
 		}}}}); err != nil {
 			t.Fatal(err)
 		}

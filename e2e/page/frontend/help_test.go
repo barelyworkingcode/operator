@@ -41,12 +41,13 @@ func readHelp(t *testing.T, tab *page.Tab) helpState {
 }
 
 // TestHelpTabs: the Help panel opens on its first tab; choosing a tab shows that tab's rows and hides the others; the Keys tab lists
-// the page's default step keys (Ctrl+, Ctrl+. Ctrl+/); closing the panel returns focus to the ? button.
+// the page's default step keys (Ctrl+, Ctrl+. Ctrl+/); closing the panel returns focus to the gear, whose drawer holds Help.
 func TestHelpTabs(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		fx.Load(t).Node(0)
 		tab := v.Open(t)
-		tab.Tap(t, `#helpBtn`)
+		tab.Tap(t, `#gearBtn`)
+		tab.Tap(t, `#settingsPanel #helpRow`)
 		tab.WaitSel(t, `#helpPanel[data-state="open"] [role=tab]`)
 
 		s := readHelp(t, tab)
@@ -78,8 +79,8 @@ func TestHelpTabs(t *testing.T) {
 
 		tab.Press(t, "", "Escape")
 		tab.Wait(t, `(_) => !document.getElementById("helpPanel")`, true)
-		if f := readFocus(t, tab); f != "helpBtn" {
-			t.Fatalf("after closing Help focus is on %q, want helpBtn", f)
+		if f := readFocus(t, tab); f != "gearBtn" {
+			t.Fatalf("after closing Help focus is on %q, want gearBtn", f)
 		}
 	})
 }

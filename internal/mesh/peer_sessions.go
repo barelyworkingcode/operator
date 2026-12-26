@@ -123,6 +123,14 @@ func (s *Service) StopTopicParticipant(ctx context.Context, host string, p sessi
 	return topicCall[session.StopResult](ctx, s, peerTimeout, host, "topic.stop", p)
 }
 
+// StartPeerProject starts a project's worker on the node the project is pinned to, as this node's operator.
+func (s *Service) StartPeerProject(ctx context.Context, host string, p session.ProjectStartParams) (session.ProjectStartResult, error) {
+	return topicCall[session.ProjectStartResult](ctx, s, peerStartTimeout, host, "project.start", p)
+}
+
+// peerStartTimeout gives a peer time to launch a project's tool and take its first message.
+const peerStartTimeout = 60 * time.Second
+
 // reapTimeout gives a slow container host enough time to destroy a topic's containers.
 const reapTimeout = 60 * time.Second
 

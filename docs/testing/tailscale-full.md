@@ -17,8 +17,6 @@ Both paths check the expected tailnet before starting fixture nodes and delete t
 Any devices left cause exit 1 (`devices left: 0`). The summary line prints the counts:
 `optest: pass 7 fail 0 skip 0 (1 packages) up .. tests .. down ..`.
 
-The real-engine pass is not appended on the tailnet; it prints `optest: real-engine pass skipped: --net tailscale runs the tailnet set only`. This drops the real VM worker's tailnet join check (`TestStartCloudHVWorker`) from the default tailnet run. Run it on demand with `--kvm --pkg ./e2e/verbs/host --run TestStartCloudHVWorker --net tailscale`.
-
 ## What `--full --net tailscale` covers
 `./e2e/wire` proves op's own tailnet integration points:
 - **Enrolment** (`fixture up --net tailscale`): `op1` joins with a minted `tag:op-chief` key and `op2`/`op3` with `tag:op` keys (`node join --key-stdin`).

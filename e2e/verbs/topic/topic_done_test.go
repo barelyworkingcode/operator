@@ -33,17 +33,17 @@ func TestTopicDoneOK(t *testing.T) {
 	optestStatusFlag := filepath.Join(t.TempDir(), "optest-status-called")
 	shim := fx.PipeShim(t, "",
 		fx.PipeMethod("ps", `{"sessions":[{"name":"w1","state":"idle"}]}`),
-		fx.PipeCase(`*'"method":"worker.status"'*) case "$args" in *dirty*) printf '{"id":"%s","type":"response","result":{"files":1,"checked":true,"unmerged":"deadbeef"}}\n' "$id";; *optest*) : >'`+optestStatusFlag+`'; printf '{"id":"%s","type":"response","result":{"files":0,"checked":true}}\n' "$id";; *) printf '{"id":"%s","type":"response","result":{"files":0,"checked":true}}\n' "$id";; esac;;`),
+		fx.PipeCase(`*'"method":"worker.status"'*) nm=$args; case "$args" in *" -- "*) cid=$(printf %s "$args" | sed 's/.* -- \([^ ]*\) .*/\1/'); nm=$(docker inspect "$cid" 2>/dev/null | tr -d '\n ' | sed 's/.*"Name":"\([^"]*\)".*/\1/');; esac; case "$nm" in *dirty*) printf '{"id":"%s","type":"response","result":{"files":1,"checked":true,"unmerged":"deadbeef"}}\n' "$id";; *optest*) : >'`+optestStatusFlag+`'; printf '{"id":"%s","type":"response","result":{"files":0,"checked":true}}\n' "$id";; *) printf '{"id":"%s","type":"response","result":{"files":0,"checked":true}}\n' "$id";; esac;;`),
 		fx.PipeMethod("node.down", `{"ok":true}`),
 	)
-	n := fx.Load(t).StartNode(t, "op4", fx.NoJoin(), fx.Env("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH")), fx.Env("OP_RUNTIME", "docker"))
+	n := fx.Load(t).StartNode(t, "op4", fx.NoJoin(), fx.Env("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH")))
 	n.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(n.Home, "chief"))
 	state := filepath.Join(n.Home, ".op")
 	idBytes, _ := os.ReadFile(filepath.Join(state, "authz", "node.id"))
 	nodeID := strings.TrimSpace(string(idBytes))
 	dockerHas := func(name string) bool { return exec.Command("docker", "container", "inspect", name).Run() == nil }
 	seedRunning := func(name string, labels ...string) {
-		args := []string{"create", "--name", name}
+		args := []string{"create", "--name", name, "--label", "com.barelyworkingcode.op.driver=docker"}
 		for _, l := range labels {
 			args = append(args, "--label", l)
 		}
@@ -54,14 +54,14 @@ func TestTopicDoneOK(t *testing.T) {
 		}
 		t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
 	}
-	writeRow := func(name, topicID string) {
+	writeRow := func(name, topicID string, mounts ...any) {
 		p := filepath.Join(state, "hosts.json")
 		var doc struct{ Hosts []any }
 		if b, err := os.ReadFile(p); err == nil {
 			_ = json.Unmarshal(b, &doc)
 		}
 		doc.Hosts = append(doc.Hosts, map[string]any{"name": name, "kind": "container", "container": map[string]any{
-			"template": "worker", "image": "op-worker:abc", "lifetime": "persistent", "worker": true, "project": "p", "topic": topicID, "runtime": "docker",
+			"template": "worker", "image": "op-worker:abc", "lifetime": "persistent", "worker": true, "project": "p", "topic": topicID, "runtime": "driver:docker", "mounts": mounts,
 		}})
 		b, _ := json.Marshal(doc)
 		_ = os.WriteFile(p, b, 0o600)
@@ -76,14 +76,28 @@ func TestTopicDoneOK(t *testing.T) {
 		c, cRowless, cOptest := fx.Name(t, "clean"), fx.Name(t, "rowless"), fx.Name(t, "optest")
 		seedRunning(c, "com.barelyworkingcode.op.node-id="+nodeID, "com.barelyworkingcode.op.project=p", "com.barelyworkingcode.op.topic="+tr.ID)
 		writeRow(c, tr.ID)
-		seedRunning(cRowless, "com.barelyworkingcode.op.node-id="+nodeID, "com.barelyworkingcode.op.topic="+tr.ID)
-		seedRunning(cOptest, "com.barelyworkingcode.op.node-id="+nodeID, "com.barelyworkingcode.op.topic="+tr.ID, "com.barelyworkingcode.op.test-run=1")
+		seedRunning(cRowless, "com.barelyworkingcode.op.node-id="+nodeID, "com.barelyworkingcode.op.project=p", "com.barelyworkingcode.op.topic="+tr.ID)
+		seedRunning(cOptest, "com.barelyworkingcode.op.node-id="+nodeID, "com.barelyworkingcode.op.project=p", "com.barelyworkingcode.op.topic="+tr.ID, "com.barelyworkingcode.op.test-run=1")
 		n.MustOp(t, "topic", "done", tr.ID)
 		if got := show(t, n, tr.ID); got.Status != "done" || dockerHas(c) || hostsHas(c) || dockerHas(cRowless) || dockerHas(cOptest) {
 			t.Fatalf("clean_reap: status=%q ctr=%v row=%v rowless=%v optest=%v", got.Status, dockerHas(c), hostsHas(c), dockerHas(cRowless), dockerHas(cOptest))
 		}
 		if _, err := os.Stat(optestStatusFlag); !os.IsNotExist(err) {
 			t.Fatalf("worker.status was called on com.barelyworkingcode.op.test-run box")
+		}
+	})
+	t.Run("dirty_mounted", func(t *testing.T) {
+		// A mounted folder is the owner's own: its unsaved work does not hold the worker, and stays in the folder.
+		tr, c, file := newTopic(t, n, fx.Name(t, "tmnt")), fx.Name(t, "dirtymnt"), filepath.Join(t.TempDir(), "notes.txt")
+		if err := os.WriteFile(file, []byte("draft"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seedRunning(c, "com.barelyworkingcode.op.node-id="+nodeID, "com.barelyworkingcode.op.project=p", "com.barelyworkingcode.op.topic="+tr.ID)
+		writeRow(c, tr.ID, map[string]any{"source": filepath.Dir(file), "target": "/work", "mode": "rw"})
+		n.MustOp(t, "topic", "done", tr.ID)
+		_, archived := os.Stat(filepath.Join(state, "kept-work"))
+		if b, _ := os.ReadFile(file); string(b) != "draft" || dockerHas(c) || hostsHas(c) || !os.IsNotExist(archived) {
+			t.Fatalf("mounted worker after topic done: file %q ctr=%v row=%v kept-work: %v", b, dockerHas(c), hostsHas(c), archived)
 		}
 	})
 	t.Run("dirty_and_force", func(t *testing.T) {

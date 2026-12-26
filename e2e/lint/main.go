@@ -96,10 +96,10 @@ func run() int {
 	}
 	l.pairs()
 	l.page()
-	l.engineNames()
 	l.helpCites()
 	l.hintVerbs()
 	l.cliExamples()
+	l.swiftAwait()
 	l.coverage(have)
 	l.journeys()
 	if l.bad > 0 {

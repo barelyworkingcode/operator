@@ -28,13 +28,13 @@ type entry struct {
 	switching Terminal // the terminal toHeadless is moving back to headless; m.mu is released for part of it
 	killing   bool     // kill has the session: every other request for the name answers not_found
 
-	termCursor int // the last step of the tool's own log when the terminal started; see copyTerminalLog
+	termCursor int    // the last step of the tool's own log when the terminal started; see copyTerminalLog
+	termConv   string // the conversation termCursor was read from
 }
 
 // Manager holds the sessions of one node, by name.
 type Manager struct {
 	workerStarter     WorkerStarter
-	slotGate          SlotGate
 	ready             func() error // nil: always ready; a pinned node that has no copy of its chief's config is not
 	topicReaper       TopicContainerReaper
 	peerWorkerCleaner func(host string)
@@ -67,14 +67,17 @@ type Manager struct {
 
 	startedLive atomic.Bool // a session started that the no-live watcher has not yet counted
 
-	notices noticeState // the notice scheduler's memory
-	goalsMu sync.Mutex  // guards <stateDir>/goals.json; never nested inside m.mu
+	notices    noticeState // the notice scheduler's memory
+	asyncWaits asyncWaits  // the armed op wait --async watches
+	goalsMu    sync.Mutex  // guards <stateDir>/goals.json; never nested inside m.mu
 
 	holdMu      sync.Mutex                                                      // guards held; taken alone, so it nests inside m.mu and nothing nests inside it
 	pairs       *authz.Manager                                                  // set by Register; the sweep after a kill uses it
 	onRateLimit func(adapterName string, rls []adapter.RateLimit, at time.Time) // set once before Register
 	store       secret.Store                                                    // the node's own secret store; set once before Register, for project.start
 	held        []Secret                                                        // the node's held set (D2): in memory only, replaced by a delivery from a caller off the tailnet
+	status      statusListener
+	summary     summarizer
 }
 
 // NewManager's root is <stateDir>/sessions.
@@ -94,6 +97,9 @@ type rateLimitHook struct {
 	fn func(adapterName string, rls []adapter.RateLimit, at time.Time)
 }
 
+// coldClearHook is what a record's harness calls when its cold clear is due and it clears by restart.
+type coldClearHook struct{ fn func(rec *Record) }
+
 // OnRateLimit sets what takes the rate-limit windows the harnesses report. It is called once, before Register.
 func (m *Manager) OnRateLimit(f func(adapterName string, rls []adapter.RateLimit, at time.Time)) {
 	m.onRateLimit = f
@@ -105,6 +111,9 @@ func (m *Manager) add(rec *Record, run Running) *entry {
 	if m.onRateLimit != nil {
 		rec.rateLimit.Store(&rateLimitHook{m.onRateLimit})
 	}
+	rec.coldClear.Store(&coldClearHook{func(r *Record) {
+		_, _ = m.clearByRestart(context.Background(), r.Name(), telemetry.NewTrace(), true)
+	}})
 	if run != nil {
 		m.startedLive.Store(true)
 	}
@@ -237,6 +246,7 @@ func (m *Manager) Close(ctx context.Context) error {
 		close(m.noLiveStop)
 	}
 	m.mu.Unlock()
+	m.closeStatus()
 	return m.CloseFor(ctx, "node_down")
 }
 
@@ -348,24 +358,6 @@ func (m *Manager) gated(h serve.Handler) serve.Handler {
 		}
 		return h(ctx, req)
 	}
-}
-
-type SlotGate interface {
-	Admit(context.Context) (release func(), err error)
-}
-
-func (m *Manager) SetSlotGate(g SlotGate) { m.slotGate = g }
-
-func (m *Manager) LiveHostWorkers() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	n := 0
-	for _, e := range m.entries {
-		if e.rec.Meta().Role != SessionRoleChief && !e.rec.Status().State.Ended() {
-			n++
-		}
-	}
-	return n
 }
 
 // BusySession is a session that a restart would cut off.

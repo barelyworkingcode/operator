@@ -43,13 +43,13 @@ func waitState(t *testing.T, tab *page.Tab, state string) {
 	tab.WaitSel(t, `#backdrop[data-state="`+state+`"]`)
 }
 
-// TestBackdropMatrix: Matrix in Settings puts one fixed, click-through canvas under the app that runs, pauses for Reduce motion and goes
+// TestBackdropGlass: Image in Settings puts one fixed, click-through div under the app that runs, pauses for Reduce motion and goes
 // off under High contrast (panes opaque); Glass makes panes opaque at minimum Tint, with or without a backdrop; the power path (localStorage) and the
 // tint floor behave the same. Pane opacity falls as Tint increases; role colour is independent of the surface alpha.
 //
 // Hidden-tab pause and the OS reduced-motion setting have no headless door: owner pass on a real browser.
 // A session stand-in is opened because .pane exists only with one; the contract's "no session" would leave nothing to read alpha from.
-func TestBackdropMatrix(t *testing.T) {
+func TestBackdropGlass(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		tab, id := openTranscript(t, v)
 		if n := tab.Count(t, `#backdrop`); n != 0 {
@@ -57,28 +57,17 @@ func TestBackdropMatrix(t *testing.T) {
 		}
 		openSettings(t, tab)
 
-		choose(t, tab, "backdrop", "matrix")
+		choose(t, tab, "backdrop", "custom")
+		tab.FileInput(t, `[data-backdrop-file]`, pngFile(t, "pic.png"))
 		waitState(t, tab, "running")
-		var c struct {
-			Position, Events string
-			First            bool
-		}
-		tab.Eval(t, `(() => { const c = document.getElementById("backdrop"), cs = getComputedStyle(c);
-			return {Position: cs.position, Events: cs.pointerEvents, First: document.body.firstChild === c}; })()`, &c)
-		if c.Position != "fixed" || c.Events != "none" || !c.First {
-			t.Fatalf("backdrop canvas: position %q, pointer-events %q, first child of body %v", c.Position, c.Events, c.First)
-		}
-		var saved string
-		tab.Eval(t, `localStorage.getItem('op-page-prefs') || ""`, &saved)
-		if saved != `{"backdrop":"matrix"}` {
-			t.Fatalf("op-page-prefs after choosing Matrix is %q", saved)
-		}
-		tab.Shot(t, "matrix-running")
-
+		tab.Shot(t, "image-running")
 		choose(t, tab, "theme", "dark")
-		wantAlpha(t, tab, 0.69, "Matrix and Dark, Glass on")
+		wantAlpha(t, tab, 0.69, "Image and Dark, Glass on")
 		choose(t, tab, "glass", "off")
 		wantAlpha(t, tab, 1, "Glass off")
+		if shown(t, tab, `[data-pref-range="tint"]`) || shown(t, tab, `[data-pref-range="blur"]`) {
+			t.Fatalf("Glass off still shows the Tint or Blur slider")
+		}
 		choose(t, tab, "glass", "on")
 		wantAlpha(t, tab, 0.69, "Glass on again")
 
@@ -87,16 +76,18 @@ func TestBackdropMatrix(t *testing.T) {
 		if minimum != "0" {
 			t.Fatalf("Tint slider minimum %q, want 0", minimum)
 		}
-		tab.Fill(t, `[data-pref-range="tint"]`, "0")
-		tab.Fill(t, `[data-pref-range="blur"]`, "0")
+		slide(t, tab, "tint", "0")
+		slide(t, tab, "blur", "0")
 		wantAlpha(t, tab, 1, "minimum Tint and Blur")
-		tab.Fill(t, `[data-pref-range="tint"]`, "1")
+		slide(t, tab, "tint", "1")
 		wantAlpha(t, tab, 0.5, "Tint 1")
-		tab.Fill(t, `[data-pref-range="tint"]`, "1.8")
+		slide(t, tab, "tint", "1.8")
 		wantAlpha(t, tab, 0.1, "maximum Tint")
 		tab.Shot(t, "maximum-tint")
-		tab.Fill(t, `[data-pref-range="tint"]`, "0.62")
-		tab.Fill(t, `[data-pref-range="blur"]`, "30")
+		slide(t, tab, "tint", "0.62")
+		slide(t, tab, "blur", "30")
+		tab.WaitText(t, `[data-range-value="tint"]`, "34%")
+		tab.WaitText(t, `[data-range-value="blur"]`, "75%")
 
 		choose(t, tab, "motion", "reduce")
 		waitState(t, tab, "paused")
@@ -117,8 +108,8 @@ func TestBackdropMatrix(t *testing.T) {
 		waitState(t, tab, "running")
 		var stored string
 		tab.Eval(t, `JSON.parse(localStorage.getItem('op-page-prefs')).backdrop || ""`, &stored)
-		if stored != "matrix" {
-			t.Fatalf("backdrop in storage after High contrast and back is %q, want matrix", stored)
+		if stored != "custom" {
+			t.Fatalf("backdrop in storage after High contrast and back is %q, want custom", stored)
 		}
 
 		choose(t, tab, "backdrop", "none")
@@ -130,30 +121,22 @@ func TestBackdropMatrix(t *testing.T) {
 		}
 		tab.Eval(t, `(() => { const tint = document.querySelector('[data-pref-range="tint"]'), blur = document.querySelector('[data-pref-range="blur"]');
 			return {TintDisabled: tint.disabled, BlurDisabled: blur.disabled, Max: tint.max, Label: blur.getAttribute('aria-label')}; })()`, &controls)
-		if controls.TintDisabled || controls.BlurDisabled || controls.Max != "1.8" || !strings.Contains(controls.Label, "no backdrop") {
+		if controls.TintDisabled || !controls.BlurDisabled || controls.Max != "1.8" || !strings.Contains(controls.Label, "no backdrop") {
 			t.Fatalf("Backdrop None controls: %+v", controls)
 		}
-		tab.Fill(t, `[data-pref-range="tint"]`, "0")
+		slide(t, tab, "tint", "0")
 		wantAlpha(t, tab, 1, "Backdrop None, minimum Tint")
-		tab.Fill(t, `[data-pref-range="tint"]`, "1.8")
+		slide(t, tab, "tint", "1.8")
 		wantAlpha(t, tab, 0.1, "Backdrop None, maximum Tint")
 		tab.Shot(t, "none-maximum-tint")
 
-		var ok struct{ Low, Floor, Top, Above, Holiday bool }
-		tab.Eval(t, `({Low: opPrefs.set("tint", -0.01), Floor: opPrefs.set("tint", 0), Top: opPrefs.set("tint", 1.8), Above: opPrefs.set("tint", 1.81), Holiday: opPrefs.set("backdrop", "holiday")})`, &ok)
-		if ok.Low || !ok.Floor || !ok.Top || ok.Above || !ok.Holiday {
+		var ok struct{ Low, Floor, Top, Above bool }
+		tab.Eval(t, `({Low: opPrefs.set("tint", -0.01), Floor: opPrefs.set("tint", 0), Top: opPrefs.set("tint", 1.8), Above: opPrefs.set("tint", 1.81)})`, &ok)
+		if ok.Low || !ok.Floor || !ok.Top || ok.Above {
 			t.Fatalf("opPrefs.set accepted bounds: %+v", ok)
 		}
-		var holiday struct {
-			Tag    string
-			Canvas int
-		}
-		tab.Eval(t, `({Tag: document.getElementById("backdrop")?.tagName || "", Canvas: document.querySelectorAll("canvas#backdrop").length})`, &holiday)
-		if holiday.Tag != "DIV" || holiday.Canvas != 0 {
-			t.Fatalf("backdrop holiday draws element %q and %d canvases, want one div and no canvas", holiday.Tag, holiday.Canvas)
-		}
 
-		tab.SetStorage(t, "op-page-prefs", `{"backdrop":"matrix","tint":1.8}`)
+		tab.SetStorage(t, "op-page-prefs", `{"backdrop":"custom","tint":1.8}`)
 		tab.Reload(t)
 		if v.IsTablet() {
 			tab.WaitSel(t, `#ws .pane[data-id="p:`+id+`"]`)
@@ -165,7 +148,7 @@ func TestBackdropMatrix(t *testing.T) {
 		waitState(t, tab, "running")
 		wantAlpha(t, tab, 0.1, "seeded maximum Tint")
 
-		wantTerminalOpaque(t, v, tab, "Matrix")
+		wantTerminalOpaque(t, v, tab, "Image")
 	})
 }
 
@@ -211,90 +194,6 @@ func backdropDisplay(t *testing.T, tab *page.Tab) string {
 	return d
 }
 
-// TestBackdropHoliday: Holiday in Settings puts one fixed, click-through div (no canvas) under the app, running; it pauses for Reduce motion,
-// goes off with High contrast (panes opaque) and returns with another theme; pane frames take the Glass tint and the xterm view stays opaque.
-// The power path (localStorage, Reload) draws the same. Hidden-tab pause and the OS reduced-motion setting: owner pass (see TestBackdropMatrix).
-func TestBackdropHoliday(t *testing.T) {
-	page.Views(t, func(t *testing.T, v *page.View) {
-		tab, id := openTranscript(t, v)
-		openSettings(t, tab)
-		if got := backdropValues(t, tab); got != "none,matrix,holiday,custom" {
-			t.Fatalf("Backdrop offers %q, want none,matrix,holiday,custom", got)
-		}
-		var strips struct {
-			N      int
-			Images map[string]string
-		}
-		tab.Eval(t, `(() => { const s = [...document.querySelectorAll('#settingsPanel [data-pref="backdrop"] .ttile [data-preview]')], m = {};
-			for (const e of s) m[e.closest('[data-value]').dataset.value] = getComputedStyle(e).backgroundImage;
-			return {N: s.length, Images: m}; })()`, &strips)
-		if strips.N != 4 {
-			t.Fatalf("Backdrop shows %d preview strips, want 4", strips.N)
-		}
-		for _, k := range []string{"matrix", "holiday"} {
-			if img := strips.Images[k]; img == "" || img == "none" {
-				t.Fatalf("%s preview strip has background-image %q, want a drawn one", k, img)
-			}
-		}
-
-		choose(t, tab, "backdrop", "holiday")
-		waitState(t, tab, "running")
-		var d struct {
-			Tag, Position, Events, Kind string
-			Canvas                      int
-			First                       bool
-		}
-		tab.Eval(t, `(() => { const e = document.getElementById("backdrop"), cs = getComputedStyle(e);
-			return {Tag: e.tagName, Position: cs.position, Events: cs.pointerEvents, Kind: e.dataset.kind, First: document.body.firstChild === e,
-				Canvas: document.querySelectorAll("canvas#backdrop").length}; })()`, &d)
-		if d.Tag != "DIV" || d.Kind != "holiday" || d.Position != "fixed" || d.Events != "none" || !d.First || d.Canvas != 0 {
-			t.Fatalf("holiday backdrop: %+v, want a fixed, click-through div of kind holiday, first in body, no canvas", d)
-		}
-
-		choose(t, tab, "theme", "light")
-		waitState(t, tab, "running")
-		tab.Shot(t, v.Name+"-holiday-light")
-		choose(t, tab, "theme", "dark")
-		waitState(t, tab, "running")
-		wantAlpha(t, tab, 0.69, "Holiday and Dark, Glass on")
-		tab.Shot(t, v.Name+"-holiday-dark")
-
-		choose(t, tab, "motion", "reduce")
-		waitState(t, tab, "paused")
-		choose(t, tab, "motion", "system")
-		waitState(t, tab, "running")
-
-		choose(t, tab, "theme", "contrast")
-		waitState(t, tab, "off")
-		if shown := backdropDisplay(t, tab); shown != "none" {
-			t.Fatalf("High contrast leaves the holiday backdrop display %q, want none", shown)
-		}
-		wantAlpha(t, tab, 1, "High contrast")
-		tab.Shot(t, v.Name+"-holiday-contrast")
-		choose(t, tab, "theme", "dark")
-		waitState(t, tab, "running")
-		if shown := backdropDisplay(t, tab); shown == "none" {
-			t.Fatalf("holiday backdrop stays hidden after leaving High contrast")
-		}
-
-		tab.SetStorage(t, "op-page-prefs", `{"backdrop":"holiday","tint":0.7}`)
-		tab.Reload(t)
-		if v.IsTablet() {
-			tab.WaitSel(t, `#ws .pane[data-id="p:`+id+`"]`)
-		} else {
-			tab.WaitSel(t, `.card[data-sid="`+id+`"]`)
-			tab.Tap(t, `.card[data-sid="`+id+`"]`)
-			tab.WaitSel(t, `#ws .pane[data-id="p:`+id+`"]`)
-		}
-		waitState(t, tab, "running")
-		if n := tab.Count(t, `div#backdrop[data-kind="holiday"]`); n != 1 {
-			t.Fatalf("seeded holiday draws %d holiday divs, want 1", n)
-		}
-		wantAlpha(t, tab, 0.65, "seeded Holiday, tint 0.7")
-		wantTerminalOpaque(t, v, tab, "Holiday")
-	})
-}
-
 // pngFile is a small opaque PNG, built here so the test holds no binary.
 func pngFile(t *testing.T, name string) page.File {
 	t.Helper()
@@ -331,6 +230,9 @@ func TestBackdropCustom(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		tab, _ := openTranscript(t, v)
 		openSettings(t, tab)
+		if got := backdropValues(t, tab); got != "none,custom" {
+			t.Fatalf("Backdrop offers %q, want none,custom", got)
+		}
 		choose(t, tab, "backdrop", "custom")
 		tab.WaitSel(t, `#settingsPanel input[type=file][data-backdrop-file]`)
 		tab.WaitSel(t, `#settingsPanel button[data-backdrop-clear]`)
@@ -390,6 +292,7 @@ func TestBackdropCustom(t *testing.T) {
 		tab.Reload(t)
 		tab.WaitSel(t, `div#backdrop[data-kind="custom"]`)
 		openSettings(t, tab)
+		showPage(t, tab, "surface")
 		tab.Tap(t, `[data-backdrop-clear]`)
 		tab.WaitGone(t, `#backdrop`)
 		tab.Eval(t, storedBackdropImageJS, &stored)
@@ -405,5 +308,24 @@ func TestBackdropCustom(t *testing.T) {
 		if n := tab.Count(t, `#backdrop`); n != 0 {
 			t.Fatalf("seeded custom with no stored image draws %d backdrops, want none", n)
 		}
+
+		// A removed preset name in storage reads as None.
+		tab.SetStorage(t, "op-page-prefs", `{"backdrop":"holiday"}`)
+		tab.Reload(t)
+		tab.WaitSel(t, `#ws`)
+		if tab.Count(t, `html[data-backdrop]`) != 0 {
+			t.Fatalf("<html> carries data-backdrop after a removed preset name")
+		}
+		if n := tab.Count(t, `#backdrop`); n != 0 {
+			t.Fatalf("seeded holiday draws %d backdrops, want none", n)
+		}
 	})
+}
+
+// chooseImage picks Image in Settings and gives it a picture, so a backdrop is drawn.
+func chooseImage(t *testing.T, tab *page.Tab) {
+	t.Helper()
+	choose(t, tab, "backdrop", "custom")
+	tab.FileInput(t, `[data-backdrop-file]`, pngFile(t, "pic.png"))
+	tab.WaitSel(t, `div#backdrop[data-kind="custom"]`)
 }

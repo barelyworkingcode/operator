@@ -113,6 +113,9 @@ func Verb(deps base.Deps) base.Verb {
 			if resumed {
 				lead = "resumed " + target + "\n"
 			}
+			if res.Btw != "" {
+				return base.Result{Text: lead + strings.TrimRight(res.Btw, "\n") + "\n", Data: doc}, nil
+			}
 			if res.Queued {
 				out := lead + fmt.Sprintf("queued %s for %s: it is attached; it is delivered after the detach\n", res.MessageID, target)
 				return base.Result{Text: out, Data: doc, Exit: base.CodeQueued}, nil
@@ -265,7 +268,7 @@ func readMessage(r io.Reader, source string) (string, error) {
 // recordRemoteSend asks this node to log a send to a worker on another host in the topic that lists the worker;
 // only the worker's node saw the send. The message is delivered: a refusal or a node that cannot log leaves it so.
 func recordRemoteSend(deps base.Deps, trace string, t link.SessionTarget, target string, res session.SendResult, p session.SendParams) {
-	if t.Host == hosts.Local || res.Queued || strings.TrimSpace(p.Text) == "" {
+	if t.Host == hosts.Local || res.Queued || res.Btw != "" || strings.TrimSpace(p.Text) == "" {
 		return
 	}
 	conn, err := link.ConnectLocal(context.Background(), deps, trace)
@@ -273,9 +276,14 @@ func recordRemoteSend(deps base.Deps, trace string, t link.SessionTarget, target
 		return
 	}
 	defer conn.Close()
-	// The role table refuses a worker's or lead's topic.record, so they do not ask.
-	if who := conn.Hello.Caller; who.Role == protocol.RoleWorker || who.Lead {
+	// The role table refuses a worker's topic.record, so it does not ask. A lead's may name no topic but its own, and
+	// the table reads the message id as a topic's, so a lead leaves it out.
+	who := conn.Hello.Caller
+	if who.Role == protocol.RoleWorker {
 		return
+	}
+	if who.Lead {
+		res.MessageID = ""
 	}
 	var out session.TopicRecordResult
 	_ = conn.Call(context.Background(), "topic.record", session.TopicRecordParams{To: target, MessageID: res.MessageID, Text: p.Text}, &out)

@@ -133,7 +133,38 @@ func TestJourneyWorkerTag(t *testing.T) {
 		}
 	})
 
-	t.Run("6 a tag:op-human or unknown-tag device is never chief, lead or host node", func(t *testing.T) {
+	t.Run("6 the service methods by caller role", func(t *testing.T) {
+		// The interface and the job do not exist, so a caller the role table lets through gets not_found.
+		var topic struct{ ID, Lead string }
+		op1.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "jtws"), "--json")
+		t.Cleanup(func() { op1.Op(t, "topic", "done", topic.ID) })
+		lead := `{"id":"1","type":"request","method":"hello","params":{"proto":9,"min_proto":9,"op_version":"","commit":"","token":"` + op1.Token(topic.Lead) + `"}}`
+		job := `{"job":"` + strings.Repeat("0", 32) + `","offset":0,"data":"aGk="}`
+		for _, m := range []struct{ method, params, chief, lead, worker string }{
+			{"service.list", `{}`, "", "", "forbidden"},
+			{"service.submit", `{"interface":"none/1","type":"text/plain","size":2,"data":"aGk="}`, "not_found", "forbidden", "forbidden"},
+			{"service.put", job, "not_found", "forbidden", "forbidden"},
+			{"service.result", job, "not_found", "not_found", "not_found"},
+			{"service.cancel", job, "not_found", "forbidden", "not_found"},
+		} {
+			for role, want := range map[string]string{"chief": m.chief, "lead": m.lead, "worker": m.worker} {
+				var r map[string]any
+				if role == "lead" { // its own node knows it by its token; a peer's stamp is only that node's word
+					out := op1.MustOpStdin(t, lead+"\n"+`{"id":"2","type":"request","method":"`+m.method+`","params":`+m.params+"}\n", "node", "pipe").Stdout
+					_, reply, _ := strings.Cut(strings.TrimSpace(out), "\n")
+					_ = json.Unmarshal([]byte(reply), &r)
+				} else {
+					r, _ = w1.LoopCallHello(t, op1, `{"role":"`+role+`"}`, m.method, m.params)
+				}
+				e, _ := r["error"].(map[string]any)
+				if code, _ := e["code"].(string); r["id"] != "2" || code != want {
+					t.Errorf("%s from the %s: %v, want code %q", m.method, role, r, want)
+				}
+			}
+		}
+	})
+
+	t.Run("7 a tag:op-human or unknown-tag device is never chief, lead or host node", func(t *testing.T) {
 		for _, tag := range []string{"tag:op-human", "tag:other"} {
 			n := f.StartNode(t, "opxt", fx.NoJoin(), fx.NoTool())
 			n.MustOp(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", n.Name, "--tag", tag)

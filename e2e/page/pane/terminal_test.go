@@ -47,7 +47,12 @@ func TestTerminalInput(t *testing.T) {
 		op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name)
 		fx.Eventually(t, 30*time.Second, func() bool { return strings.Contains(screenOf(t, op1, name), "standin-term ready") })
 
-		tab, pane := v.OpenPane(t, op1, name)
+		tab, pane := v.OpenPaneWith(t, op1, name, func(tt *testing.T) *page.Tab {
+			tab := v.Open(tt)
+			// No animation frames, as in a headless page under load: the layout must settle on the timer fallback.
+			tab.InitScript(tt, `window.__raf = window.requestAnimationFrame; window.requestAnimationFrame = () => 0;`)
+			return tab
+		})
 		screen := pane + ` .term`
 		tab.WaitSel(t, screen+`[data-term="live"]`)
 
@@ -64,14 +69,19 @@ func TestTerminalInput(t *testing.T) {
 
 		typeLine(t, tab, pane, "yes")
 		fx.Eventually(t, 30*time.Second, func() bool { return strings.Contains(screenOf(t, op1, name), "standin-term got: yes") })
-
+		// Input is proven with no frames; frames return for xterm's rendering below.
+		tab.Eval(t, `(() => { window.requestAnimationFrame = window.__raf; window.__raf = undefined; return 1; })()`, new(int))
 		// a plain URL in the output opens in a new tab with noopener when clicked
 		const link = "https://example.com/x"
 		tab.Eval(t, `(() => { window.__opened = []; window.open = (...a) => { window.__opened.push(a); return null; }; return 1; })()`, new(int))
 		typeLine(t, tab, pane, link)
-		tab.Wait(t, `([sel, url]) => [...document.querySelectorAll(sel + ' .xterm-rows > div')].some(r => r.textContent.includes('got: ' + url))`, []string{screen, link})
+		// Poll on a timer: this wait must not ride on the frame polling the stub replaced.
+		tab.WaitTimer(t, `([sel, url]) => [...document.querySelectorAll(sel + ' .xterm-rows > div')].some(r => r.textContent.includes('got: ' + url))`, []string{screen, link})
+		// The phone's zoom into the pane starts late without frames and moves the link: let it start, then end, before measuring.
+		tab.Settled(t)
 		var opened [][]string
 		tab.Eval(t, `(async () => {
+			await Promise.all(document.getElementById("ws").firstChild.getAnimations().map(a => a.finished));
 			const row = [...document.querySelectorAll(`+page.JS(screen+" .xterm-rows > div")+`)].find(r => r.textContent.includes(`+page.JS("got: "+link)+`));
 			let at = row.textContent.indexOf("got: ") + 8; const w = document.createTreeWalker(row, NodeFilter.SHOW_TEXT); let n, r = document.createRange();
 			while ((n = w.nextNode()) && at >= n.length) at -= n.length;
@@ -126,12 +136,28 @@ func TestTerminalToggle(t *testing.T) {
 			tb.Tap(t, p+` [data-act="pane-menu"]`)
 			tb.Tap(t, `#hmenu [data-act="view"]`)
 		}
+		// a second window keeps the session in Chat with a draft: its composer follows attach and detach live, never reloaded
+		tab2 := v.Open(t)
+		tab2.OpenPanes(t, id)
+		if !v.IsTablet() {
+			tab2.Tap(t, card)
+		}
+		tab2.WaitSel(t, pane+` .chat:not(.tchat)`)
+		tab2.Fill(t, pane+` textarea[name=message]`, "draft")
+		composer := func(state string) {
+			t.Helper()
+			for _, c := range []string{`textarea[name=message]`, `.crow .imgbtn`, `.crow button[type=submit]`} {
+				tab2.WaitSel(t, pane+` `+c+state)
+			}
+		}
+		composer(`:not([disabled])`)
 		view(tab, pane, toTerm)
 		tab.WaitSel(t, pane+` .tchat .term[data-term="live"]`)
 		if v.IsTablet() {
 			tab.WaitSel(t, pane+` `+toTerm+`[aria-pressed="true"]`)
 		}
 		fx.Eventually(t, 30*time.Second, func() bool { return psViewers(t, op1, name) > 0 })
+		composer(`[disabled]`)
 		if r := op1.Op(t, "send", name, "queued"); r.Exit != 12 {
 			t.Fatalf("op send %s while in Terminal view: exit %d, want 12: %s%s", name, r.Exit, r.Stdout, r.Stderr)
 		}
@@ -149,6 +175,7 @@ func TestTerminalToggle(t *testing.T) {
 			tab.WaitSel(t, pane+` `+toChat+`[aria-pressed="true"]`)
 		}
 		fx.Eventually(t, 30*time.Second, func() bool { return psViewers(t, op1, name) == 0 })
+		composer(`:not([disabled])`) // Send is enabled only with text in the box, so the draft survived
 		var stored *string
 		if tab.Eval(t, `localStorage.getItem("op-page-term")`, &stored); stored != nil {
 			t.Fatalf("op-page-term after Chat: %q, want null", *stored)

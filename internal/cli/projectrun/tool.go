@@ -39,7 +39,7 @@ func refuseTerminalSecrets(p project.Project, adapterName string) error {
 
 // ProbeTool looks up toolName in the container through conn and returns the probed hosts.Tool record.
 // notFoundMsg formats the error when the tool is absent; empty defaults to "tool <name> is not installed on <host>".
-func ProbeTool(ctx context.Context, conn *client.Conn, hostName, templateName, toolName, toolPath, notFoundMsg string) (hosts.Tool, error) {
+func ProbeTool(ctx context.Context, conn *client.Conn, hostName, toolName, toolPath, notFoundMsg string) (hosts.Tool, error) {
 	var res protocol.ProbeResult
 	q := protocol.ProbeParams{Tools: []protocol.ToolQuery{{Name: toolName, Path: toolPath}}}
 	if err := conn.Call(ctx, "probe", q, &res); err != nil {
@@ -51,7 +51,7 @@ func ProbeTool(ctx context.Context, conn *client.Conn, hostName, templateName, t
 		}
 		return hosts.Tool{}, &base.Error{
 			Message: notFoundMsg,
-			Hint:    fmt.Sprintf("run: op template add %s %s, then op template build %s", templateName, toolName, templateName),
+			Hint:    fmt.Sprintf("add it to the project's environment: op project set <project> --env-tool %s=<version>", toolName),
 			Code:    base.CodeNotFound,
 		}
 	}
@@ -68,7 +68,7 @@ func resolveTool(ctx context.Context, conn *client.Conn, stateDir string, h host
 			return t, nil
 		}
 	}
-	rec, err := ProbeTool(ctx, conn, h.Name, h.Container.Template, p.Tool, p.ToolPath, "")
+	rec, err := ProbeTool(ctx, conn, h.Name, p.Tool, p.ToolPath, "")
 	if err != nil {
 		return hosts.Tool{}, err
 	}

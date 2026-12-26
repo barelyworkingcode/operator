@@ -33,6 +33,22 @@ func HumanAdmit(peer AppPeer) (label string, ok bool, reason string) {
 	return "", false, "a tag:op-human device is named human-<label>"
 }
 
+// DirectAdmit reports whether peer may use the chief's tailnet HTTPS page with no sign-in: a device HumanAdmit
+// admits, or a non-shared untagged device of login ownerLogin (never when ownerLogin is "") that would pass
+// HumanAdmit's other checks, a stable node id and hostname human-<label>.
+func DirectAdmit(ownerLogin string, peer AppPeer) (label string, ok bool, reason string) {
+	if len(peer.Tags) == 0 {
+		switch {
+		case ownerLogin == "":
+			return "", false, "owner login not set"
+		case peer.Login != ownerLogin:
+			return "", false, "login is not the owner's"
+		}
+		peer.Tags = []string{protocol.TagHuman}
+	}
+	return HumanAdmit(peer)
+}
+
 // AppPairAdmit says whether peer may begin an app pairing, and the device label to record.
 func AppPairAdmit(ownerLogin string, listed []string, peer AppPeer) (label string, ok bool, reason string) {
 	switch {

@@ -31,7 +31,9 @@ type NudgeResult struct {
 // syncNow is the peer's side of a nudge: without wait it wakes the sync job and answers {};
 // with wait it runs a sync round and answers {"detail": ...} or an error.
 func (s *Service) syncNow(ctx context.Context, req serve.Request) (any, error) {
-	var p struct{ Wait bool `json:"wait"` }
+	var p struct {
+		Wait bool `json:"wait"`
+	}
 	if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) != nil {
 		return nil, &protocol.Error{Code: protocol.CodeBadParams, Message: `config.sync params are {"wait"}`}
 	}
@@ -68,7 +70,9 @@ func (s *Service) nudge(ctx context.Context, req serve.Request) (any, error) {
 }
 
 // Nudge sends config.sync to the named online peer, or to every online peer when node is empty.
-func (s *Service) Nudge(ctx context.Context, node string) ([]NudgeResult, error) { return s.nudgePeers(ctx, node, false) }
+func (s *Service) Nudge(ctx context.Context, node string) ([]NudgeResult, error) {
+	return s.nudgePeers(ctx, node, false)
+}
 
 // NudgeIfChief sends config.sync to every online peer when this node holds the chief role.
 func (s *Service) NudgeIfChief(ctx context.Context) {
@@ -130,7 +134,9 @@ func (s *Service) nudgeOne(ctx context.Context, name string, wait bool) NudgeRes
 		return NudgeResult{Node: name, State: NudgeOffline}
 	}
 	defer conn.Close()
-	var rep struct{ Detail string `json:"detail"` }
+	var rep struct {
+		Detail string `json:"detail"`
+	}
 	if err := conn.Call(ctx, "config.sync", params, &rep); err != nil {
 		return NudgeResult{Node: name, State: NudgeFailed, Error: err.Error()}
 	}

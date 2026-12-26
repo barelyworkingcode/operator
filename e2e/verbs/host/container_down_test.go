@@ -25,5 +25,5 @@ func TestContainerDownOK(t *testing.T) {
 	if d := showHost(t, n, name); d.State != "stopped" {
 		t.Fatalf("state %q, want stopped", d.State)
 	}
-	fx.Golden(t, testContainerDownOKGolden, fx.EngineCalls(t, name), map[string]string{name: "<host>", fx.Template(t): "<tmpl>"})
+	fx.Golden(t, testContainerDownOKGolden, fx.EngineCalls(t, name), map[string]string{name: "<host>"})
 }

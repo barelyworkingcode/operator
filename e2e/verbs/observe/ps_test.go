@@ -53,6 +53,17 @@ func TestPsOK(t *testing.T) {
 	if !chief {
 		t.Fatalf("ps lists no chief: %s", r.Stdout)
 	}
+	// evidence: after a chief restart, ps warned that local did not hold its bound secrets, though the node reads them from its own store.
+	sec := fx.Name(t, "psl")
+	op1.AddSecret(t, sec, "v")
+	t.Cleanup(func() { op1.Op(t, "container", "set", "local", "--no-secret", sec) })
+	op1.MustOp(t, "container", "set", "local", "--secret", sec+"=env:OPTEST_PS_LOCAL")
+	var gap struct {
+		SecretsNotHeld json.RawMessage `json:"secrets_not_held"`
+	}
+	if r := op1.MustOpJSON(t, &gap, "ps", "local", "--json"); gap.SecretsNotHeld != nil {
+		t.Fatalf("ps local --json reports local secrets not held: %s", r.Stdout)
+	}
 	r = op1.MustOpJSON(t, &doc, "ps", op2.Name, "--json")
 	noContainer(r.Stdout)
 	found := false

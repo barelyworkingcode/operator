@@ -4,7 +4,7 @@
 const norm=t=>String(t).trim().replace(/\r\n/g,"\n");
 // ---------- send-params: the send request ----------
 function paramsOf(p){
-  const o={name:nameOfId(p.sid),text:p.text};
+  const s=S[p.sid], o=leadWakes(s) ? {name:"chief",topic:s.lead_of,text:p.text} : {name:nameOfId(p.sid),text:p.text};
   if(p.images.length) o.images=p.images.map(x=>({name:x.name,data:x.data}));
   return o;
 }
@@ -37,10 +37,13 @@ function dropGonePending(node){
   Object.keys(PEND).forEach(id=>{ if(nodeOfId(id)===node && !S[id]){ delete PEND[id]; any=true; publish("pend:"+id); } });
   if(any) unsentWrite();
 }
-function startSend(s,text,list){
+// keepDraft: a Quick Capture send, which leaves the session's own message box as it is
+function startSend(s,text,list,keepDraft){
+  const worker=s.lead_of && !list.length && !keepDraft ? pulseRoute(s,text) : "";
+  if(worker){ pulseSendWorker(s,worker,text); return; }
   const p={key:"p"+(++pendKey),sid:s.id,text,images:list.map(x=>({name:x.name,type:x.type,data:x.data,bytes:x.bytes})),nimg:list.length,
     state:"sending",why:"",reason:"",at:Date.now(),mid:"",accepted:false,psGen:0,base:(T[s.id]||{}).last||0,tries:0};
-  delete drafts[s.id]; delete unsentNote[s.id]; publish("ui:"+s.id);
+  if(!keepDraft){ delete drafts[s.id]; draftSave(s.id,true); delete unsentNote[s.id]; publish("ui:"+s.id); }
   dropSent(s.id,list);
   (PEND[s.id]||(PEND[s.id]=[])).push(p);
   unsentWrite();
@@ -51,7 +54,16 @@ function pendLive(p){ return (PEND[p.sid]||[]).includes(p); }
 async function sendPending(s,p){
   const my=++p.tries;
   try{
-    const r=await call(s.node,"send",paramsOf(p));
+    let r;
+    // an ended session is resumed once and sent to again
+    try{ r=await call(s.node,"send",paramsOf(p)); }
+    catch(e){
+      if(!e || (e.code!=="session_exited" && e.code!=="session_dead")) throw e;
+      const q=resumeReq(s);
+      await call(q.node,q.method,q.params);
+      if(my!==p.tries || !pendLive(p)) return;
+      r=await call(s.node,"send",paramsOf(p));
+    }
     if(my!==p.tries || !pendLive(p)) return;
     settleAnswer(s,p,r||{});
   }catch(e){
@@ -67,7 +79,7 @@ function settleAnswer(s,p,r){
   p.mid=typeof r.message_id==="string" ? r.message_id : "";
   p.accepted=true; p.psGen=psSeen[s.node]||0;
   p.nimg=(r.images||[]).length;
-  p.state = r.queued===true || (typeof r.state_before==="string" && r.state_before!=="idle") ? "queued" : "sending";
+  p.state = r.queued===true || (typeof r.state_before==="string" && r.state_before!=="idle") ? "queued" : "processing";
   p.why=""; p.reason="";
   unsentWrite();
   if(p.images.length && p.images.length!==(r.images||[]).length) { imgErr[s.id]=IMG_OLD_MSG; publish("ui:"+s.id); }
@@ -125,7 +137,7 @@ function pendingEntry(p,s){
     eb.addEventListener("click",()=>editPending(sessOf(s.id),p));
     act.append(rb,eb); d.appendChild(act);
   }
-  return d;
+  return pulseIsTopic(s) ? pulseAvatar(d,pulseSender("")) : d;
 }
 function retryPending(s,p){
   if(!pendLive(p)) return;
@@ -570,7 +582,9 @@ function pane(p){
   else h.innerHTML = `<span class="ptitle">${esc(label(p))}</span><span class="sp"></span>`;
   if(p.kind==="nodes") h.appendChild(pinButton());
   if(p.kind==="mockup"){ e.dataset.state="loading"; mockupHead(h,p); }
+  if(p.kind==="file"){ e.dataset.state="loading"; fileHead(h,p); }
   h.title = TAP+" to zoom";
+  if((p.kind==="file" || p.kind==="mockup") && !isNarrow()){ h.prepend(el("span","grip")); h.title = TAP+" to zoom · drag to swap"; }
   if(p.kind==="session" && !p.chief && !isNarrow()){
     h.title = TAP+" to zoom · drag to swap";
     h.tabIndex=0; h.setAttribute("role","group");
@@ -588,6 +602,7 @@ function pane(p){
   if(INPLACE.has(p.kind)) patchBody(p.kind,b);
   else if(p.kind==="session") chatBody(b,s,sx);
   else if(p.kind==="mockup") mockupBody(b,mockupOf(p.mid));
+  else if(p.kind==="file") fileBody(b,fileOf(p.fid),p.fid);
   else b.appendChild(el("div","empty-note","Open a session from Nodes"));
   e.append(h,b); e._head=h; e._body=b; return e;
 }
@@ -617,6 +632,42 @@ function mockupHead(h,p){
   x.addEventListener("click",async ev=>{
     ev.stopPropagation();
     try{ await call("","mockups",{close:p.mid}); }catch(e){ toast((e&&e.message)||"failed"); }
+  });
+  h.append(re,x);
+}
+
+// ---------- file pane header ----------
+// The title is the file name, the subtitle <host>:<path> (just the path for this node); Reload renews the link, which ends the old one, and close ends the pane on every device.
+function fileHead(h,p){
+  const f=fileOf(p.fid);
+  h.innerHTML=`<span class="ptitle">${esc(f?f.name:"File")}</span><span class="psub"></span><span class="sp"></span>`;
+  if(f){
+    const sub=h.querySelector(".psub"), full=f.host===LOCAL ? f.path : f.host+":"+f.path;
+    sub.textContent=full; sub.title=full;
+    if(/\.(md|markdown)$/i.test(f.name)){
+      const t=el("button","iconbtn filesrc",FILE_SRC.has(p.fid)?"Rendered":"Source");
+      t.dataset.act="file-source"; t.title="Toggle the source"; t.setAttribute("aria-label","Toggle the source");
+      t.addEventListener("click",ev=>{
+        ev.stopPropagation();
+        if(FILE_SRC.has(p.fid)) FILE_SRC.delete(p.fid); else FILE_SRC.add(p.fid);
+        t.textContent=FILE_SRC.has(p.fid)?"Rendered":"Source";
+        const pe=paneEl(p.id), b=pe&&pe.querySelector(":scope > .pbody");
+        if(b){ b.replaceChildren(); fileBody(b,fileOf(p.fid),p.fid); }
+      });
+      h.appendChild(t);
+    }
+  }
+  const re=el("button","iconbtn","⟳");
+  re.dataset.act="file-reload"; re.title="Reload file"; re.setAttribute("aria-label","Reload file");
+  re.addEventListener("click",async ev=>{
+    ev.stopPropagation();
+    try{ await call("","files",{renew:p.fid}); }catch(e){ toast((e&&e.message)||"failed"); }
+  });
+  const x=el("button","iconbtn","✕");
+  x.dataset.act="file-close"; x.title="Close file"; x.setAttribute("aria-label","Close file");
+  x.addEventListener("click",async ev=>{
+    ev.stopPropagation();
+    try{ await call("","files",{close:p.fid}); }catch(e){ toast((e&&e.message)||"failed"); }
   });
   h.append(re,x);
 }

@@ -13,16 +13,15 @@ import (
 	clipage "barelyworkingcode/operator/internal/cli/page"
 	"barelyworkingcode/operator/internal/cli/refusals"
 	clistart "barelyworkingcode/operator/internal/cli/start"
-	clitemplate "barelyworkingcode/operator/internal/cli/template"
 	"barelyworkingcode/operator/internal/owner"
 	"barelyworkingcode/operator/internal/testllm"
 
+	"barelyworkingcode/operator/internal/client"
 	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"barelyworkingcode/operator/internal/client"
 	"io"
 	"net"
 	"os"
@@ -34,12 +33,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"barelyworkingcode/operator/internal/adapter"
 	"barelyworkingcode/operator/internal/agent"
 	"barelyworkingcode/operator/internal/authz"
 	"barelyworkingcode/operator/internal/buildinfo"
 	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/container"
 	"barelyworkingcode/operator/internal/credslot"
+	"barelyworkingcode/operator/internal/cron"
 	"barelyworkingcode/operator/internal/fleet"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mcp"
@@ -48,6 +49,7 @@ import (
 	"barelyworkingcode/operator/internal/notify"
 	"barelyworkingcode/operator/internal/page"
 	"barelyworkingcode/operator/internal/peerworkers"
+	"barelyworkingcode/operator/internal/portmap"
 	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/projecthost"
 	"barelyworkingcode/operator/internal/protocol"
@@ -57,7 +59,6 @@ import (
 	"barelyworkingcode/operator/internal/session"
 	"barelyworkingcode/operator/internal/sweep"
 	"barelyworkingcode/operator/internal/telemetry"
-	"barelyworkingcode/operator/internal/template"
 	"barelyworkingcode/operator/internal/term"
 	"barelyworkingcode/operator/internal/usage"
 	"barelyworkingcode/operator/internal/workers"
@@ -324,6 +325,8 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 	az.SetSessions(sessions)
 	sessions.Logs(filepath.Join(deps.StateDir, "log", "op.jsonl"), tap)
 	sessions.SetSecretStore(deps.Secrets)
+	engine := service.NewEngine(service.NewStore(deps.StateDir), deps.StateDir, tap)
+	sessions.SetSummarizer(engine)
 	usageSvc := usage.NewService(tap)
 	sessions.OnRateLimit(usageSvc.Observe)
 	sessions.OnLaunchEnd(ow.EndSessionLogin)
@@ -344,6 +347,7 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 	fmt.Fprintf(out, "node running, pid %d, socket %s\n", os.Getpid(), ln.Addr())
 	meshSvc := mesh.NewService(deps.StateDir, deps.NewNet, tap)
 	slots.Dial, slots.Find = meshSvc, meshSvc.ChiefPeer
+	usageSvc.SetRelay(usageRelay(deps.StateDir, meshSvc, tap))
 	sessions.SetPeers(meshSvc)
 	sessions.SetNames(meshSvc)
 	sessions.SetChiefFinder(meshSvc)
@@ -351,6 +355,7 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 	meshSvc.SetTopicOf(sessions.TopicOf)
 	meshSvc.SetPinned(sessions.PinnedToChief)
 	sessions.SetWorkerStarter(clistart.NewWorkerStarter(deps, meshSvc.DialAs))
+	sessions.SetWaitDialer(meshSvc.DialAs)
 	pageSrc := clipage.NewSource(deps, meshSvc)
 	pageCred := ow.MintPage()
 	pageSrc.Local.SetCredential(pageCred)
@@ -363,7 +368,16 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 		DialNode: clipage.DialNode,
 		NodeName: clipage.MeshNodeName,
 		PageBase: clipage.Base(meshSvc.Name),
-		Add:      scheduler.Add,
+		Pushes:   ow.AppPushes,
+		Prune: func(r owner.AppPush, reason string) {
+			e := telemetry.Entry{Time: time.Now(), Level: "info", Op: "notify.apns.prune", Status: "ok", Trace: telemetry.NewTrace(),
+				Msg: fmt.Sprintf("pruned push registration %s (%s): %s", r.ID, r.Label, reason)}
+			if err := ow.RemoveAppPush(r.ID); err != nil {
+				e.Level, e.Status, e.Error = "error", "error", err.Error()
+			}
+			_ = tap.Log(e)
+		},
+		Add: scheduler.Add,
 	})
 	ow.SetAskHook(notifySvc.AskOwner)
 	ow.SetReleaseGrantHook(notifySvc.ReleaseAutoApproved)
@@ -381,6 +395,9 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 	}
 	if os.Getenv("OP_CONTAINER") != "1" {
 		mcpSvc.SessionProject = func(c protocol.Caller) string {
+			if c.WorkerNode() {
+				return containerProject(deps.StateDir, c)
+			}
 			if c.Remote() || c.Session == "" || c.Node == protocol.NodeUnknown || c.GUID == "" {
 				return ""
 			}
@@ -403,6 +420,7 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 		return fleet.ProjectReaches(deps.StateDir, name, strings.TrimPrefix(device, mesh.DevicePrefix))
 	}
 	mcpSvc.SetTailnet(meshSvc)
+	sessions.SetStatusTailnet(meshSvc)
 	chiefpin.SetOnSet(func() { go mcpSvc.Reconcile() })
 	chiefpin.SetContainerNode(end.grace > 0)
 	sweepSvc := newSweepService(deps, tap)
@@ -419,16 +437,15 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 	if err := scheduler.Add(node.MemLogJob(deps.StateDir)); err != nil {
 		return base.Result{}, base.Failed("report this as a bug", "node jobs: %v", err)
 	}
-	slotGate := projecthost.SlotGate{
-		StateDir: deps.StateDir, Runtimes: deps.Runtimes, HostWorkers: sessions.LiveHostWorkers,
-		NodeName: func() string {
-			cfg, _, _ := mesh.LoadConfig(deps.StateDir)
-			return cfg.Name
-		},
+	cronSvc, err := newCronService(deps.StateDir)
+	if err != nil {
+		return base.Result{}, base.Failed("report this as a bug", "schedules: %v", err)
 	}
-	sessions.SetSlotGate(slotGate)
+	if err := scheduler.Add(cronSvc.Job()); err != nil {
+		return base.Result{}, base.Failed("report this as a bug", "node jobs: %v", err)
+	}
 	selfUpgrade := &node.SelfUpgrade{}
-	fleetSvc := fleet.New(fleet.Options{StateDir: deps.StateDir, Store: deps.Secrets, Dial: meshSvc, Find: meshSvc.ChiefPeer, Zero: meshSvc.ZeroChief, Rebuild: func(_ context.Context, changed []template.Template) { clitemplate.RebuildUsed(deps, changed) }, Facts: func(ctx context.Context) protocol.NodeFacts {
+	fleetSvc := fleet.New(fleet.Options{StateDir: deps.StateDir, Store: deps.Secrets, Dial: meshSvc, Find: meshSvc.ChiefPeer, Zero: meshSvc.ZeroChief, Facts: func(ctx context.Context) protocol.NodeFacts {
 		return nodeFacts(ctx, deps.StateDir, deps.Runtimes)
 	}, Peers: meshSvc.OnlinePeers, Known: meshSvc.KnownPeer, Wake: func() { scheduler.Wake("sync") }, Upgrade: selfUpgrade, WakeUpgrade: func() { scheduler.Wake("upgrade") }, Logger: tap})
 	if err := fleetSvc.MigrateRowTools(); err != nil {
@@ -450,8 +467,20 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 			return err
 		}
 	}
+	ports := &portmap.Service{Logger: tap, StateDir: deps.StateDir, Dial: meshSvc}
 	jobs := []schedule.Job{
-		{Name: "sync", Every: fleet.PollEvery, Run: syncRun},
+		{Name: "sync", Every: fleet.PollEvery, Run: func(ctx context.Context) error {
+			err := syncRun(ctx)
+			if cfg, joined, _ := mesh.LoadConfig(deps.StateDir); !joined || !slices.Contains(cfg.Tags, protocol.TagWorker) {
+				return err
+			}
+			// A worker container joins after a share was defined, so it asks the chief for the rules.
+			chief, ferr := meshSvc.ChiefPeer(ctx, "")
+			if ferr != nil {
+				return errors.Join(err, ferr)
+			}
+			return errors.Join(err, ports.Pull(ctx, chief))
+		}},
 		{Name: "upgrade", Every: time.Minute, Run: func(ctx context.Context) error {
 			return errors.Join(fleetSvc.StageOwn(ctx), selfUpgrade.Swap(ctx))
 		}},
@@ -475,7 +504,9 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 		Jobs:     scheduler,
 		Self:     selfUpgrade,
 		Service:  underService,
-		Slots:    slotGate.Slots,
+		Slots: func(ctx context.Context) (protocol.Slots, bool, error) {
+			return projecthost.Slots(ctx, deps.StateDir, deps.Runtimes)
+		},
 
 		EndWithSession:  end.grace,
 		EndLaunchWindow: end.window,
@@ -494,16 +525,17 @@ func nodeForeground(deps base.Deps, c base.Call, end endTimes) (base.Result, err
 			}),
 			sessions,
 			meshSvc,
+			cronSvc,
 			fleetSvc,
 			&credslot.Service{StateDir: deps.StateDir, Store: secret.NewFileStore(deps.StateDir), Logger: tap},
+			ports,
 			service.NewRegistry(service.NewStore(deps.StateDir), tap),
-			service.NewEngine(service.NewStore(deps.StateDir), deps.StateDir, tap),
+			engine,
 			mcpSvc,
 			agent.NewService(deps.StateDir, tap),
 			auth.LoginService{Owner: ow, Sessions: sessions},
 			usageSvc,
 			sweepSvc,
-			clitemplate.NewBuildService(deps, tap),
 			host.NewRunService(deps),
 			host.NewRetireService(deps, tap),
 			scheduler,
@@ -788,4 +820,76 @@ func nodeFacts(ctx context.Context, stateDir string, resolve container.Resolver)
 		f.Tools = fleet.ToolVersions(ctx, queries)
 	}
 	return f
+}
+
+// containerProject is the project whose MCP grants a worker container of this node may use; "" for none.
+// The tailnet's device id decides, because a container could take a device name that is free.
+func containerProject(stateDir string, c protocol.Caller) string {
+	file, err := hosts.Load(stateDir)
+	if err != nil {
+		return ""
+	}
+	h, ok := file.Find(strings.TrimPrefix(c.Device, mesh.DevicePrefix))
+	if !ok || h.Container == nil || !h.Container.MCPGrants || c.DeviceID == "" || h.Container.PeerID != c.DeviceID {
+		return ""
+	}
+	return h.Container.Project
+}
+
+// usageRelay carries a claude report of this node's sessions to the chief node: the pinned chief when this node has
+// one, else the one peer that answers as chief. A node with no chief to reach relays nothing.
+func usageRelay(stateDir string, peers *mesh.Service, tap telemetry.Logger) func(string, []adapter.RateLimit) {
+	return func(adapterName string, rls []adapter.RateLimit) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		chief, pinned, _ := chiefpin.Pinned(stateDir)
+		if !pinned {
+			var err error
+			if chief, err = peers.ChiefPeer(ctx, ""); err != nil {
+				return
+			}
+		}
+		type window struct {
+			Window   string  `json:"window"`
+			Used     float64 `json:"used"`
+			ResetsAt int64   `json:"resets_at"`
+		}
+		p := struct {
+			Adapter string   `json:"adapter"`
+			Windows []window `json:"windows"`
+		}{Adapter: adapterName}
+		for _, rl := range rls {
+			p.Windows = append(p.Windows, window{rl.Window, rl.Used, rl.ResetsAt})
+		}
+		err := func() error {
+			conn, err := peers.DialPeer(ctx, chief)
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			return conn.Call(ctx, "usage.observe", p, nil)
+		}()
+		if err != nil {
+			_ = tap.Log(telemetry.Entry{Time: time.Now(), Level: "warn", Op: "usage.relay", Status: "error", Msg: "usage.relay", Error: chief + ": " + err.Error(), Trace: telemetry.NewTrace()})
+		}
+	}
+}
+
+// newCronService makes the schedules service whose runs execute as child ops of this node. A child never inherits
+// the node's session credentials, so it acts as the operator at a shell.
+func newCronService(stateDir string) (*cron.Service, error) {
+	op, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("find the op executable: %w", err)
+	}
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		for _, name := range []string{session.TokenEnv, session.SessionEnv, session.RoleEnv, owner.CredentialEnv} {
+			if strings.HasPrefix(kv, name+"=") {
+				return true
+			}
+		}
+		return false
+	})
+	exe := cron.Exec{Op: op, Env: env}
+	return cron.New(stateDir, exe.Run, exe.Notice), nil
 }

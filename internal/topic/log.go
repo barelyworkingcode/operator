@@ -24,12 +24,13 @@ type Line struct {
 	Kind string    `json:"kind"` // "message" | "tool" | "event"
 	Time time.Time `json:"time"` // UTC
 
-	ID          string `json:"id,omitempty"`           // message: the node's message id
-	From        string `json:"from,omitempty"`         // message: as the wrapper names it, "operator" or "<node>/<session>"
-	FromSession string `json:"from_session,omitempty"` // message: the real session; "" for the operator
-	To          string `json:"to,omitempty"`           // message: as addressed
-	ToSession   string `json:"to_session,omitempty"`   // message: the real session behind To
-	Text        string `json:"text,omitempty"`
+	ID          string   `json:"id,omitempty"`           // message: the node's message id
+	From        string   `json:"from,omitempty"`         // message: as the wrapper names it, "operator" or "<node>/<session>"
+	FromSession string   `json:"from_session,omitempty"` // message: the real session; "" for the operator
+	To          string   `json:"to,omitempty"`           // message: as addressed
+	ToSession   string   `json:"to_session,omitempty"`   // message: the real session behind To
+	Text        string   `json:"text,omitempty"`
+	Entries     *Entries `json:"entries,omitempty"` // message: a worker's reply, the transcript entries of its turn
 
 	Session string `json:"session,omitempty"` // tool and event: "<node>/<name>"
 
@@ -41,6 +42,12 @@ type Line struct {
 
 	Event  string `json:"event,omitempty"` // "start" | "stop" | "resume"
 	Reason string `json:"reason,omitempty"`
+}
+
+// Entries is a range of a session's transcript entries, first to last, both included.
+type Entries struct {
+	First int `json:"first"`
+	Last  int `json:"last"`
 }
 
 // Log is the message logs of one node. It has Append and Read and nothing else: no method truncates,

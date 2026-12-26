@@ -468,7 +468,9 @@ type pendingAudit struct {
 var auditPending = pendingQueue[pendingAudit]{
 	file:     auditPendingFile,
 	useTrash: true,
-	same:     func(a, b pendingAudit) bool { return a.Entry.EventID == b.Entry.EventID && a.Entry.Outcome == b.Entry.Outcome },
+	same: func(a, b pendingAudit) bool {
+		return a.Entry.EventID == b.Entry.EventID && a.Entry.Outcome == b.Entry.Outcome
+	},
 }
 
 // queueAudit keeps a foreign row in the worker's folder until its coordinator has it.

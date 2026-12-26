@@ -1,6 +1,6 @@
 package page
 
-// View is one browser context's options. These are the only two views of the page suite and this is the only file that holds their numbers.
+// View is one browser context's options. The page suite runs two views; this is the only file that holds view numbers.
 type View struct {
 	Name   string
 	Width  int
@@ -18,3 +18,6 @@ var views = []View{phone, tablet}
 
 // IsTablet reports whether this is the tablet view. A test of a mouse-only interaction returns early on the phone, with a comment.
 func (v *View) IsTablet() bool { return !v.Touch }
+
+// Between is a window just over the page's 640 px breakpoint, where the workspace is narrower than 640 px. It is not in the suite; one test opens it.
+var Between = View{Name: "between", Width: 660, Height: 800, Scale: 1}

@@ -2,11 +2,12 @@
 package wait
 
 // verb: wait
-// owns: internal/cli/wait/, internal/session/wait.go, internal/session/stall.go, internal/session/manager.go
+// owns: internal/cli/wait/, internal/session/wait.go, internal/session/wait_async.go, internal/session/stall.go, internal/session/manager.go
 
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"barelyworkingcode/operator/e2e/fx"
 )
@@ -51,6 +52,10 @@ func TestWaitStalled(t *testing.T) {
 	if r := op1.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 9 {
 		t.Fatalf("exit %d, want 9: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}
+	// A worker's stall is reported only: the node does not stop it.
+	if row, ok := op1.Ps(t, name); !ok || row.State != "stalled" {
+		t.Fatalf("worker after its stall: %+v, want stalled", row)
+	}
 }
 
 // TestWaitDead: a session whose tool crashed ends the wait with 10.
@@ -65,4 +70,42 @@ func TestWaitDead(t *testing.T) {
 	if r := op1.Op(t, "wait", name, "--timeout", "30s"); r.Exit != 10 {
 		t.Fatalf("exit %d, want 10: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}
+}
+
+// TestWaitAsync: op wait --async returns at once, and the node sends the calling session one notice: wait when the
+// target is idle, dead, on a peer, or still busy when --timeout passes.
+//
+// evidence: agy chiefs stayed busy for 8-20 minutes while a background op wait held their turn open.
+func TestWaitAsync(t *testing.T) {
+	t.Parallel()
+	f := fx.Load(t)
+	op1, op2 := f.Node(0), f.Node(1)
+	idle := op1.Session(t)
+	op1.MustOp(t, "send", idle, "hello")
+	op1.MustOp(t, "wait", idle, "--timeout", "30s")
+	dead := op1.Session(t)
+	op1.MustOp(t, "send", dead, "standin crash")
+	held := op1.Session(t)
+	op1.Hold(t, held)
+	remote := op2.Name + "/" + op2.Session(t)
+
+	want := map[string]string{"local/" + idle: "answered", "local/" + dead: "dead", remote: "answered", "local/" + held: "timeout"}
+	for _, args := range [][]string{{"local/" + idle}, {"local/" + dead}, {remote}, {"local/" + held, "--timeout", "2s"}} {
+		var res struct{ Target string }
+		op1.MustAsWorker(t, "chief", append(append([]string{"wait"}, args...), "--async", "--json")...).JSON(t, &res)
+		if want[res.Target] == "" {
+			t.Fatalf("op wait %s --async: target %q", args[0], res.Target)
+		}
+	}
+	missing := func() []string {
+		peek := op1.Op(t, "peek", "chief", "-n", "1000").Stdout
+		var out []string
+		for target, outcome := range want {
+			if !strings.Contains(peek, target+": "+outcome) {
+				out = append(out, target+": "+outcome)
+			}
+		}
+		return out
+	}
+	fx.Eventually(t, 60*time.Second, func() bool { return len(missing()) == 0 })
 }

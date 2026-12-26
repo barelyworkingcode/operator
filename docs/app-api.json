@@ -18,6 +18,8 @@
     "refusals",
     "rename",
     "resume",
+    "schedule.ls",
+    "schedule.rm",
     "send",
     "service.cancel",
     "service.list",
@@ -34,6 +36,7 @@
     "topic.ls",
     "topic.new",
     "topic.reopen",
+    "topic.summary",
     "transcript"
   ],
   "terminal_controls": [

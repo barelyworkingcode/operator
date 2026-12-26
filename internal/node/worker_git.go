@@ -33,7 +33,7 @@ cd /work
 git fetch --quiet /mirror '+refs/remotes/origin/*:refs/remotes/origin/*'
 if [ -n "$1" ]; then git checkout --quiet -B "$1" "$2"; else git checkout --quiet --detach "$2"; fi
 if [ -n "$3" ]; then git remote set-url origin "$3"; else git remote remove origin; fi
-git config --global credential.helper ''
+git config --global --replace-all credential.helper ''
 git config --global credential.https://github.com.helper '!op git-credential'
 git config --global url.https://github.com/.insteadOf git@github.com:
 git config --global --add url.https://github.com/.insteadOf ssh://git@github.com/

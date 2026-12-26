@@ -33,13 +33,12 @@ type hostStopped struct {
 }
 
 type hostDestroyed struct {
-	Container     *string   `json:"container"`
-	Volume        *string   `json:"volume"`
-	NodeVolume    *string   `json:"node_volume,omitempty"`
-	Device        *string   `json:"device,omitempty"`
-	NodeLeft      *bool     `json:"node_left,omitempty"`
-	RegistryEntry bool      `json:"registry_entry"`
-	Images        *[]string `json:"images,omitempty"` // set by host rm of a container host
+	Container     *string `json:"container"`
+	Volume        *string `json:"volume"`
+	NodeVolume    *string `json:"node_volume,omitempty"`
+	Device        *string `json:"device,omitempty"`
+	NodeLeft      *bool   `json:"node_left,omitempty"`
+	RegistryEntry bool    `json:"registry_entry"`
 }
 
 type hostKept struct {
@@ -69,20 +68,18 @@ type hostAdded struct {
 }
 
 type hostShow struct {
-	Name             string        `json:"name"`
-	Kind             string        `json:"kind"`
-	State            string        `json:"state"`
-	Template         string        `json:"template"`
-	TemplateRevision string        `json:"template_revision"`
-	Image            string        `json:"image"`
-	Lifetime         string        `json:"lifetime"`
-	Runtime          string        `json:"runtime"`
-	Isolation        string        `json:"isolation"`
-	Volume           *string       `json:"volume"`
-	CPUs             int           `json:"cpus"`
-	Memory           string        `json:"memory"`
-	Mounts           []hosts.Mount `json:"mounts"`
-	Writable         []string      `json:"writable"`
+	Name      string        `json:"name"`
+	Kind      string        `json:"kind"`
+	State     string        `json:"state"`
+	Image     string        `json:"image"`
+	Lifetime  string        `json:"lifetime"`
+	Runtime   string        `json:"runtime"`
+	Isolation string        `json:"isolation"`
+	Volume    *string       `json:"volume"`
+	CPUs      int           `json:"cpus"`
+	Memory    string        `json:"memory"`
+	Mounts    []hosts.Mount `json:"mounts"`
+	Writable  []string      `json:"writable"`
 	// NotApplied names the spec fields the host's engine cannot honour; Docker honours all of them.
 	NotApplied []string `json:"not_applied,omitempty"`
 
@@ -98,15 +95,17 @@ func Verb(deps base.Deps) base.Verb {
 		Subs: []base.Verb{
 			{
 				Name:    "add",
-				Summary: "make a stopped container host from a template, or register a node on the tailnet",
-				Usage:   "op container add container <name> --template <t> [--mount " + hostenv.MountForm + "]... [--ephemeral] [--json] | op container add node <name> [--json]",
+				Summary: "make a stopped container host, or register a node on the tailnet",
+				Usage:   "op container add container <name> [--image <ref>] [--cpus <n>] [--memory <size>] [--mount " + hostenv.MountForm + "]... [--ephemeral] [--json] | op container add node <name> [--json]",
 				Args: []base.Arg{
 					{Name: "kind", Summary: "the host kind: container or node", Required: true},
 					nameArg,
 				},
 				Flags: []base.Flag{
-					{Name: "--template", Value: "t", Summary: "the template to make the container from"},
-					{Name: "--mount", Value: hostenv.MountForm, Summary: "add a mount to the template's; the mode is required; repeatable", Repeat: true},
+					{Name: "--image", Value: "ref", Summary: "the image to run; default: the engine's own"},
+					{Name: "--cpus", Value: "n", Summary: "CPUs of the container; default 4"},
+					{Name: "--memory", Value: "size", Summary: "memory of the container, e.g. 2g; default 2g"},
+					{Name: "--mount", Value: hostenv.MountForm, Summary: "add a mount; the mode is required; repeatable", Repeat: true},
 					{Name: "--ephemeral", Summary: "no /work volume; container down destroys the container"},
 				},
 				Handler: hostAdd(deps),
@@ -116,7 +115,7 @@ func Verb(deps base.Deps) base.Verb {
 				Summary: "start a host's container",
 				Usage:   "op container up <name> [--json]",
 				Args:    []base.Arg{nameArg},
-				Handler: hostUp(deps),
+				Handler: onNodes(deps, "up", hostUp(deps)),
 			},
 			{
 				Name:    "down",
@@ -201,7 +200,7 @@ func hostUp(deps base.Deps) func(base.Call) (base.Result, error) {
 			}
 			defer release()
 			defer conn.Close()
-			tn, err := hostjoin.HostJoinTailnet(ctx, deps, h, conn)
+			tn, err := hostjoin.HostJoinTailnet(ctx, deps, h, true, c.Trace, conn)
 			if err != nil {
 				return base.Result{}, err
 			}
@@ -313,7 +312,7 @@ func hostShowHandler(deps base.Deps) func(base.Call) (base.Result, error) {
 		}
 		cc := h.Container
 		doc := hostShow{
-			Name: h.Name, Kind: h.Kind, State: state, Template: cc.Template, TemplateRevision: cc.TemplateRevision,
+			Name: h.Name, Kind: h.Kind, State: state,
 			Image: cc.Image, Lifetime: cc.Lifetime, Runtime: cc.RuntimeName(), Isolation: hostenv.IsolationName(rt), CPUs: cc.CPUs, Memory: cc.Memory,
 			Mounts: cc.Mounts, Writable: []string{}, Secrets: vault.OrEmpty(h.Secrets),
 		}
@@ -366,8 +365,8 @@ func hostShowText(d hostShow) string {
 	if d.Volume != nil {
 		volume = *d.Volume
 	}
-	fmt.Fprintf(&b, "template: %s\nrevision: %s\nimage: %s\nlifetime: %s\nisolation: %s\nvolume: %s\ncpus: %s\nmemory: %s\n",
-		d.Template, d.TemplateRevision, d.Image, d.Lifetime, d.Isolation, volume, cpus, memory)
+	fmt.Fprintf(&b, "image: %s\nlifetime: %s\nisolation: %s\nvolume: %s\ncpus: %s\nmemory: %s\n",
+		d.Image, d.Lifetime, d.Isolation, volume, cpus, memory)
 	for _, m := range d.Mounts {
 		fmt.Fprintf(&b, "mount: %s:%s:%s  origin: %s\n", m.Source, m.Target, m.Mode, m.Origin)
 	}
@@ -383,7 +382,7 @@ func hostShowText(d hostShow) string {
 	return b.String() + vault.SecretLines(d.Secrets)
 }
 
-// onNodes is show, down or rm on the chief node for a name its own hosts.json lacks: each node row is asked,
+// onNodes is show, up, down or rm on the chief node for a name its own hosts.json lacks: each node row is asked,
 // and a name no node holds goes to the local handler, which answers as it always has.
 func onNodes(deps base.Deps, verb string, local func(base.Call) (base.Result, error)) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
@@ -397,12 +396,25 @@ func onNodes(deps base.Deps, verb string, local func(base.Call) (base.Result, er
 			return local(c)
 		}
 		_, destroy := c.Flags["--destroy"]
+		nodeLines := func(r runResult) string {
+			return r.Node + ": " + strings.ReplaceAll(strings.TrimSuffix(r.Text, "\n"), "\n", "\n"+r.Node+": ")
+		}
 		if verb == "rm" && destroy {
-			if err := link.AllowSensitive(deps, c, "op container rm "+name+" --destroy"); err != nil {
-				return base.Result{}, err
-			}
 			if err := base.Confirm(deps, c, "container rm --destroy", "remove host "+name+" and its volumes on every node that holds it for good?",
 				"pass --yes to confirm: op container rm "+name+" --destroy --yes"); err != nil {
+				return base.Result{}, err
+			}
+			// The root chief and a topic's PM first remove a worker row of that name with no ask; each node checks the row.
+			if chief, topic := workerDestroyer(deps, c); chief || topic != "" {
+				rs, err := runOnNodes(deps, c.Trace, runParams{Verb: verb, Name: name, Destroy: true, Worker: true})
+				if err != nil {
+					return base.Result{}, err
+				}
+				if slices.ContainsFunc(rs, func(r runResult) bool { return r.State == runOK }) {
+					return nodesResult(rs, nodeLines), nil
+				}
+			}
+			if err := link.AllowSensitive(deps, c, "op container rm "+name+" --destroy"); err != nil {
 				return base.Result{}, err
 			}
 			// The owner answered once; the local fallback must not ask again.
@@ -417,9 +429,7 @@ func onNodes(deps base.Deps, verb string, local func(base.Call) (base.Result, er
 		if !slices.ContainsFunc(rs, func(r runResult) bool { return r.State == runOK || r.State == runFailed }) {
 			return local(c)
 		}
-		return nodesResult(rs, func(r runResult) string {
-			return r.Node + ": " + strings.ReplaceAll(strings.TrimSuffix(r.Text, "\n"), "\n", "\n"+r.Node+": ")
-		}), nil
+		return nodesResult(rs, nodeLines), nil
 	}
 }
 
@@ -453,9 +463,27 @@ func hostLs(deps base.Deps) func(base.Call) (base.Result, error) {
 func lsLines(node string, doc lsDocument) string {
 	var b strings.Builder
 	for _, h := range doc.Hosts {
-		fmt.Fprintf(&b, "%s  %s  %s\n", node, h.Name, h.Template)
+		fmt.Fprintf(&b, "%s  %s\n", node, h.Name)
 	}
 	return b.String()
+}
+
+// UpOnNodes starts host name on the node that holds it and sends that node alone a join key; false when none did.
+func UpOnNodes(deps base.Deps, trace, name string) (bool, error) {
+	rs, err := runOnNodes(deps, trace, runParams{Verb: "up", Name: name})
+	i := slices.IndexFunc(rs, func(r runResult) bool { return r.State == runOK })
+	if err != nil || i < 0 {
+		return false, err
+	}
+	key, ok, err := vault.WorkerJoinKey(context.Background(), deps)
+	if err != nil || !ok {
+		return err == nil, err
+	}
+	var r runResult
+	if err = link.CallNode(deps, rs[i].Node, trace, "container.run", runParams{Verb: "up", Name: name, TailnetKey: key}, &r); err == nil && r.State != runOK {
+		err = base.Failed("run: op container show "+name, "%s: %s", rs[i].Node, r.Reason)
+	}
+	return err == nil, err
 }
 
 // runOnNodes calls container.run on each node row; a node that refuses the caller ends the run with exit 13.

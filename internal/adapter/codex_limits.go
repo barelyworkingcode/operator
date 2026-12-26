@@ -82,7 +82,7 @@ func parseCodexLimits(b []byte) ([]LimitWindow, int64, error) {
 		if w == nil {
 			continue
 		}
-		wins = append(wins, LimitWindow{Name: codexLimitName(w.Mins), Label: codexLimitLabel(w.Mins), Used: w.Used, ResetsAt: w.ResetsAt})
+		wins = append(wins, LimitWindow{Name: codexLimitName(w.Mins), Label: codexLimitLabel(w.Mins), Used: w.Used, ResetsAt: w.ResetsAt, Mins: w.Mins})
 	}
 	if len(wins) == 0 {
 		return nil, 0, ErrNoLimits

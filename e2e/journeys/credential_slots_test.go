@@ -32,7 +32,7 @@ func TestJourneyCredentialSlots(t *testing.T) {
 	dir := t.TempDir()
 	sum := sha256.Sum256([]byte(value))
 	digest := hex.EncodeToString(sum[:])
-	for _, a := range [][]string{{"node", "add", opn.Name}, {"node", "set", opn.Name, "--isolation", "container", "--offers", "container=docker"}} {
+	for _, a := range [][]string{{"node", "add", opn.Name}, {"node", "set", opn.Name, "--isolation", "container", "--offers", "container=driver:docker"}} {
 		opc.MustOp(t, a...)
 	}
 	authFile := filepath.Join(opn.Home, ".codex", "auth.json")
@@ -132,7 +132,7 @@ func TestJourneyCredentialSlots(t *testing.T) {
 	oph := f.StartNode(t, "oph", fx.NoJoin(), fx.NoTool())
 	oph.MustOp(t, "node", "join", "--loop", net, "--name", oph.Name, "--tag", "tag:op")
 	opc.MustOp(t, "node", "add", oph.Name)
-	opc.MustOp(t, "node", "set", oph.Name, "--isolation", "host", "--offers", "container=docker")
+	opc.MustOp(t, "node", "set", oph.Name, "--isolation", "host", "--offers", "container=driver:docker")
 	hostFile := filepath.Join(oph.Home, agyRel)
 	hostStart := func(t *testing.T, name, cmd string) {
 		t.Helper()

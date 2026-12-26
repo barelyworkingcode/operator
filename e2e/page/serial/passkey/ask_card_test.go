@@ -107,6 +107,12 @@ func TestAskCard(t *testing.T) {
 				sel := `[data-part="ask"][data-ask-id="` + id + `"] [data-act="allow"]`
 				tab.Clock(t, 5*time.Second)
 				tab.WaitSel(t, sel)
+				// A pending owner ask counts under Status, Needs you, as it shows in the strip.
+				var needs string
+				fx.Eventually(t, 20*time.Second, func() bool {
+					tab.Eval(t, `[...document.querySelectorAll(".stats .stat")].filter(s => s.querySelector(".l").textContent.trim() === "Needs you").map(s => s.querySelector(".n").textContent.trim()).join("")`, &needs)
+					return needs != "" && needs != "0" && needs != "–"
+				})
 				tab.Tap(t, sel)
 				if r := p.Wait(t); r.Exit != 0 {
 					t.Fatalf("release grant after Allow: exit %d, want 0: %s%s", r.Exit, r.Stdout, r.Stderr)
@@ -130,6 +136,24 @@ func TestAskCard(t *testing.T) {
 				}
 				op1.MustOp(t, "owner", "approve", "--release-grant", "--no")
 				fx.Eventually(t, 20*time.Second, func() bool { return !active() })
+			})
+			// The app's web view refuses WebAuthn with NotAllowedError; there Allow answers on the page socket. One view is enough.
+			if !v.Touch {
+				return
+			}
+			t.Run("app_allow", func(t *testing.T) {
+				tab.IOSHost(t)
+				tab.InitScript(t, `navigator.credentials.get = () => Promise.reject(new DOMException("refused", "NotAllowedError"));`)
+				tab.Reload(t)
+				tab.WaitSel(t, "#ws")
+				p, name, id := card(t, "allow")
+				if r := p.Wait(t); r.Exit != 0 {
+					t.Fatalf("secret rm after Allow in the app: exit %d, want 0: %s%s", r.Exit, r.Stdout, r.Stderr)
+				}
+				if has(name) {
+					t.Fatalf("secret %s is still there after Allow in the app", name)
+				}
+				expectNotice(t, id, "allow", name)
 			})
 		})
 	}

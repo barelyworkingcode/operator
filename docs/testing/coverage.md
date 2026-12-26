@@ -3,7 +3,7 @@
 ## Method
 - `optest run --full --cover` (and `optest build --cover`) builds `op` and `op-next` with `go build -cover -coverpkg=./...`. The stand-in, the fixture
   and the test binaries are built plain, so only the real `op` is measured.
-- `--cover` is refused with `--in-place` and with `--kvm`.
+- `--cover` is refused with `--in-place`.
 - The runner sets `GOCOVERDIR=/cover` in the environment of every command it runs in the box, so every `op` process (CLI calls, node daemons, sessions,
   the upgraded build) writes there. Before the box goes down the runner stops each node with its credential (a daemon writes its counters only on a
   normal exit), then copies `/cover` to `./cover-<run>/` on the host (git-ignored).

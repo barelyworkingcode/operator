@@ -2,7 +2,7 @@
 package node
 
 // verb: node pipe
-// owns: internal/cli/node/node.go, internal/node/channel.go, internal/node/peer.go
+// owns: internal/cli/node/node.go, internal/node/peer.go
 
 import (
 	"encoding/json"

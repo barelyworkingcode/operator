@@ -93,6 +93,10 @@ func (m *Manager) startContainerWorker(ctx context.Context, caller protocol.Call
 	}
 	p.Secrets, p.ConfigSecrets, p.Git = nil, nil, nil
 	p.TailnetKey, p.TopicRoute = "", ""
+	p.MCPProject = p.mcpProject // the caller's own mcp_project counts only once start has cleared it
+	if p.projectStart {
+		p.MCPProject = p.project
+	}
 	if caller.Remote() && caller.Privileged() {
 		req.TopicNode = caller.Node
 	}

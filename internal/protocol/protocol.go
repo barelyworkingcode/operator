@@ -121,6 +121,8 @@ type HelloResult struct {
 	OwnerLoginSet *bool `json:"owner_login_set,omitempty"`
 	// Containers are the tailnet names of the node's container rows in its hosts.json.
 	Containers []string `json:"containers,omitempty"`
+	// ContainerKinds maps a container's tailnet name to container or vm, where the node knows it.
+	ContainerKinds map[string]string `json:"container_kinds,omitempty"`
 }
 
 // ContainsWrapperMarker is true when text holds an op wrapper tag, opening or closing, in any case.
@@ -165,6 +167,9 @@ type Caller struct {
 	Device string   `json:"device,omitempty"`
 	Login  string   `json:"login,omitempty"`
 	Tags   []string `json:"tags,omitempty"`
+
+	// DeviceID is the tailnet's stable id of Device, from WhoIs; never read from the wire.
+	DeviceID string `json:"-"`
 
 	// Human is true when the call came from the human: a login, the page credential, or a peer's operator stamp.
 	// Internal marks a call the node makes for itself. Neither is ever read from the wire.

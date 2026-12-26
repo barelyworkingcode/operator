@@ -258,7 +258,8 @@ func (s *piState) turn(text string) bool {
 			emit(map[string]any{"type": "tool_execution_start", "toolCallId": id, "toolName": "bash", "args": args})
 			emit(map[string]any{"type": "tool_execution_update", "toolCallId": id, "toolName": "bash", "args": args})
 			interrupted := waitFifo(fifo)
-			emit(map[string]any{"type": "tool_execution_end", "toolCallId": id, "toolName": "bash", "isError": interrupted})
+			result := map[string]any{"content": []any{map[string]any{"type": "text", "text": "ok: " + strings.TrimSpace(cmdLine)}}}
+			emit(map[string]any{"type": "tool_execution_end", "toolCallId": id, "toolName": "bash", "result": result, "isError": interrupted})
 			if interrupted {
 				s.assistant([]any{}, u, "aborted", "")
 				return true
@@ -271,4 +272,19 @@ func (s *piState) turn(text string) bool {
 	}
 	s.assistant([]any{map[string]any{"type": "text", "text": reply}}, u, "stop", "")
 	return false
+}
+
+// piTyped logs each line of standin-typed in the working folder to a pi session file of the conversation, as pi writes it
+// in its terminal: a user message and the assistant's reply "typed: <line>".
+func piTyped(id string) {
+	home, _ := os.UserHomeDir()
+	path := filepath.Join(home, ".pi", "agent", "sessions", "standin", "0_"+id+".jsonl")
+	for _, l := range readLines("standin-typed") {
+		for _, m := range [][2]string{{"user", l}, {"assistant", "typed: " + l}} {
+			b, _ := json.Marshal(map[string]any{"type": "message", "message": map[string]any{
+				"role": m[0], "content": []any{map[string]any{"type": "text", "text": m[1]}},
+			}})
+			appendLine(path, string(b))
+		}
+	}
 }

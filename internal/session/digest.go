@@ -197,7 +197,7 @@ func (m *Manager) flushWake() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), digestWithin)
 	defer cancel()
-	if err := m.noticeChief(NoticeCatchup, m.catchupText(crashed)+m.digest(ctx, time.Now())); err != nil {
+	if _, _, err := m.noticeTarget(m.noticesTo(rec.Name()), NoticeCatchup, m.catchupText(crashed)+m.digest(ctx, time.Now())); err != nil {
 		m.log(rec.Name(), "session.notice", "error", "cannot send the catchup notice to the chief", "", err)
 		return
 	}

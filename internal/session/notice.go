@@ -33,7 +33,9 @@ const (
 	NoticeWake      = "wake"
 	NoticeGoals     = "goals"
 	NoticeRestarted = "restarted"
+	NoticeRecovered = "recovered"
 	NoticeApproval  = "approval"
+	NoticeWait      = "wait"
 
 	waitWhatRunes = 80
 	minWatchTime  = time.Second
@@ -47,6 +49,7 @@ type watchConfig struct {
 	FinishedGrace time.Duration
 	Tick          time.Duration
 	GoalRemind    time.Duration
+	NoticesTarget string
 }
 
 func defaultWatchConfig() watchConfig {
@@ -85,11 +88,19 @@ func loadWatchConfig(stateDir string) (watchConfig, error) {
 	slices.Sort(keys)
 	for _, k := range keys {
 		dst, ok := fields[k]
-		if k == "keepwarm" {
+		if k == "keepwarm" || k == "notices_target" {
 			ok = true
 		}
 		if !ok {
 			return cfg, fmt.Errorf("%s: unknown key %q", path, k)
+		}
+		if k == "notices_target" {
+			var s *string
+			if err := json.Unmarshal(raw[k], &s); err != nil || s == nil {
+				return cfg, fmt.Errorf("%s: notices_target must be a session name string", path)
+			}
+			cfg.NoticesTarget = *s
+			continue
 		}
 		if k == "keepwarm" {
 			var ignored bool // accepted, no effect
@@ -136,12 +147,16 @@ type noticeState struct {
 	// runs holds, per local session, the idle stretch a background run was seen in; wokeAt is the last wake tick.
 	runs   map[string]runSeen
 	wokeAt time.Time
+	// shown holds, per local session, the run its ps row carries.
+	shown map[string]runShown
 
 	goalNoticedSince    time.Time
 	goalReadErr         string
 	goalResumeAttempts  []time.Time
 	goalResumeTurns     int
 	goalResumeCappedFor time.Time
+
+	chiefRecoveredAt time.Time
 }
 
 // helperSet is the descendants a harness had when it was first seen idle: its own helpers, such as MCP servers.
@@ -164,8 +179,9 @@ type WaitingResult struct {
 
 // WaitingBrief is the wire shape of a declared wait in ps rows.
 type WaitingBrief struct {
-	Until time.Time `json:"until"`
-	What  string    `json:"what"` // agent text
+	Until time.Time  `json:"until"` // may have passed: the wait is overdue then
+	What  string     `json:"what"`  // agent text
+	Since *time.Time `json:"since,omitempty"`
 }
 
 // activeWait is the declared wait that still stands: it ends with the first turn that ends after the idle stretch it was made for.
@@ -177,11 +193,17 @@ func activeWait(meta Meta, st Status) *Waiting {
 	return meta.Waiting
 }
 
-func waitingOf(meta Meta, st Status, now time.Time) *WaitingBrief {
-	if w := activeWait(meta, st); w != nil && w.Until.After(now) {
-		return &WaitingBrief{Until: w.Until, What: w.What}
+func waitingOf(meta Meta, st Status) *WaitingBrief {
+	w := activeWait(meta, st)
+	if w == nil {
+		return nil
 	}
-	return nil
+	b := &WaitingBrief{Until: w.Until, What: w.What}
+	if !w.Since.IsZero() {
+		since := w.Since
+		b.Since = &since
+	}
+	return b
 }
 
 func (m *Manager) setWaiting(_ context.Context, req serve.Request) (any, error) {
@@ -200,6 +222,7 @@ func (m *Manager) setWaiting(_ context.Context, req serve.Request) (any, error) 
 		if err := rec.updateMeta(func(mt *Meta) { mt.Waiting = nil }); err != nil {
 			return nil, failed(err)
 		}
+		rec.announce(changeStatus)
 		return WaitingResult{Name: rec.Name()}, nil
 	}
 	cfg, err := loadWatchConfig(m.stateDir())
@@ -216,10 +239,12 @@ func (m *Manager) setWaiting(_ context.Context, req serve.Request) (any, error) 
 			Hint: "pass a shorter duration, or raise wait_max in " + filepath.Join(m.stateDir(), watchFile),
 		}
 	}
-	w := &Waiting{Until: time.Now().UTC().Add(d), What: firstLine(p.What, waitWhatRunes), Turns: rec.Status().Turns}
+	now := time.Now().UTC()
+	w := &Waiting{Until: now.Add(d), What: firstLine(p.What, waitWhatRunes), Turns: rec.Status().Turns, Since: now}
 	if err := rec.updateMeta(func(mt *Meta) { mt.Waiting = w }); err != nil {
 		return nil, failed(err)
 	}
+	rec.announce(changeStatus)
 	m.log(rec.Name(), "session.waiting", "info", fmt.Sprintf("session %s waits until %s", rec.Name(), w.Until.Format(time.RFC3339)), req.Trace, nil)
 	return WaitingResult{Name: rec.Name(), Until: &w.Until, What: w.What}, nil
 }
@@ -274,10 +299,17 @@ func reportedMark(meta Meta, st Status) string {
 	return meta.Reported
 }
 
-// noticeChief puts a notice from the node in the live chief's inbox. An attached chief gets it when it is back.
-func (m *Manager) noticeChief(kind, body string) error {
-	_, _, err := m.noticeTarget(ChiefAlias, kind, body)
-	return err
+// noticesTo is where a sweep notice for the root chief goes: the notices_target session while its harness runs, else the chief.
+func (m *Manager) noticesTo(chief string) string {
+	cfg, err := m.watchConfig()
+	if err != nil || cfg.NoticesTarget == "" {
+		return chief
+	}
+	rec, run, err := m.Lookup(cfg.NoticesTarget)
+	if err != nil || run == nil {
+		return chief
+	}
+	return rec.Name()
 }
 
 func (m *Manager) sendRestartedNotice(name string) {
@@ -414,6 +446,9 @@ func (m *Manager) watchPass(ctx context.Context, last *time.Time) {
 		}
 		return
 	}
+	if chief.Status().State == Stalled {
+		m.recoverStalledChief(ctx, chief, now)
+	}
 	m.flushWake()
 	every := defaultWatchConfig().Tick
 	if err == nil {
@@ -549,7 +584,11 @@ func (m *Manager) sendDue(kind string, lines []noticeLine) {
 			m.log("", "session.notice", "error", "cannot resolve notice recipient", "", err)
 			continue
 		}
-		groups[rec.Name()] = append(groups[rec.Name()], l)
+		name := rec.Name()
+		if to := m.noticesTo(name); kind == NoticeIdle && isRootChief(rec.Meta()) && (l.rec == nil || l.rec.Name() != to) {
+			name = to
+		}
+		groups[name] = append(groups[name], l)
 	}
 	for target, group := range groups {
 		m.sendDueTarget(target, kind, group)
@@ -606,6 +645,13 @@ func (m *Manager) newChildRuns(name string, pid int, table map[int]int) bool {
 	return false
 }
 
+// helperPids is the set newChildRuns took when the session was first seen idle.
+func (m *Manager) helperPids(name string) map[int]bool {
+	m.notices.mu.Lock()
+	defer m.notices.mu.Unlock()
+	return m.notices.helpers[name].pids
+}
+
 // descendants is every process under root in table.
 func descendants(table map[int]int, root int) map[int]bool {
 	kids := map[int][]int{}
@@ -639,7 +685,7 @@ func (m *Manager) dueRemoteNotices(cfg watchConfig, now time.Time, peers []PeerV
 		}
 		answered[p.Node] = true
 		for _, r := range p.Sessions {
-			if r.Role == SessionRoleChief || r.Terminal || r.State != Idle || r.PendingQuestions > 0 || r.Waiting != nil {
+			if r.Role == SessionRoleChief || r.Terminal || r.State != Idle || r.PendingQuestions > 0 || (r.Waiting != nil && r.Waiting.Until.After(now)) {
 				continue
 			}
 			key := p.Node + "/" + r.Name

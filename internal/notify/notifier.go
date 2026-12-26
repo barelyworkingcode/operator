@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"barelyworkingcode/operator/internal/owner"
 	"barelyworkingcode/operator/internal/secret"
 )
 
@@ -55,8 +56,16 @@ type BuildError struct{ Message, Hint string }
 
 func (e *BuildError) Error() string { return e.Message }
 
-// New builds the notifier cfg names. Its error is a *BuildError.
-func New(cfg Config, store secret.Store, pageBase func() string) (Notifier, error) {
+// New builds the notifier cfg names, wrapped to push to each registered iPhone when apns_key_id is set. Its error is a *BuildError.
+func New(cfg Config, store secret.Store, pageBase func() string, pushes func() ([]owner.AppPush, error), prune func(owner.AppPush, string)) (Notifier, error) {
+	base, err := newBase(cfg, store, pageBase)
+	if err != nil || cfg.ApnsKeyID == "" {
+		return base, err
+	}
+	return withAPNs(base, cfg, store, pushes, prune)
+}
+
+func newBase(cfg Config, store secret.Store, pageBase func() string) (Notifier, error) {
 	switch cfg.Kind {
 	case KindLog:
 		return logNotifier{}, nil

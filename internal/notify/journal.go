@@ -31,6 +31,8 @@ type Entry struct {
 	Kind    string `json:"kind"`
 	Outcome string `json:"outcome"`
 	Error   string `json:"error,omitempty"`
+	// APNsDevices is the registrations Apple accepted; set, 0 included, only on a sent +apns line.
+	APNsDevices *int `json:"apns_devices,omitempty"`
 }
 
 // journal is log/notify.jsonl. A line is written in one append, then readers are woken.

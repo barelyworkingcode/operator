@@ -1,7 +1,7 @@
 package journeys
 
 // journey: chief config held in memory
-// owns: internal/chiefpin/, internal/fleet/, internal/cli/node/node_set.go, internal/cli/node/node_top.go, internal/hosts/hosts.go, internal/project/project.go, internal/cli/project/project.go, internal/cli/project/launch.go, internal/session/project_start.go, internal/template/template.go, internal/workers/workers.go, internal/software/software.go
+// owns: internal/chiefpin/, internal/fleet/, internal/cli/node/node_set.go, internal/cli/node/node_top.go, internal/hosts/hosts.go, internal/project/project.go, internal/cli/project/project.go, internal/cli/project/launch.go, internal/session/project_start.go, internal/workers/workers.go
 
 import (
 	"bufio"
@@ -36,7 +36,7 @@ func TestJourneyChiefConfig(t *testing.T) {
 	}
 	// The chief's row of the node, with its isolation record: without one the node starts no worker.
 	opc.MustOp(t, "container", "add", "node", opn.Name)
-	opc.MustOp(t, "node", "set", opn.Name, "--isolation", "host", "--offers", "container=docker")
+	opc.MustOp(t, "node", "set", opn.Name, "--isolation", "host", "--offers", "container=driver:docker")
 	tool, cfg1, cfg2 := fx.Name(t, "ctool"), "c1", "c2"
 	sec, proj, sess := fx.Name(t, "csec"), fx.Name(t, "cproj"), fx.Name(t, "cw")
 	value := "optest-fake-" + fx.Name(t, "v")
@@ -182,26 +182,25 @@ func TestJourneyChiefConfig(t *testing.T) {
 		opc.MustOp(t, "secret", "rm", sec, "--yes")
 		fx.Eventually(t, 15*time.Second, func() bool { return !hasConfig(cfg2) })
 		fx.Eventually(t, 15*time.Second, func() bool { return !hasSecret() })
-		// A template edit on the chief reaches the node's copy.
-		tq := fx.Name(t, "ctq")
-		t.Cleanup(func() { opc.Op(t, "template", "destroy", tq) })
-		opc.MustOp(t, "template", "create", tq)
-		opc.MustOp(t, "template", "add", tq, "git")
-		recipe := func(n *fx.Node) (r struct {
-			Software []struct {
-				Name string `json:"name"`
-			} `json:"software"`
-			Recipe string `json:"recipe"`
-		}) {
-			if s := n.Op(t, "template", "show", tq, "--json"); s.Exit == 0 {
-				_ = json.Unmarshal([]byte(s.Stdout), &r)
+	})
+	// The bundle a follower serves on its node pipe carries none of the retired template fields.
+	t.Run("3a config.get omits retired fields", func(t *testing.T) {
+		r := opn.OpStdin(t, `{"id":"1","type":"request","method":"hello","params":{"proto":9,"min_proto":9,"op_version":"","commit":""}}`+"\n"+
+			`{"id":"2","type":"request","method":"config.get","params":{}}`+"\n", "node", "pipe")
+		var reply string
+		for _, line := range strings.Split(r.Stdout, "\n") {
+			if strings.Contains(line, `"id":"2"`) {
+				reply = line
 			}
-			return r
 		}
-		fx.Eventually(t, 15*time.Second, func() bool {
-			c, n := recipe(opc), recipe(opn)
-			return n.Recipe != "" && n.Recipe == c.Recipe && len(n.Software) == 1 && n.Software[0].Name == "git"
-		})
+		if !strings.Contains(reply, `"type":"response"`) || !strings.Contains(reply, `"projects"`) {
+			t.Fatalf("config.get over the node pipe: no bundle in %q%s", r.Stdout, r.Stderr)
+		}
+		for _, k := range []string{"templates", "software", "worker_template"} {
+			if strings.Contains(reply, `"`+k+`"`) {
+				t.Fatalf("config.get reply holds retired key %s: %s", k, reply)
+			}
+		}
 	})
 	t.Run("3b the chief adds a global tool", func(t *testing.T) {
 		t9 := fx.Name(t, "ct9")
@@ -466,7 +465,7 @@ func TestJourneyChiefConfig(t *testing.T) {
 			}
 			return d.Workers
 		}
-		opc.MustOp(t, "node", "set", opn.Name, "--isolation", "container", "--offers", "container=docker")
+		opc.MustOp(t, "node", "set", opn.Name, "--isolation", "container", "--offers", "container=driver:docker")
 		opn.MustOp(t, "node", "jobs", "run", "sync")
 		if got := workers(opc, "--host", opn.Name); got != "container" {
 			t.Fatalf("node show --host %s: workers %q, want container", opn.Name, got)

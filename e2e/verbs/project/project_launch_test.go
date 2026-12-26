@@ -66,7 +66,7 @@ func TestProjectLaunchOK(t *testing.T) {
 	}
 	op1.MustOp(t, "kill", op1.Name+"/"+own)
 	lim := fx.Load(t).StartNode(t, "op4", fx.NoJoin())
-	lim.MustOp(t, "node", "set", "local", "--isolation", "container", "--offers", "container=docker")
+	lim.MustOp(t, "node", "set", "local", "--isolation", "container", "--offers", "container=driver:docker")
 	limProj := fx.Name(t, "plv")
 	create(t, lim, limProj, "--dir", t.TempDir(), "--tool", "claude")
 	lim.MustOp(t, "project", "set", limProj, "--mode", "ephemeral")

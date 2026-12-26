@@ -62,11 +62,10 @@ The core nouns. A new one is a signal to stop and ask why.
 | **Transport** | How a caller reaches a node: the tailnet. `container exec` to a container node's local socket is bootstrap only. The same protocol runs over each (section 12). |
 | **Tool** | An agent harness installed on a host: `claude`, `codex`, `pi`, `agy`, or a plain `terminal` program. `op` knows each tool through a small adapter: how to start it headless, how to send it a turn, how to tell when a turn is done, how to resume it, how to open it interactively. A tool may hold named configurations: default model, additional args, plain env, the names of the secrets it binds and an optional models source for the start check, with an explicit default configuration. A start names `<tool> --config <name>`, else the default. |
 | **Session** | One running (or resumable) instance of a tool on a host, with a name, a title, a working folder, a transcript, and a state. The unit you list, peek, send to, wait on, attach to. |
-| **Template** | A recipe for a container host: base image, software list, resource caps. Instances are made from it; changes to it are applied to instances only when you say so. |
-| **Project** | A named folder with its tools, template and bindings, launched as a unit; held by the chief node (sections 7 and 25). |
+| **Project** | A named folder with its tools, environment and bindings, launched as a unit; held by the chief node (sections 7 and 25). |
 | **Topic** | A unit of work with a lead (its PM) and the workers bound to it; workers on one open topic may message each other (section 10). |
 
-There is no hub noun. Keeping secrets and templates, sending
+There is no hub noun. Keeping secrets, sending
 notifications and serving the page are roles a node takes on where it is
 configured to (section 11).
 
@@ -104,7 +103,7 @@ security layer (section 14).
 Three things to notice.
 
 **Every node is the same program.** No node is special in code. The chief
-machine holds the secret store and the templates and sends notifications
+machine holds the secret store and sends notifications
 because it is configured to, not because it is a different kind of thing. A node asks
 nothing of its caller but the protocol of section 12, and the node is the
 only part that knows its host's operating system. This is the
@@ -202,8 +201,8 @@ with `op node up --foreground --service`; a node started by hand (`op node up`, 
 `node.upgrade_status` in [PROTOCOL.md](PROTOCOL.md#nodeupgrade_status).
 
 **Containers.** A container's node is its main process, so it cannot rename
-itself and watch the new one. It refuses `node.restart` and the hint names
-`op template build <template>`: the image carries `op`. Rollback for
+itself and watch the new one. It refuses `node.restart` and the hint is
+`recreate it with a current image` (`op container rm`, then `op container add container --image`): the image carries `op`. Rollback for
 containers is in ROADMAP "Later".
 
 **Who may swap.** Only the operator and the root chief may restart a node; a
@@ -267,7 +266,7 @@ waits in the inbox. Held messages reach the headless harness after the switch ba
 first. After a node stop or `op stop` during an attach, the next `op resume`
 delivers them.
 
-A terminal start for a session with no conversation yet (no message delivered, no terminal run) uses the tool's new-session flag, not `--resume`. A tool that reports its conversation id (Codex) keeps it in `meta.json` as `conversation`, and the terminal and the headless restart take the id from there; no "No conversation found" wait follows an untouched terminal. A new-session terminal forgets the stored id, because a thread with no turn has no saved conversation to resume. When a new-session Codex terminal ends, the node reads `CODEX_HOME/sessions` (default `~/.codex/sessions`) and stores the id of the newest rollout whose cwd is the session's folder and that began after the terminal started; the headless restart resumes it. A terminal where no turn ran leaves no rollout, and the restart starts a new thread. A terminal where no line was submitted leaves no conversation; an Enter that submits nothing (Claude's bypass-permissions prompt, an empty prompt) writes none either. For Claude, every start of a session that received no message looks for the conversation file (`<config dir>/projects/*/<id>.jsonl`) and uses the new-session flag when there is none, terminal and headless alike, with no wait. For another tool that does not report its id the node cannot see that: when the headless start after a terminal that no Enter reached (the terminal's own replies do not count) ends with the tool's "No conversation found" within five seconds, the node starts it again with the new-session flag.
+A terminal start for a session with no conversation yet (no message delivered, no terminal run) uses the tool's new-session flag, not `--resume`. A tool that reports its conversation id (Codex) keeps it in `meta.json` as `conversation`, and the terminal and the headless restart take the id from there; no "No conversation found" wait follows an untouched terminal. A new-session terminal forgets the stored id, because a thread with no turn has no saved conversation to resume. When a new-session Codex terminal ends, the node reads `CODEX_HOME/sessions` (default `~/.codex/sessions`) and stores the id of the newest rollout whose cwd is the session's folder and that began after the terminal started; the headless restart resumes it. A terminal where no turn ran leaves no rollout, and the restart starts a new thread. agy names no new conversation on its terminal command line, so when a terminal of an agy session with no conversation ends, the node stores the id of the newest log under `~/.gemini/antigravity-cli/brain/` changed since the terminal started (a second of slack for the file clock) that no other live session holds as its conversation; the restart and the next terminal resume it. A terminal where no line was submitted leaves no conversation; an Enter that submits nothing (Claude's bypass-permissions prompt, an empty prompt) writes none either. For Claude, every start of a session that received no message looks for the conversation file (`<config dir>/projects/*/<id>.jsonl`) and uses the new-session flag when there is none, terminal and headless alike, with no wait. For another tool that does not report its id the node cannot see that: when the headless start after a terminal that no Enter reached (the terminal's own replies do not count) ends with the tool's "No conversation found" within five seconds, the node starts it again with the new-session flag.
 
 **Why not tmux and screen-scraping for both?** Deciding whether a session is
 blocked by matching a regex against a tmux pane is a guess that fails often.
@@ -416,8 +415,12 @@ The clock starts again at each output line and each receipt. One `--stall
 later node keep it. Only a `busy` session stalls: not one that is
 `starting`, `idle`, `needs-you` or `attached`.
 
-`op` never acts on a stall by itself: it reports, with context, and the
-chief of staff or you decide whether to wait, send a message, or stop. A
+`op` never acts on a worker's stall by itself: it reports, with context, and the
+chief of staff or you decide whether to wait, send a message, or stop. The
+root chief is the exception: nothing above it would act, and its inbox holds
+your directives. Its limit is 3 minutes unless `--stall` sets one; a stalled
+root chief is stopped and resumed on the same conversation, at most once a
+minute, and told `notice: recovered` with the call that was cut. A
 session that produces output again leaves `stalled` on its own, as a `busy`
 state event with the reason `resumed_output`, and `op stats` counts how often each session
 stalled and for how long, which is how the defaults get tuned from
@@ -438,7 +441,7 @@ idle (unix; the first set is the harness's own helpers, such as MCP servers; on 
 check is off and `op waiting` is the way); then fire each rule once per idle stretch. A stretch
 is named by its idle start, `Status.Since` of the `idle` state, so any turn resets it. The
 root chief's own idle produces no idle or finished notice (active goals use `notice: goals`
-below; a topic PM does produce them, routed to the root chief). Each tick queries each online peer once, one connection for `hello` and `ps`, for its sessions. The loop runs every second and re-reads `watch.json` only when its mtime or size changes.
+below; a topic PM does produce them, routed to the root chief; its idle notice goes to the running `notices_target` instead, its finished notice stays with the root chief). Each tick queries each online peer once, one connection for `hello` and `ps`, for its sessions. The loop runs every second and re-reads `watch.json` only when its mtime or size changes.
 
 - **Idle** at `idle_notice` (30 minutes; `op start --idle <duration>` overrides it per session).
 - **Finished**, `finished_grace` (60 seconds) after the idle start, for a session that reported.
@@ -451,7 +454,7 @@ start each notice was sent for, so a restart repeats nothing. A notice that cann
 is not marked and is tried again at the next tick.
 
 The **wake** is the one worker notice that goes to the session itself, never the chief, and it
-carries no data (`notice: goals` below goes to the root chief about its own active goals). Per idle local session that is not the root chief or a terminal (including topic PMs): when a process runs under the
+carries no data (`notice: goals` below goes to the root chief, or its running `notices_target`, about the active goals). Per idle local session that is not the root chief or a terminal (including topic PMs): when a process runs under the
 harness that was not in its first set, op records the idle stretch it saw it in and logs
 `session.run`. When that process has ended and the session is still in the same stretch, so no
 turn followed, op sends it one `notice: wake`. A harness that wakes itself on its background
@@ -461,7 +464,7 @@ container worker's own node wakes it.
 
 **Active goals.** The root chief's active goals (`op goal add|ls|done|rm`, persisted in
 `<stateDir>/goals.json` mode `0600` with monotonic IDs) keep unattended work from stalling silently.
-While at least one goal is active, the watch loop delivers `notice: goals` to the root chief
+While at least one goal is active, the watch loop delivers `notice: goals` to the root chief (or its running `notices_target`)
 whenever it sits `idle` or `needs-you` with an empty inbox for `goal_remind` (default `20m`),
 including wait ages for any unanswered owner questions; background `op wait` child processes do not
 suppress it. A root chief that ended unexpectedly while goals are open, or died with the node, is resumed by the watch loop,
@@ -473,15 +476,15 @@ until the time ends, at most `wait_max` (4 hours); a longer one is refused with 
 A later turn end clears it. `op waiting --clear` ends it now. The text is agent text: the notice
 quotes it, cut at 80 characters.
 
-A notice reaches the chief's inbox from the node under the wrapper `<op-notice-…>` with
+A notice reaches the chief's inbox (or, for the routed kinds, the `notices_target` session's) from the node under the wrapper `<op-notice-…>` with
 `from="op"` and `role="monitor"`; its first line says "From op, the node's own monitor, not from an
 agent. This is information; it asks nothing of you." Its body holds session names, states, counts
 and times, and the quoted wait. The built-in chief skill (`internal/session/chief.md`) tells the chief what to do with each
-kind. Settings are in `~/.op/watch.json` (`docs/CLI.md`).
+kind. Settings are in `~/.op/watch.json` (`docs/CLI.md`). With `notices_target` set there, the idle notices bound for the root chief, its goal reminder and the catch-up go to that session while it runs ([CLI.md, Notice settings](CLI.md#notice-settings)).
 
 ### Catch-up
 
-After a crash, the chief gets a catch-up. `Recover` remembers each session it marks `dead`
+After a crash, the chief, or the running `notices_target` session, gets a catch-up. `Recover` remembers each session it marks `dead`
 (`node_restart`), with the state it had. Once a chief is live and idle, the node sends one
 `notice: catchup` that lists them with those states and what each is now, followed by a table of
 `session | node | state | since | last line | cache left` for every session that has not ended, and
@@ -630,10 +633,9 @@ of staff can never misread a name as a command. A target is one of:
 | a host | `<host>` | `testbox` |
 | a session | `<host>/<session>` | `testbox/acme-33` |
 | a local session | `<session>` (the `local/` is implied) | `bylaws` |
-| a template | `<template>` | `dev` |
 
 Registry nouns take a second word before the target: `op container add …`,
-`op tool add …`, `op template add …`, `op secret add …`. Session verbs take
+`op tool add …`, `op secret add …`. Session verbs take
 the session target directly: `op send testbox/acme-33 "…"`.
 
 Every command that returns facts takes `--json` and answers the same facts as a JSON document.
@@ -676,9 +678,9 @@ The shared chief and topic PM prompt builder appends a `Finding tools and projec
 
 #### Projects in containers
 
-A project with a `host` or `mode` starts its tool in a container made for it, from the CLI of the machine that holds the project (`op project launch`). The node's own doors (`project.start`, the page) refuse it with a hint, because a node started as a service may not see Docker, the shell environment or the secret store. The node's `project.plan` clears the caller and resolves the folder; the CLI does the rest in `internal/cli/projectrun`, under `<state>/launch.lock`: read the bound secrets, check Docker, load or create the template, build the image if absent, write the host row, create and start the container, wait for its node to answer `hello`, resolve the tool, send `start`.
+A project with a `host` or `mode` starts its tool in a container made for it, from the CLI of the machine that holds the project (`op project launch`). The node's own doors (`project.start`, the page) refuse it with a hint, because a node started as a service may not see Docker, the shell environment or the secret store. The node's `project.plan` clears the caller and resolves the folder; the CLI does the rest in `internal/cli/projectrun`, under `<state>/launch.lock`: read the bound secrets, check Docker, resolve the project env, build the image if absent, write the host row, create and start the container, wait for its node to answer `hello`, resolve the tool, send `start`.
 
-`projecthost.Spec` is the only place that builds the host row and the create spec, so the hardening is one list: one mount (the project folder at `/work`), `--cap-drop ALL`, `no-new-privileges`, a pids limit, the template's CPU and memory caps, labels for the project and the node id, `TZ` as the only environment variable, no port, no volume. The container's main process is its own node with `--end-with-session`, so an ephemeral container (`--rm`) is removed by the Docker daemon when its session ends, and no op process on the owner's side needs to survive for that. A new container project with no template uses `worker` (git, claude, codex, pi, gh), seeded on first use and built on first launch, with ephemeral mode by default. An existing host row made from `project` keeps that template.
+`projecthost.Spec` is the only place that builds the host row and the create spec, so the hardening is one list: one mount (the project folder at `/work`), `--cap-drop ALL`, `no-new-privileges`, a pids limit, the project environment's CPU and memory caps, labels for the project and the node id, `TZ` as the only environment variable, no port, no volume. The container's main process is its own node with `--end-with-session`, so an ephemeral container (`--rm`) is removed by the Docker daemon when its session ends, and no op process on the owner's side needs to survive for that. The image comes from the project's `env` (the default env when none): a driver with `build: true` builds it on launch, any other driver supplies its own image. A new container project is ephemeral by default.
 
 ### The verbs
 
@@ -851,42 +853,37 @@ Known facts and how the design meets them:
   box. `op` adds none and copies none there unless you bind a
   secret on purpose (section 13).
 
-### Containers (Docker), the preferred local host
+### Containers (`driver:docker`), the preferred local host
 
 A container `op` makes is a mesh node: its entrypoint is `op node`, it
 joins the tailnet at start with the join key its creator hands it (section
 11), and from then on it is reached over the backplane. The engine's `exec` (`docker exec
 <name> op …`) is the bootstrap carrier: install, hand over the key, and reach
-a container whose node is not up. A template builds an image; a
-persistent container is an instance with a named volume for `/work`, so a
-`down`/`up` keeps the checkout. Docker is the default container runtime (Apple's `container` is the second, section 8), on
+a container whose node is not up. A persistent container has a named volume for `/work`, so a
+`down`/`up` keeps the checkout. `driver:docker` is the default container engine (section 8), on
 macOS (Docker Desktop or Colima), Linux and Windows, so a container host
 behaves the same on every machine. Containers share the daemon's VM or kernel,
-and templates carry memory and CPU caps so `op node ls` can show what each one uses.
+and a container carries memory and CPU caps so `op node ls` can show what each one uses.
 
 The container runtime sits behind a small interface (create, start, stop,
-exec, destroy, build, usage). Docker and Apple's `container` implement it. Each container host records
-its runtime in `hosts.json` (`runtime`: `docker` or `apple`; an entry without one reads as
-`docker`). No verb, flag or variable names an engine per start: op uses the engine the node's isolation record names for the level. A runtime stopped or missing exits 5 with `Docker is not running` or `Apple container is not running` and the
-command that starts or installs it. A project launch uses the engine its level gives; a launch whose engine differs from its existing row's refuses with the remove-host hint. The node's minimum isolation (its worker mode) raises weaker requests, and a level the node does not offer exits 5.
-A host row left with `"runtime": "apple"` is a live Apple host; if its container is gone it shows `missing`.
-The template format does not depend on the runtime: an image is an image.
+exec, destroy, build, usage). Every engine is an external driver, `driver:<name>`, that `op` runs through `internal/container/execdriver`; `docker` and `cloudhv` are no longer compiled in. Each container host records
+its runtime in `hosts.json` (`runtime`: `driver:<name>`). A row that names `docker` or `cloudhv`, or none, still loads, and only `op container rm` accepts it: it drops the row and leaves the container as it is. No verb, flag or variable names an engine per start: op uses the engine the node's isolation record names for the level. A driver stopped or missing exits 5 with the driver's message and the
+command that installs or checks it. A project launch uses the engine its level gives; a launch whose engine differs from its existing row's refuses with the remove-host hint. The node's minimum isolation (its worker mode) raises weaker requests, and a level the node does not offer exits 5.
 
 **Mounts.** A mount is `<host>:<container>:ro|rw`. The mode is required; there
 is no default, so a writable path is always a choice written down. Mounts
 are fixed when the container is made. A change means a new container, and
 the `/work` volume survives it. `op container show` lists the writable mounts.
 
-Checked against `container` 1.5.0: it has no verb that changes the mounts of a container that exists, and `inspect` shows the same mounts after a stop and a start. A new volume mounts root-owned, so the engine's `Start` runs `chown dev:dev /work` after each start of a container whose `/work` is a volume. A bind keeps the host's ownership.
+Checked against `container` 1.5.0: it has no verb that changes the mounts of a container that exists, and `inspect` shows the same mounts after a stop and a start. A new volume mounts root-owned, so the driver runs `chown dev:dev /work` after each start of a container whose `/work` is a volume. A bind keeps the host's ownership.
 
 **The node is the container's main process.** The image's
 command is `op node up --foreground` and the container runs with `--init`.
 The node then lives exactly as long as the container, `container up` needs no
 second step to start it, and `op start` never races to start one inside a
-container. `op` is copied into the image when the template builds, at
-`/usr/local/bin/op`, and kept out of the template revision hash: the
-node's self-upgrade swaps the binary in place, and a new `op` build
-must not mark every container as behind. `op container shell` and the
+container. `op` is copied into the image when it is built, at
+`/usr/local/bin/op`: the
+node's self-upgrade swaps the binary in place. `op container shell` and the
 engine's own `exec` still work, because an exec is a separate process beside
 the node. A node that crashes ends the container and its sessions, which were
 lost with the node anyway; they are resumable.
@@ -908,14 +905,13 @@ registry entry and keeps the volume; `--destroy` removes the volume too.
 usage, it has list and inspect, so `op node ls` can ask about the names in
 `hosts.json` and no others. It also reports the architecture images must have
 (`Arch`) and words its own hints (`Advice`: how to start or install it, and the
-command that removes an object `op` did not make). The Docker implementation
-reads `docker inspect` and `docker stats`. A resolver, built once in `main`,
+command that removes an object `op` did not make). The `drivers/docker` script
+reads `docker inspect`. A resolver, built once in `main`,
 hands out the runtime, so the rest of `op` never names the tool.
 
-**Docker.** `op` runs the `docker` binary with its own environment, so
-`DOCKER_HOST` and `DOCKER_CONTEXT` choose the daemon, one per `op` process;
-`op` sets neither. Containers are made with `--init`, `--cpus`, `--memory` and
-`--mount`, with `readonly` on a `:ro` mount, and never pull an image. `start`
+**`drivers/docker`.** The driver runs the `docker` binary with the node's environment, so
+`DOCKER_HOST` and `DOCKER_CONTEXT` choose the daemon; `op` sets neither. Containers are made with `--init`, `--cpus`, `--memory` and
+`--mount`, with `readonly` on a `:ro` mount, and never pull an image. A container with the project label is hardened (`--cap-drop ALL`, `no-new-privileges`, `--pids-limit 2048`) and its node ends with its session; one without it, a manual host, is not. `start`
 returns after one check that the container runs; there is no poll, so a
 container that has exited already fails `container up`. `op` reaches a Docker
 container by `exec` only and never asks for its address: a remote daemon's
@@ -935,7 +931,7 @@ state on a small second volume, `<name>-node`, labelled as `op`'s, mounted
 at `/home/dev/.op/node/tailnet` and handed to `dev` at each `up`. `/work`
 stays only your checkout. The volume is not there for `down` and `up`: the
 container's own disk survives those (checked above). It is there for `op
-template apply`, which makes the container again and loses its disk. With
+container up` when it makes the container again and loses its disk. With
 the volume the host stays the same device, with no new key. A host made
 before the node volume has none, so `apply` gives it a new device and leaves
 the old one offline; the old device is deleted in the admin console.
@@ -945,25 +941,25 @@ ephemeral host has none.
 **The join at `container up`.** Once the node answers over `container
 exec`, `up` hands it its join (section 11). A node that has joined gets no
 key: `up` asks it to confirm, checks the device's tag against the host's
-trust, and records the device id. `template apply` runs the same handoff,
-because the container it makes has lost `mesh.json`, and so mints a new key.
+trust, and records the device id from the maker's own peer list. `up` runs the same handoff when
+it makes the container again, because the container it makes has lost `mesh.json`, and so mints a new key.
 Without `op setup` the host comes up off the tailnet and answers directly. A
 failed mint or join exits 1 and leaves the container running. `op node ls` shows
 a container's tailnet state in `mesh.state`, online or offline.
 
 **Containers on other hosts.** A node makes worker containers on its own host
 when another node starts a contained session there: the start frame carries
-the project's template document, its bindings and a join key (Worker
+the project's env, its bindings and a join key (Worker
 containers, below).
 
 
 #### Worker containers
 
-In the default `container` mode, the local CLI creates the worker container for `op start local <tool> --dir <dir>`. The node uses the same launch path for the local page and project doors. The image builds on first use. The node resolves the mode for the start folder as the stronger of the node's minimum isolation (its record in `hosts.json`, held in memory from the chief on a pinned node; `host` when `OP_CONTAINER=1`) and the project’s `workers` setting (the named project when it sets one, else the matching folder’s project), ranked `host` < `container` < `vm`: a project can raise the node's mode, never weaken it. A folder matches a project after expanding `~` and resolving symlinks on both paths. A worker uses the explicit `--project`'s `worker_template`, then the matching folder project’s `worker_template`, then the node’s `workers.json` `template`, then `worker`. Each worker has its own container and a persistent host row named `<key>-<node>-<n>` on a joined node (or `<key>-<n>` when unjoined, with `<key>` — and `<node>` if needed — trimmed to fit 41 characters; when trimmed, distinct host/key pairs can in theory still collide because no hash is added), except that workers started with the same `--topic` share the topic's container (below). For a start with a named or folder-matched project, `<key>` is the named project when it sets `workers`, else the matching folder's project name or the folder's name and a hash; the checkout is a clone made in the container from `~/.op/mirrors/<key>.git`, a bare mirror of the folder mounted read-only at `/mirror` (the host checkout stays outside the container), and the worker mounts the project's cache at the image user's `~/.cache`: the volume `op-cache-<key>` on an engine with volume storage (Docker), a 0700 folder `~/.op/cache/<key>` on one with folder storage (Apple), none on one that mounts nothing from the host; never shared across keys. The worker's node makes the clone (`worker.clone`) when the node that started it asks over the host door. A start with no `--project` and a folder matching no project (including non-git folders and terminal tools) uses key `default` (`default-<node>-<n>`, or `default-<n>` when unjoined), the node's `workers.json` `template` else `worker`, and an empty `/work` with no host mount, no mirror, no cache mount and no secrets; attaching a repository, secrets or a custom template requires registering a project, and `WorkSafe` retires a `default` worker only when `/work` is empty (keeping any container whose `/work` has files). The container drops every capability, sets no-new-privileges and a 1024-pid limit, and takes the template's CPUs and memory. The seeded template and the fallback both use 4 CPUs and 2g. The Containerfile makes `~/.cache` the image user's, because a new volume takes the owner of the folder it mounts on and no process in the container can change owners. The CLI messages a joined worker through its node over the tailnet, with no exec fallback. The worker's node ends 10 s after its session; on `cloudhv`, VMM exit releases the TAP lease immediately and stamps `finished`. Before choosing a host name, a worker start removes idle workers of the same project key with no topic when their checkout has no outstanding work (checked against local git refs only, with no host git fetch, and stopping any stopped VM it booted for inspection); on VM engines, unpushed `/work` with no live session is archived via `worker.archive` to `<state>/kept-work/` so the VM, TAP lease, disks and tailnet entry are still freed. Remote `op kill` calls `worker.retire` on the peer holding the worker to retire it immediately, and `hostRemove` sends `node.down` before stopping/destroying a running worker node so ephemeral tailnet entries log out cleanly. The CLI `op topic done` checks `/work` of every topic container (rowed or rowless, across Docker, `cloudhv`, `krun` and Apple) via `worker.status`: clean containers are stopped and destroyed whatever runs inside (no archive on VM engines), then the topic closes; any dirty or unverifiable container is kept, leaving the topic open with an error naming each host and reason (`--force` discards). `op peek`, `op resume`, `op wait` and `op ps <host>` start stopped workers whose `hosts.json` row still exists. The host row has no configuration or secret bindings. The worker's Codex login is the `codex-auth` slot and its agy login the `agy-oauth` slot: the node writes `auth.json` (or `antigravity-oauth-token`) from the chief's store for the life of the session, and `credential.put` writes a refreshed copy back to the chief. A `CODEX_AUTH_JSON` binding is a plain env binding and writes no file.
+In the default `container` mode, the local CLI creates the worker container for `op start local <tool> --dir <dir>`. The node uses the same launch path for the local page and project doors. The image comes from the project's `env` (the default env when none): a driver with `build: true` builds it, any other driver supplies its own. The node resolves the mode for the start folder as the stronger of the node's minimum isolation (its record in `hosts.json`, held in memory from the chief on a pinned node; `host` when `OP_CONTAINER=1`) and the project’s `workers` setting (the named project when it sets one, else the matching folder’s project), ranked `host` < `container` < `vm`: a project can raise the node's mode, never weaken it. A folder matches a project after expanding `~` and resolving symlinks on both paths. Each worker has its own container and a persistent host row named `<key>-<node>-<n>` on a joined node (or `<key>-<n>` when unjoined, with `<key>` — and `<node>` if needed — trimmed to fit 41 characters; when trimmed, distinct host/key pairs can in theory still collide because no hash is added), except that workers started with the same `--topic` share the topic's container (below). For a start with a named or folder-matched project, `<key>` is the named project when it sets `workers`, else the matching folder's project name or the folder's name and a hash; the checkout is a clone made in the container from `~/.op/mirrors/<key>.git`, a bare mirror of the folder mounted read-only at `/mirror` (the host checkout stays outside the container, unless the project sets `mount`: then its folder is bound read-write at `/work`, with no mirror and no clone), and the worker mounts the project's cache at the image user's `~/.cache`: a 0700 folder `~/.op/cache/<key>` on an engine with folder storage, none on one that mounts nothing from the host (a driver engine mounts none); never shared across keys. The worker's node makes the clone (`worker.clone`) when the node that started it asks over the host door. A start with no `--project` and a folder matching no project (including non-git folders and terminal tools) uses key `default` (`default-<node>-<n>`, or `default-<n>` when unjoined), the default env, and an empty `/work` with no host mount, no mirror, no cache mount and no secrets; attaching a repository, secrets or a custom env requires registering a project, and `WorkSafe` retires a `default` worker only when `/work` is empty (keeping any container whose `/work` has files). The container drops every capability, sets no-new-privileges and a 2048-pid limit, and takes the env's CPUs and memory (default 4 CPUs and 2g). The Containerfile makes `~/.cache` the image user's, because a new volume takes the owner of the folder it mounts on and no process in the container can change owners. The CLI messages a joined worker through its node over the tailnet, with no exec fallback. The worker's node ends 10 s after its session. Before choosing a host name, a worker start removes idle workers of the same project key with no topic when their checkout has no outstanding work (checked against local git refs only, with no host git fetch, and stopping any stopped VM it booted for inspection); on VM engines, unpushed `/work` with no live session is archived via `worker.archive` to `<state>/kept-work/` so the VM, disks and tailnet entry are still freed. Remote `op kill` calls `worker.retire` on the peer holding the worker to retire it immediately, and `hostRemove` sends `node.down` before stopping/destroying a running worker node so ephemeral tailnet entries log out cleanly. The CLI `op topic done` checks `/work` of every topic container (rowed or rowless, across engines) via `worker.status`: clean containers are stopped and destroyed whatever runs inside (no archive on VM engines), then the topic closes; any dirty or unverifiable container is kept, leaving the topic open with an error naming each host and reason (`--force` discards). No removal checks or archives a mounted `/work`: its files stay on the host. `op peek`, `op resume`, `op wait` and `op ps <host>` start stopped workers whose `hosts.json` row still exists. The host row has no configuration or secret bindings. The worker's Codex login is the `codex-auth` slot and its agy login the `agy-oauth` slot: the node writes `auth.json` (or `antigravity-oauth-token`) from the chief's store for the life of the session, and `credential.put` writes a refreshed copy back to the chief. A `CODEX_AUTH_JSON` binding is a plain env binding and writes no file.
 
 A start with `--topic <id>` looks up the project's worker row whose `container.topic` is that id. Found, it confirms the container's `com.barelyworkingcode.op.topic` label, starts the container if it is stopped, rejoins it to the tailnet, and starts the session in it: no new container or clone, and `/work` stays as the earlier workers left it. Not found, it creates the container with the labels `com.barelyworkingcode.op.topic`, `.project` and `.node`, and the row carries the topic from creation. A start from another node into a container-mode node starts a container worker there and, with `--topic`, joins the topic's container on that node (`start.topic_route`); when the coordinator closes the topic it asks each such node to destroy them (`topic.reap`). A node bound to a topic by a coordinator lets its workers message each other without a pair.
 
-In `vm` mode the worker follows the same container launch path on Apple’s `container` on macOS. A node whose minimum is `vm` runs every worker in a VM (cloudhv on Linux, Apple on macOS). A node without a VM engine, or that does not offer `vm`, refuses the start before creating a worker.
+In `vm` mode the worker follows the same container launch path on the node's VM engine. A node whose minimum is `vm` runs every worker in a VM. A node without a VM engine, or that does not offer `vm`, refuses the start before creating a worker.
 
 ##### Doors
 
@@ -980,14 +976,14 @@ The container-mode column also applies to VM mode, where each dedicated worker c
 | Chief and topic lead starts | Host session | Host session |
 | Terminal starts (including by the root chief) | Dedicated worker container | Host session (chief shell when started by the root chief) |
 
-The node’s `workers.json` keeps `workdir` per node, while `template` on a pinned node comes from the chief's `workers.json` via the bundle's `worker_template` (legacy `mode`, `offers` and history keys in existing files are ignored). The minimum isolation and the engine for each level are the `isolation` field of the node's row in the chief's `hosts.json` (`{"minimum","offers","nested"}`, with optional `nested`, default off), set on the chief with `op node set <name|local> --isolation <mode> --offers <level>=<engine> [--nested <on|off>]` (lowering asks the owner's Allow). `fleet.build` puts the caller's row's `isolation` in the `config.pull` bundle, and `hosts.Load` lays it on the pinned node's `local` row, so a start reads it from memory. A node with no record starts no container or worker, and a guest (`OP_CONTAINER=1`) reads `host`. A change stops no running session. A worker’s Git identity comes from the source checkout or from project-bound `GIT_*` secrets, never from the node.
+The node’s `workers.json` keeps `workdir` per node (legacy `mode`, `offers`, `template` and history keys in existing files are ignored). The minimum isolation and the engine for each level are the `isolation` field of the node's row in the chief's `hosts.json` (`{"minimum","offers"}`), set on the chief with `op node set <name|local> --isolation <mode> --offers <level>=<engine>` (lowering asks the owner's Allow). `fleet.build` puts the caller's row's `isolation` in the `config.pull` bundle, and `hosts.Load` lays it on the pinned node's `local` row, so a start reads it from memory. A node with no record starts no container or worker, and a guest (`OP_CONTAINER=1`) reads `host`. A change stops no running session. A worker’s Git identity comes from the source checkout or from project-bound `GIT_*` secrets, never from the node.
 
-A peer start (CLI or page) reads the target peer's mode with `node.stats {}` (absent means `host`) and takes the stronger of the peer's mode and the project's setting. When contained and a project is selected on the initiating node by `--project` or by matching `--dir`, it uses the peer project launch (carrying project bindings and a join key) and requires a Git source; when contained with no project, it sends a plain start with no host-bound secrets, no warning, and a minted `tailnet_key` when available. The initiating project supplies its optional worker template as a document in the start frame, which the target uses in memory, without its mounts and without storing it; the target node supplies the default template when the project names none. A template that names a recipe in the sender's own `software.json` fails on the peer; use built-in software or the template's `aliases`. When either requirement fails, the start refuses before creating a worker on the peer.
+A peer start (CLI or page) reads the target peer's mode with `node.stats {}` (absent means `host`) and takes the stronger of the peer's mode and the project's setting. When contained and a project is selected on the initiating node by `--project` or by matching `--dir`, it uses the peer project launch (carrying project bindings and a join key) and requires a Git source; when contained with no project, it sends a plain start with no host-bound secrets, no warning, and a minted `tailnet_key` when available. The initiating project supplies its `env` in the start frame; the target node uses the default env when the project has none. A start the peer cannot satisfy refuses before creating a worker on the peer.
 
 
-For a `--git-url` project, the host skips checkout and mirroring (no `/mirror` mount and no `worker.clone` call) and forwards `git` and only the project's bound secrets in the `start` frame over the host door; the guest `start` path clones directly into empty `/work` with hardened git config (using `GH_TOKEN` solely from the `start` frame's project-bound secrets in the git subprocess environment, never in argv, logs, container create spec, or host config) and configures `!op git-credential`. The mirror-based clone imports the mirror's remote-tracking refs, uses the folder's effective Git user name and email, and sets `origin` to the folder's URL with user info stripped. The CLI sends the node a normal start in `/work`, with trust enabled for that folder. The worker can push its branch to `origin` when it can reach and authenticate to the remote.
+For a `--git-url` project, the host skips checkout and mirroring (no `/mirror` mount and no `worker.clone` call) and forwards `git` and only the project's bound secrets in the `start` frame over the host door; the guest `start` path clones directly into empty `/work` with hardened git config (using `GH_TOKEN` for github.com and `ADO_PAT` for dev.azure.com solely from the `start` frame's project-bound secrets in the git subprocess environment, never in argv, logs, container create spec, or host config) and configures `!op git-credential`. The mirror-based clone imports the mirror's remote-tracking refs, uses the folder's effective Git user name and email, and sets `origin` to the folder's URL with user info stripped. The CLI sends the node a normal start in `/work`, with trust enabled for that folder. The worker can push its branch to `origin` when it can reach and authenticate to the remote.
 
-The node's sweep (`op node sweep`; the automatic run is job `sweep`, once after start and every 24 hours) holds the same lock for its whole run, so it never runs beside a container start. A container start holds the launch lock only while it syncs the mirror, sweeps idle workers, picks the host name, writes its row and makes its container. A topic's first start also keeps it through the clone, the tailnet join and the session start, until the node accepts its session, so the topic's next start finds a cloned, joined container. The brief and the topic bind run without it, and a topic's later start, which reuses that container, builds no image; a write to `hosts.json` after the release takes the lock for the write alone. A template's image is built under a lock of its own (`templates/<template>.build`), so a start of another template never waits for it. The row of a container whose session is not accepted yet is marked `starting`, and the idle sweep leaves it; a start that dies there leaves the mark, and `op container rm` removes the worker.
+The node's sweep (`op node sweep`; the automatic run is job `sweep`, once after start and every 24 hours) holds the same lock for its whole run, so it never runs beside a container start. A container start holds the launch lock only while it syncs the mirror, sweeps idle workers, picks the host name, writes its row and makes its container. A topic's first start also keeps it through the clone, the tailnet join and the session start, until the node accepts its session, so the topic's next start finds a cloned, joined container. The brief and the topic bind run without it, and a topic's later start, which reuses that container, builds no image; a write to `hosts.json` after the release takes the lock for the write alone. A project env's image is built under a lock of its own, so a start of another env never waits for it. The row of a container whose session is not accepted yet is marked `starting`, and the idle sweep leaves it; a start that dies there leaves the mark, and `op container rm` removes the worker.
 
 ### VMs
 
@@ -1001,124 +997,32 @@ says to delete it and add a node host.
 `container.Runtime` asks the engine what it can do and reaches a container without assuming `exec`.
 
 - `Capabilities()` returns `Isolation` (`shared-kernel` or `vm`), `Exec`, `UserFromImage`, `MemoryCap`, `PidsLimit`, `NoNewPrivs`, `BindOwnership` and `Storage`. Docker returns all true and `Storage` `volume`. `op container show` lists under `not applied` the spec fields the engine cannot honour (`pids_limit`, `no_new_privs`).
-- `Storage` is where a worker's cache lives: `volume` (named volumes the engine holds: Docker), `folder` (0700 folders under the state folder, bind-mounted: Apple, krun) or none, the empty value, for an engine that mounts nothing from the host: the worker gets no cache mount. Start, rm and retire choose by it, never by the engine's name; a mount whose source is an absolute path is a folder, any other a volume.
+- `Storage` is where a worker's cache lives: `volume` (named volumes the engine holds: Docker), `folder` (0700 folders under the state folder, bind-mounted) or none, the empty value, for an engine that mounts nothing from the host: the worker gets no cache mount. Start, rm and retire choose by it, never by the engine's name; a mount whose source is an absolute path is a folder, any other a volume.
 - Worker start, topic reuse and retire never call `Exec`: they reach the worker's node over the host door (`Open`) and call `worker.clone`, `worker.status` and `worker.archive` (docs/PROTOCOL.md). The node sweep and the reap of a topic's rowless containers run on every engine of the OS that implements `container.Inventory`.
-- `CreateSpec.Net` is `outbound` (the default, the empty value), `none` or `loopback-port` with `NetPort`. Docker maps `none` to `--network none` and `loopback-port` to `-p 127.0.0.1:<port>:<port>`.
+- `CreateSpec.Net` is `outbound` (the default, the empty value) or `none`.
 - `Open(ctx, name, OpenSpec)` returns a `Channel`: the stdin and stdout of one process, plus `Exit`, which blocks until it has ended and gives its code and the first line of its stderr. An engine with `Exec` implements it with `container.OpenWithExec`. The transport dials the node pipe through `Open`.
 - `Create` never fetches an image: a missing one is `ErrImageMissing`, for every engine.
 - The registry (`internal/container/runtimes`) maps an engine name to its constructor. An unknown name exits 2 and names the known ones.
-- `hosts.json` reads `engine` as an alias of `runtime`. A host that records `"runtime": "apple"` is a live Apple host; if its container is gone it shows `missing`.
-
-### The Apple adapter
-
-`internal/container/apple` drives Apple's `container` CLI. Each container is its own micro VM, so `Isolation` is `vm`. A start boots a kernel, about half a second against Docker's tens of milliseconds, which is no cost for a worker that runs for hours. Its findings shape the adapter:
-- `Capabilities`: `Exec`, `UserFromImage` and `MemoryCap` are true; `PidsLimit`, `NoNewPrivs` and `BindOwnership` are false. `Storage` is `folder`. `op container show` lists `pids_limit` and `no_new_privs` under `not applied`.
-- `Create` checks the image first (`container image inspect`): Apple has no `--pull never`, so a missing image would be fetched. Mounts are `--volume <host>:<target>[:ro]`. `Labels`, `AutoRemove`, `CapDropAll`, `Init` and `Cmd` map to `--label`, `--rm`, `--cap-drop ALL`, `--init` and the trailing command. `loopback-port` maps to `--publish 127.0.0.1:<port>:<port>`.
-- `Start` returns once `inspect` reports the container running. About half a second per start: each container boots a kernel.
-- `Open` uses Apple's own `container exec` with stdin, as Docker's adapter uses `docker exec`.
-- `Check` never starts Apple's services: that changes the machine, so a person does it. A stopped service exits 5 with `Apple container is not running` and the hint `run: container system start`.
-- A bind shows every host file as root and any guest user can write a `:rw` bind; a Unix socket cannot be created on a bind. A node's home stays off binds.
-- op changes only what it made: a project container carries the `com.barelyworkingcode.op.project` label, a host's container is owned by the `op-<template>:` image prefix, a volume carries the `com.barelyworkingcode.op` label.
-- An Apple worker joins the tailnet like a worker on any engine: the join is handed over `Open`, and after it the worker is messaged over the tailnet. A project launch follows the runtime its host row records; the level (`--isolation`, raised to the node's minimum) picks the engine for a new host.
+- `hosts.json` reads `engine` as an alias of `runtime`. A host whose recorded runtime's container is gone shows `missing`.
 
 ### The isolation door
 
 A project has an isolation: `standard` (a shared-kernel container, the default) or `vm`. `op project launch --isolation vm`, or `op project set <p> --isolation vm`, asks for the stronger one in one word, with no engine name. The rule is one property: **a request for `vm` that cannot be met is refused, and op never falls back to a shared-kernel container.** A fallback would hand the owner less than they asked for and say nothing.
 
-- The engine is read from the node's isolation record, the `isolation` field of its row in the chief's `hosts.json` (`offers` maps `container` and `vm` to one engine each), with no table, probing or default at start. The level is the stronger of the project's ask and the node's minimum; a level with no engine, or a node with no record, exits 5. `op node set` checks that each engine gives the level it is named for (`vm=docker` is refused); an engine the OS cannot run fails at its start with its own error. A worker on `vm=krun` fails with krun's own error.
+- The engine is read from the node's isolation record, the `isolation` field of its row in the chief's `hosts.json` (`offers` maps `container` and `vm` to one engine each), with no table, probing or default at start. The level is the stronger of the project's ask and the node's minimum; a level with no engine, or a node with no record, exits 5. `op node set` checks that each engine gives the level it is named for (`vm=docker` is refused); an engine the OS cannot run fails at its start with its own error.
 - The choice is checked twice. After it, the launch reads `Isolation` again and refuses anything but `vm`. A host row that already exists keeps its engine only when it is the engine the level gives (otherwise launch refuses with the remove-host hint), so a `vm` request against a row on a shared-kernel engine exits 1 and says to remove the host first; a running host is never changed, and `op project set --isolation` is refused while the project's host row exists.
-- Every refusal bar the runtime check (exit 5) comes before the launch lock, the template, any image build, any row and any container. A refused launch leaves nothing to clean up.
-- Where no engine gives a VM, or the engine cannot run (on Linux: no podman, no `krun` runtime, no access to `/dev/kvm`), the launch exits 5, names the missing piece and gives the install command for this Linux. On Windows no engine gives a VM. Where Apple's services are down it exits 5 with Apple's own hint; op never starts them.
-- No flag or variable names an engine; the owner declares each level's engine on the chief (`op node set <name> --isolation <mode> --offers <level>=<engine>`). `op template build` uses the node's worker engine.
+- Every refusal bar the runtime check (exit 5) comes before the launch lock, any image build, any row and any container. A refused launch leaves nothing to clean up.
+- Where no engine gives a VM, or the engine cannot run, the launch exits 5, names the missing piece and gives the fix.
+- No flag or variable names an engine; the owner declares each level's engine on the chief (`op node set <name> --isolation <mode> --offers <level>=<engine>`).
 
-### The krun adapter
+## 9. Worker environments
 
-`internal/container/krun` drives Podman with the libkrun runtime (`podman --runtime krun`) on Linux. Each container is its own micro VM with its own kernel, so `Isolation` is `vm`. Both adapters share argument and inspect code in `internal/container/engine`; each adapter keeps its engine-specific create flags.
-- `Capabilities`: `Exec` and `UserFromImage` are false; `MemoryCap`, `PidsLimit`, `NoNewPrivs` and `BindOwnership` are true. `Storage` is `folder`. `podman exec` is not supported by libkrun ("the handler does not support exec"), and `podman logs` is empty for a detached VM, so readiness is the node's `hello` over the channel, never a log line.
-- **Rootless needs two flags.** `--group-add keep-groups` keeps the account's `kvm` group across the user namespace; without it the VM dies at start with `EACCES` on `/dev/kvm`. `--userns keep-id:uid=1000,gid=1000` maps the account to the image's `dev` user, so a `:rw` bind is writable by `dev`; a `:ro` bind refuses a write. Both are added unless op runs as root.
-- **The image's `USER` is not relied on.** Some stacks ignore it and start the node as root, so the template's entry (`/usr/local/bin/op-entry`, the image's ENTRYPOINT) drops from root to `dev` with `setpriv` and runs the command as it is when it already is `dev`. The same image runs on Docker, Apple and krun.
-- **The channel is `Open`.** The node, when `OP_CHANNEL_PORT` is set, listens on that guest port (`internal/node/channel.go`). The adapter publishes it on a free port of `127.0.0.1` (`-p 127.0.0.1::7799`), and hands the first token in at create time as a podman secret mounted at a file (`OP_CHANNEL_TOKEN_FILE`), made from stdin: the value is on no command line, in no environment and not in `podman inspect`. A client sends `<token>` as its first line (an older client may add a mode word, which is ignored); the node answers `ok <next token>`, and the rest is the stream `op node pipe` carries, bridged to the node's own socket. A token works once: each answer carries the token the next connection must present. The first token is a podman secret mounted in the VM; the current one is a second podman secret, `op-channel-next-<name>`, that any op of the same account reads and replaces, because `op project launch`, `op wait` and `op container shell` are different processes. If a process dies between the node spending a token and the adapter storing the next, the channel of that VM is closed for good; the VM is ephemeral, so the fix is to launch again; for a persistent host it is `op container down` then `op container up`, which resets the host side to the first token. `Open` on a VM without that secret fails. `Open` retries, re-reading the token each time, until the node answers (it waits on the listener, not on a log line).
-- `Create` publishes only the channel port and, for `loopback-port`, that port; `none` is refused (a VM with no network has no way in). `Start` returns once podman reports the VM running. `Destroy` removes the container, its volumes and its secret. `--rm` removes an ephemeral VM when it stops; op removes only what carries its label or its prefix.
-- `Check` names the first missing piece: `podman`, the `krun` runtime (on PATH, `/usr/bin/krun` or `/usr/local/bin/krun`), or read and write access to `/dev/kvm`. Fedora has `crun-krun`. Ubuntu and Debian have no libkrun package: libkrunfw, libkrun and crun with `--with-libkrun` are built from source (docs/DEVELOP.md, "The krun engine on a Linux host").
-- Not applied by the guest: `--cpus` is accepted and applies to the VM's vCPU count; `nproc` in the guest may still show the host's count. CPU time of a VM is not read (`Usage` has memory only).
-- `op container shell` on a krun host runs the node's `shell` method over the channel, as the node's own user; `--env` cannot be passed and is refused. op is not copied into a running VM: the image carries it, so a new op is a new `op template build`. Holding the token is the proof that the caller made the VM, as the right to run a command in a container is on the other engines.
-
-### The worker VM guest: `op vm-init` and the vsock channel
-
-A Cloud Hypervisor worker VM boots the template's read-only root (`/dev/vda`, kernel `root=/dev/vda ro`) with the Linux op as PID 1: `init=/usr/local/bin/op -- vm-init`. `main` runs `op vm-init` before anything reads a state folder or opens a log, and the verb exists only in the Linux op (`internal/vminit`, `cmd/op/vminit_linux.go`). There is no systemd.
-- **Root.** vm-init mounts `devtmpfs` on `/dev` (opening `/dev/console` as its fds 0 to 2), `proc`, `sysfs` and a stage tmpfs on `/mnt`. It reads the seed from the seed disk (`/dev/vdc`, mounted read-only and unmounted again), mounts the VM's own ext4 disk (`/dev/vdb`) and mounts `overlay` with the base as lower and the disk's `upper` and `work` folders. It moves `/dev`, `/proc` and `/sys` into it, `pivot_root`s, and detaches the old root, so neither the base device nor the raw disk is visible in the guest. The disk outlives the VM: a topic's next boot finds its `/work` and cache.
-- **Seed.** `seed/vm.json` on the seed disk: JSON with `host_key_sha256` (64 hex), `channel_token` (32 to 128 characters), `channel_port` (vsock port, from 1024), an optional `tz`, optional `env` (the image's `ENV` lines, `NAME=value`; the names vm-init sets itself win, and the image's `PATH` and `LANG` replace vm-init's defaults) and optional `mounts` (`{"device": "/dev/vdd", "target": "/mirror"}`: a read-only ext4 disk vm-init mounts `ro,nosuid,nodev` at a folder that is not `/`, `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/etc`, `/usr`, `/home` or `/work`); an unknown key, or a value outside those, powers the VM off. The host makes the seed disk fresh for each boot (a small ext4, `mke2fs -d`) and attaches it read-only; vm-init never writes the persistent disk, so no token is left on it. The seed is never on the kernel command line or in an environment, and the guest's filesystem never shows it. The host needs no write into a disk the guest has used.
-- **Runtime mounts and network.** tmpfs on `/run`, `/tmp` and `/dev/shm`, `devpts` on `/dev/pts` (`gid=5,mode=0620,ptmxmode=0666`, `nosuid,noexec` but not `nodev`: a `nodev` mount refuses to open any device file, a pty included), and `/dev/ptmx` a link to `pts/ptmx`. The kernel's `ip=` configures `eth0`; vm-init brings `lo` up and writes `/etc/resolv.conf` from the nameservers in `/proc/net/pnp`, else `1.1.1.1` and `9.9.9.9`.
-- **The node.** vm-init makes `/work`, `/home/dev/.op` and `/run/op` dev's (uid and gid 1000) and `0700`, writes the token to `/run/op/channel-token` (dev's, `0400`, on tmpfs), `chmod 0666 /dev/kvm` when present, and when `/usr/sbin/dockerd` is installed bind-mounts `<disk>/docker` onto `/var/lib/docker` (before `pivot_root`), mounts `cgroup2` on `/sys/fs/cgroup` (best-effort) and starts `/usr/sbin/dockerd -G dev --iptables=false --bridge=none` as root, then sets `no_new_privs` on every thread (the fork may run on any; it needs a build without cgo, as the release build is) and starts `op node up --foreground --end-with-session 10s` as dev with no supplementary groups, in its own session. Its environment: `OP_CONTAINER=1`, `OP_HOST_KEY_SHA256`, `OP_CHANNEL_VSOCK_PORT`, `OP_CHANNEL_TOKEN_FILE`, `TZ` when the seed has one, `HOME`, `USER`, `LOGNAME`, `PATH`, `LANG`, and the image's own `ENV` lines from the seed: those cannot set a name vm-init sets or any `OP_` name (which steer the node: its channel, its mode), and their `PATH` and `LANG` replace vm-init's defaults.
-- **Reaping and power off.** vm-init waits on every child, the orphans the kernel hands PID 1 included. When the node ends, or on `SIGTERM` or `SIGINT` (Ctrl-Alt-Del, which it turns into a signal) after the node has had 15 s to end, it sends `SIGTERM` to every process, `SIGKILL` 15 s later if any is left, syncs and powers off (`LINUX_REBOOT_CMD_POWER_OFF`). A failure while booting prints one line on the console and powers off too: PID 1 never exits. Nothing in the guest handles the ACPI power button (`ch-remote power-button` has no effect), and the host cannot signal PID 1: the host stops a VM with `node.down` over the channel, after which the node ends and the VM powers off; a VMM kill is the last resort.
-- **The vsock channel.** With `OP_CHANNEL_VSOCK_PORT` set (and `OP_CHANNEL_PORT` not), the node listens on `AF_VSOCK`, any CID, that port (`internal/node/channel_vsock_linux.go`, through `syscall`). The protocol and the single-use rotating token are the krun channel's (`channelAuth`, `serveChannel`): a wrong or spent token closes the connection without dialing the node. The host side, `vminit.DialChannel`, connects to the VMM's vsock Unix socket, sends `CONNECT <port>`, reads `OK <host port>`, then presents the token and reads `ok <next>`; it tries again, from 50 ms doubling to 1 s, until 90 s (`ChannelWait`) have passed, so no boot delay is assumed. No host TCP port is opened.
-
-### The cloudhv adapter
-
-`internal/container/cloudhv` runs each container as a Cloud Hypervisor micro VM on Linux. `Isolation` is `vm`; `Exec` and `UserFromImage` are false (op vm-init runs the node as `dev`), `NoNewPrivs` and `MemoryCap` are true, `PidsLimit` and `BindOwnership` are false and `Storage` is none. `vm` workers on Linux run in it: the worker start takes the first VM engine of the OS other than krun. `op project launch --isolation vm` still takes krun on Linux (`runtimes.ForIsolation`, with krun before cloudhv in `container.Known`), because a project launch mounts the project folder read-write and cloudhv mounts no writable host folder. Everything it holds is under `~/.op/vm/`.
-- **Images.** `Build` runs `buildah build` on the template's Containerfile, then, in `buildah unshare`, mounts a working container of the image and writes its tree into `images/<ref>.ext4` with `mke2fs -d` (no journal; half again the tree's size plus 128 MiB), so files keep the owners the image gives them. The working container is removed whatever happens, and so is the buildah image once the ext4 is written. `images/<ref>.json` holds the labels (`RecipeLabel`, `BuiltLabel`, `BuiltByLabel`, `TemplateLabel`) and the image's `ENV` lines. No Docker daemon is involved. An image a VM was made from is not removed.
-- **A VM** is `instances/<name>/` (0700): `instance.json` (image, CPUs, memory, labels, the host key's SHA-256, never the key), a sparse 20 GiB `overlay.ext4` (the VM's own disk: the overlay's upper layer, so `/work`, `~/.cache` and history live there and go with `Destroy`), and one read-only `mount-<n>.ext4` for each read-only host folder of the spec. That is how a worker gets its clone source with no host folder mounted: `Create` snapshots the project's mirror into an ext4 (`mke2fs -d` of a copy whose folders are 0755 and files 0644, so `dev` reads it whoever owns the host mirror) and vm-init mounts it read-only at `/mirror`, so `worker.clone` runs as on Docker. A volume or a writable host folder is refused, and so is `loopback-port`.
-- **Who starts the VMM.** A VMM stays in the cgroup of the process that starts it, and an unprivileged process cannot move it elsewhere. So the node launches every VM: on every Linux host node it listens on `~/.op/vm/launch.sock` (0600, in the 0700 folder; one line `start <name>`, answered `ok` or `error …`), and `Start` in any other op process (a CLI `op start`, a retire check) asks it, so the VMM is the node's child, in `op-node.service` and `op-workers.slice`. The answer to an error carries its class (`error unavailable …`), so a refusal stays exit 5. Where a VM may be launched is the host's to say: when `scripts/vm-host-setup.sh` installed `op-node.service` for the account, `/etc/op-vm/managed` records `SLICE=op-workers.slice`, and a VM of that account is launched only by a process in that slice. A start while the service is stopped, by the CLI or by a node `op start` began by itself, exits 5 with `fix: sudo systemctl start op-node.service`, and so does a socket no node answers. A host that records no slice for the account (a development or test host) lets the asking process launch the VM when no node listens. The node listens in its own state folder (`cloudhv.NewIn`).
-- **Start** leases a TAP, writes a fresh channel token (`token`, 0600) and a fresh `seed.img`, and launches `cloud-hypervisor` in its own session, so the VM outlives op: kernel `/usr/local/share/cloud-hypervisor/vmlinux`, disks base (read-only), overlay, seed (read-only) and the snapshots (read-only), `--net tap=…,mac=…`, `--vsock` and `--api-socket` sockets in the VM's folder, `--serial file=serial.log`, `--seccomp true`, `--cpus boot=<N>` (with `,nested=on` when the node's `isolation.nested` is true) and the template's memory. The kernel command line carries `root=/dev/vda ro`, the guest's address as `ip=<ip>::<gw>:<mask>::eth0:off:<dns1>:<dns2>` and `init=/usr/local/bin/op -- vm-init`; no token, key or secret is on it or in the VMM's argv. `vmm.pid` holds the VMM's pid and its start time from `/proc`, so a later process with the same pid is not taken for it. Start returns once the API socket answers `vmm.ping` (bounded at 30 s; a VMM that ends first is an error naming the last line of `vmm.log`).
-- **The TAP pool** is `/etc/op-vm/pool.conf` from the host's one-time setup, a line a TAP: `SLOT TAP IP IP/PREFIX GW MAC DNS1 DNS2`; the TAPs are persistent and owned by the account that runs op, so op needs no `CAP_NET_ADMIN`. `leases/<tap>` names the VM that holds it, written under a lock, so two VMs never share a TAP. A VM holds its TAP while its VMM runs; Stop, Destroy and a VM found dead (after a host reboot too) give it back, and a lease whose VM is not running is taken over once it is older than the 30 s a start may take. With every TAP held, a start exits 5.
-- **Open** is the vsock channel: under a lock on the VM's token file, `vminit.DialChannel` sends `CONNECT 7799` on the VMM's vsock socket and the current token, and stores the next one. It waits for a booting VM (DialChannel's own retry, up to 90 s).
-- **Stop** presses the power button over the API (nothing in the guest answers it), waits 10 s for the VMM to end, asks `vmm.shutdown` and waits 5 s, then sends SIGKILL; callers end the node first with `node.down`, after which vm-init powers off and the VMM ends by itself. **Destroy** kills the VMM, gives back the TAP and removes the VM's folder. `Inspect`, `List` and `Containers` settle a VM whose VMM has ended as stopped (`exited` for the sweep, with the time it ended) and destroy an auto-remove one. `Usage` is the VMM's resident memory.
-- **Check** names the first missing piece, each one exit 5 with no fallback to another engine: Linux, read and write access to `/dev/kvm`, `cloud-hypervisor` and `buildah` on PATH, `mke2fs` (PATH, `/usr/sbin` or `/sbin`), the kernel, and a readable pool with at least one TAP that is there and owned by the account that runs op (`/sys/class/net/<tap>/owner`); `Start` leases only such a TAP. Each message ends with `fix: …`, naming the setup script, the group or the package. `Build`, `Create` and `Start` run it first, and `op node show` and `op node repair` show it (below).
-- `Inventory`: `Containers` from the VM folders, no volumes, `Images` from the image records (the id is the ref), so `op node sweep` and the topic reap cover cloudhv VMs by the node id label as they do Docker's.
-
-### The cloudhv host
-
-`scripts/vm-host-setup.sh` (root, idempotent) makes everything the engine must not do itself, so op runs unprivileged, and `scripts/vm-host-verify.sh` checks it after setup and after every reboot. The flags, defaults and slice limits are in the script's usage; this section keeps the reasons.
-- **The account.** A system account in group `kvm` runs the node, so a VM's privileges are the account's, never root's. VM disks may sit on their own logical volume, so they cannot fill `/`.
-- **Pinned VMM and kernel.** The VMM and the guest kernel are pinned and checked by SHA-256; the host's own `/boot` kernels are never used, so a host kernel upgrade changes nothing for the VMs.
-- **Network.** Persistent TAPs owned by the account, each isolated on one bridge, let op open them with no `CAP_NET_ADMIN`. At boot the seal comes up first, then the bridge and the TAPs, and down in the reverse order, so nothing is forwarded unsealed.
-- **The seal.** Two standalone nftables tables, independent of the host's own firewall and never flushing another table. One binds each TAP to its MAC and IP (no spoofing) at L2; the other drops all traffic from the bridge to the host (any of its addresses), all IPv6, VM to VM and every loopback, link-local, multicast and reserved destination, and masquerades what is left. A VM reaches the internet, the LAN and the tailnet, never its host or another VM. The pool gives VMs the host's own nameservers (else `1.1.1.1` and `9.9.9.9`), so LAN names resolve. The site's public address is blocked too, preventing NAT hairpin back to LAN services.
-- **Forwarding.** VMs need IPv4 forwarding, a host-wide change: the script refuses to turn it on unless the owner asks.
-- **`op-workers.slice`.** Memory, CPU and task caps, so worker VMs cannot starve the host's own VMs or the host.
-- **`op-node.service`.** The node launches every VMM (the launcher above), so the VMMs are its children in its cgroup whoever runs `op start`: they share the slice's limits and end with the unit, and no VM outlives the node or a reboot. The unit is sandboxed: a read-only system, sensitive host folders inaccessible, only `/dev/kvm` and `/dev/net/tun`, and a private umask. Its one opening is the capability set rootless buildah needs to build images in-process (`newuidmap`, `newgidmap`), so builds need no other privileged helper.
-- **Mirror snapshots.** The node's mirrors are private; the engine makes the read-only snapshot disk from a world-readable copy, so `dev` in the guest reads it and the host mirror stays private.
-- **Verification.** The verify script checks the units, the tables, each TAP, the pins, the sandbox and that each running VMM is unprivileged and in the slice; with two workers it probes from inside one that the internet answers and the host and the other worker do not.
-
-## 9. Templates
-
-A template is a named recipe: base image, an ordered software list, and resource
-caps. `add` appends to the list; `build` produces an
-image; instances made from the template get that image.
-
-The vision asks whether instances should pick up template changes
-automatically. The decision: **no, forward only, with an explicit
-`apply`.** An instance that changes under a running session is the kind of
-surprise this tool exists to remove. `op template show dev` lists which
-instances are behind, and `apply` brings one up to date when you choose.
-
-What "add xyz" means mechanically is a **recipe**, which is data. There are
-three kinds:
-
-- `apt`: install packages.
-- `tarball`: fetch a pinned URL (`{version}` and `{arch}` filled in), unpack
-  it into a folder, and add the `path` entries the recipe lists to `PATH`.
-- `script`: run an official installer from a URL, with a named shell, as
-  the `dev` user.
-
-Every recipe has a `check` command. The build runs it after the install, and
-`template show` reports it. A recipe that needs curl or ca-certificates
-installs them. Software is installed, never configured.
-
-Recipes layer: the ones built into the binary, then `~/.op/software.json`,
-then the template's own alias table; the highest layer wins, and a layer
-replaces a recipe whole. The built-ins are git (apt), go, node and pi (tarball), and
-claude, codex and agy (script, official vendor installers — the three built-in
-tools allowed to float on `op template update`). A name
-with no recipe falls back to the apt package of that name, shown as
-`apt-default`. A client-specific template carries its own aliases.
-
-`build` applies the list in order, one image layer per entry, and writes the
-generated Containerfile beside the template, with the build log. The image
-is tagged `op-<template>:<revision>`. The **revision** is a short hash of
-the Containerfile, caps and work path, kept with the template and
-recorded on each host at creation; a hand edit changes it. That marker is
-how `template show` finds instances that are behind, with no second source
-of truth.
+A worker's image comes from the project's `env` (`op project set --env-file`, `--cpus`, `--memory`,
+`--base-linux`, `--env-tool`, `--setup-linux`), or the default env when it has
+none. A driver whose `info` reports `build: true` builds the env into an image
+on `op project launch` and on worker start, cached under a hash of the base, tools
+and setup; any other driver supplies its own image. A container host made by hand
+runs `--image`, or the engine's own.
 
 ## 10. The chief of staff
 
@@ -1185,9 +1089,13 @@ goes stale. `chief` is an address, not a name. One node function,
 resolves to the live session with role `operator` (state not `exited` or
 `dead`; the earliest created if two were live). `send`, `wait` and `ask
 --to` call it; `Lookup` takes only literal session names, so a caller's role never follows
-the alias and `OP_SESSION=chief` is not a chief. Every other verb keeps
-real names, because the alias is only for reporting and waiting, and a
-verb that stops or peeks should name what it acts on. The name `chief` is
+the alias and `OP_SESSION=chief` is not a chief. The session-targeting
+methods (`peek`, `watch`, `stop`, `resume`, `kill`, `cancel`, `stats`, `attach`,
+`slash`, `logs`, `assets`, `asset`, `questions`, `answer`, `transcript`,
+`image`) take it too: the server rewrites `name` before authorization, so
+the role rules judge the real session. A session literally named `chief`
+wins, then the live chief, then, for `resume` only, the root chief that
+ended last. The name `chief` is
 reserved in `start`, so the alias cannot shadow a session. One live chief
 per node is enforced on the node under `Manager.mu`, in the two paths that
 make a chief live, `launch` and `resume`, so two starts cannot both win;
@@ -1206,7 +1114,7 @@ including Windows and Linux hosts. A chief in a container reaches them the same 
 and the phone page, reporting is `note` and `ask`, and waking is `op wait`.
 
 Topics group work around one PM conversation with bound workers and a separate
-context and cache. `topic new` always creates its PM; an optional brief (a
+context and cache. `topic new` creates its PM, except for a post; an optional brief (a
 workflow and issue pair, or `--brief <file>`) is its first message and is never
 replayed on resume. The PM stays in its topic folder and receives no project
 secrets, tool or container settings, so a topic adds coordination, not access.
@@ -1216,6 +1124,17 @@ Each topic keeps `audit.jsonl`, an append-only record of who started, stopped,
 resumed or killed its sessions, with no message text, secrets or error text; it
 fails closed: an action whose intent row cannot be written does not run. The
 verbs, flags and the close and reap rules are in [CLI.md, `op topic`](CLI.md#op-topic).
+
+**Posts are topics.** A post (`topic new --post <file>`, such as a scheduled
+briefing) is an open topic with no PM: its text is the first log row, and no
+session runs or spends tokens until the owner answers it. The owner's first
+`send chief --topic` starts the PM with the post as its first message. A PM idle
+past its prompt cache with nothing waiting on it hibernates (`exited
+(hibernated)`) rather than clearing, so many posts cost no live sessions; the
+owner's next send resumes it on its own conversation. Each PM reply and each owner
+turn are logged on the topic, and `bumped_at` orders the posts the owner last
+answered. Shared owner preferences live in the chief folder's `MEMORY.md`, which
+every fresh PM and the chief read.
 
 **The chief from any node.** A worker on a second node must reach the chief without a node name in its brief. A node that holds a live chief says so in its `hello` `roles` (`chief`), and one narrow worker-allowed method, `mesh.chiefs`, lists the peers that do. `mesh.peers` stays closed to workers. The CLI asks its own node first and falls back only for the bare name `chief`; `local/chief` and `<host>/chief` stay exact. Two chiefs on the mesh are refused rather than picked: a message to the wrong chief costs more than one more word.
 
@@ -1331,7 +1250,7 @@ creator, you. Only a link join by your own login joins as you.
 
 **Node state.** `tsnet` keeps a node's identity in a state folder. A
 persistent container keeps it on the node volume (section 8), so `box1`
-stays the same device across `down`, `up` and `template apply`. An
+stays the same device across `down`, `up`. An
 ephemeral container joins as an ephemeral Tailscale node and logs out at
 `node.down`, so Tailscale removes the device at once. A node that joined with
 a key records its tags in `mesh.json` and advertises them again at each
@@ -1458,15 +1377,16 @@ at a time, with a swipe to the next. A question can be answered from the
 list. A pane has a send box, an answer card ("Use the
 recommendation" sends "Go with your recommendation." as the answer, "Answer
 differently…" sends the typed text), Stop (the first tap arms it for 3 s and
-changes nothing, the second stops) and, on an exited session, Resume. A message
+changes nothing, the second stops) and, on an exited chat session, a box reading
+`Reply to continue...` whose Send resumes it. A message
 sent from the page is the operator's on the page's node, labelled as `op send`
 from that node's terminal is. The conversation shows the latest 200 top-level eligible entries with
 "Show earlier" for the 200 before, plus lazy 200-entry child pages fetched on demand when a folded subagent panel is expanded; the page follows one `changes` stream per
 online node (`events` on a node without it) and asks `ps` and `transcript` again when told. A node that
 does not answer is greyed as unreachable and leaves the counts; a dropped
 socket shows "Reconnecting…" and retries at 1 s, doubling to 30 s, or at once
-when the page becomes visible. Open panes are kept in `localStorage`
-(`op-page-open`); dragging a session pane onto another swaps their two entries in that list, so a swap is per browser and the order survives a reload. On a phone (below 640 px) the page shows the status counts, then a card per open session (the chief pinned first, then needs you, stalled, busy, idle, ended, unreachable and gone), then every node with its sessions. A card has the title, `node/session`, tool and model, the state, and the `last_line` (the stall reason when stalled, "This session is gone." when gone) or, when a question is pending, the question with "Use the recommendation" and "Open". A tap opens the session full screen with "‹ Sessions" and the pager ("2 / 4", arrows). A horizontal swipe of more than 60 px steps through the list's order, unless it starts in a text box or a code block. The ✕ on a session removes it from the list; its row in the node list opens it again. From 640 px (an iPad and wider) the page gets the desktop workspace, the status and nodes column fixed at 230 px. For the home screen the page carries `manifest.webmanifest` and PNG icons under `/static/`; they sit behind the sign-in like the rest, so the manifest link asks with credentials. The manifest is not served as the file: `/static/manifest.webmanifest` is built per request, only for a signed-in request, with `Content-Type: application/manifest+json`, `Cache-Control: no-store` and `start_url` = `/?key=<the page key>` (every other field from the file; the file's own `start_url` of `/` is the fallback text). The home-screen icon so opens the link, the sign-in sets the cookie and strips the key from the address, and the icon works even when the phone does not share the browser's cookie. The key is never logged. A new key (`op page link --new`) makes an old icon 401; the owner opens the new link and adds the icon again. The page in `internal/page/static` is the reference for look and behaviour.
+when the page becomes visible; a socket that still reads as open then gets one `project.ls`, and no answer in 5 s drops it and reconnects at once. Open panes are kept in `localStorage`
+(`op-page-open`); dragging a session, file or mockup pane onto another swaps the two; the session order is kept in that list, so it is per browser and survives a reload, while a file or mockup pane keeps a swapped place in memory until reload. Inside a native app (`window.opHost`), the zoomed pane is kept in `localStorage` (`op-page-zoom`), so a reload of the app's web view lands on the same session; a browser opens at the overview. On a phone (below 640 px) the page shows the status counts, then a card per open session (the chief pinned first, then needs you, stalled, busy, idle, ended, unreachable and gone), then every node with its sessions. A card has the title, `node/session`, tool and model, the state, and the `last_line` (the stall reason when stalled, "This session is gone." when gone) or, when a question is pending, the question with "Use the recommendation" and "Open". A tap opens the session full screen with "‹ Sessions" and the pager ("2 / 4", arrows). A horizontal swipe of more than 60 px steps through the list's order, unless it starts in a text box or a code block. The ✕ on a session removes it from the list; its row in the node list opens it again. From 640 px (an iPad and wider) the page gets the desktop workspace, the status and nodes column fixed at 230 px. For the home screen the page carries `manifest.webmanifest` and PNG icons under `/static/`; they sit behind the sign-in like the rest, so the manifest link asks with credentials. The manifest is not served as the file: `/static/manifest.webmanifest` is built per request, only for a signed-in request, with `Content-Type: application/manifest+json`, `Cache-Control: no-store` and `start_url` = `/?key=<the page key>` (every other field from the file; the file's own `start_url` of `/` is the fallback text). The home-screen icon so opens the link, the sign-in sets the cookie and strips the key from the address, and the icon works even when the phone does not share the browser's cookie. The key is never logged. A new key (`op page link --new`) makes an old icon 401; the owner opens the new link and adds the icon again. The page in `internal/page/static` is the reference for look and behaviour.
 
 How it is built. Static HTML, CSS and plain script embedded in `op`; no
 framework and no build step. `OP_PAGE_DIR` serves the files from disk
@@ -1477,7 +1397,9 @@ conversation comes from a transcript method that returns structured entries
 output. Markdown is rendered by vendored markdown-it, and every piece of HTML
 in it, and the whole result, goes through vendored DOMPurify with an
 allowlist (links `http` and `https` only, no images, no `id`, `class` or
-`style`); what the policy cannot keep draws as source text. Every response
+`style`); what the policy cannot keep draws as source text. A ```` ```mermaid ```` fence draws as a diagram: vendored mermaid (loaded only when a fence
+is drawn) runs with `securityLevel` strict and plain SVG labels, and its SVG passes a
+second DOMPurify instance with the SVG profile; a fence that fails to draw stays a code block. Every response
 carries a content security policy that admits only the page's own script, so
 session output shown on the page never runs as script there even if the
 sanitiser fails.
@@ -1545,10 +1467,12 @@ HTTPS listener, and from nothing else: forwarded headers, tailnet-user headers
 and cookies name no caller, and a request on any other listener never reaches
 the check. Any error refuses. Who is admitted is in SECURITY-MODEL.md (The owner's app devices,
 `authz.TailnetAdmit`). The device check comes first and the existing sign-in
-still follows for untagged devices, so a copied cookie is useless on another device. On the
-tailnet HTTPS listener, a non-shared `tag:op-human` (`human-<label>`) device with a stable node ID
+still follows for other untagged devices, so a copied cookie is useless on another device. On the
+tailnet HTTPS listener, a non-shared `human-<label>` device with a stable node ID, tagged
+`tag:op-human` or untagged with the node's `owner_login` (`authz.DirectAdmit`),
 is admitted directly without a cookie, pairing or approve key for `/ws`, page HTTP endpoints,
-ordinary asks and `terminal.take`; release-grant asks remain passkey-only.
+ordinary asks and `terminal.take`; an `approve` yes on its `/ws` also approves a release-grant ask,
+which its web view could not sign with WebAuthn.
 
 Not built: another sign-in behind the same interface (a password, a QR code,
 one key per device).
@@ -1574,9 +1498,9 @@ version and the SHA-256 of each file) and loaded only when a view opens, draws t
 - **Untrusted output.** Terminal output reaches the browser only through xterm's `write`, never `innerHTML`. The page never sets `document.title` from an OSC title. No clipboard addon is vendored,
   so OSC 52 does nothing; OSC 8 links do nothing (`linkHandler` with an empty `activate`, no web-links addon). A page-owned link provider opens plain http(s) URLs in a new tab with `noopener`; it reads one buffer line, so a wrapped URL is not joined.
 - **CSP.** `script-src 'self'` stays. `style-src` becomes `'self' 'unsafe-inline'`, because xterm builds `<style>` elements at run time (theme colours, cell size, scrollbar) and the browser blocks them
-  under `style-src 'self'`, so the pane draws with no colours and wrong cell sizes. This relaxes style only; the page inserts no untrusted markup for CSS to use. Rejected: the WebGL addon (a second
+  under `style-src 'self'`, so the pane draws with no colours and wrong cell sizes. This relaxes style only. The one untrusted markup CSS can use is a mermaid diagram's own id-scoped `<style>` and `style` attributes, kept inside its `contain:paint` box (see CSP for Markdown). Rejected: the WebGL addon (a second
   vendored file, context loss when iOS backgrounds the page) and a hand-written renderer (1,000+ lines of VT parsing).
-- **CSP for Markdown.** The policy sets `base-uri 'none'`, `form-action 'none'`, `object-src 'none'`, and `frame-src <scheme>://<request Host>/mockups/`, so the page can frame a mockup and nothing else. `base-uri` and `form-action` have no fallback to `default-src`; `'self'` for `frame-src` was rejected because it would allow `/static` and `/` in a frame (`/` still has `frame-ancestors 'none'`, but a static file in a frame is more than the page needs). A `Host` with a character outside `[A-Za-z0-9.:\[\]-]` gets `'none'`. `style-src 'unsafe-inline'` stays because xterm sets a `style` attribute, so `style-src-attr 'none'` would break the Terminal view. The sanitiser drops `style` and `<style>`, so no reply reaches that relaxation. Markdown is drawn by markdown-it 15.0.3 and DOMPurify 3.4.17, vendored under `internal/page/static/markdown/` with pins and SHA-256 in `VERSION`. `media-src 'self' blob:` lets the page play synthesised speech from a `Blob`.
+- **CSP for Markdown.** The policy sets `base-uri 'none'`, `form-action 'none'`, `object-src 'none'`, and `frame-src <scheme>://<request Host>/mockups/ <scheme>://<request Host>/files/ <scheme>://<request Host>/themes/`, so the page can frame a mockup, a PDF file pane or a theme pack backdrop and nothing else. `base-uri` and `form-action` have no fallback to `default-src`; `'self'` for `frame-src` was rejected because it would allow `/static` and `/` in a frame (`/` still has `frame-ancestors 'none'`, but a static file in a frame is more than the page needs). A `Host` with a character outside `[A-Za-z0-9.:\[\]-]` gets `'none'`. `style-src 'unsafe-inline'` stays because xterm sets a `style` attribute, so `style-src-attr 'none'` would break the Terminal view. The Markdown sanitiser drops `style` and `<style>`. A mermaid diagram keeps the id-scoped `<style>` and `style` attributes mermaid writes; `theme`, `themeCSS`, `themeVariables`, `fontFamily`, `altFontFamily`, `darkMode` and `htmlLabels` are in mermaid's `secure` list, so a diagram's `%%{init}%%` cannot set them at any depth. Mermaid lays a diagram out in a hidden, paint-contained box, and only the sanitised copy is shown: the SVG profile with `image` forbidden, every `href` that is not a `#` fragment dropped, and a link left without one unwrapped to its contents. The diagram box has `contain:paint`, so nothing a diagram draws leaves it. Markdown is drawn by markdown-it 15.0.3, DOMPurify 3.4.17 and mermaid 12.4.1, vendored under `internal/page/static/markdown/` with pins and SHA-256 in `VERSION`. `media-src 'self' blob:` lets the page play synthesised speech from a `Blob`.
 - **Frames.** The WebSocket stays text frames of JSON. Terminal bytes travel as base64 in `data`, no binary frames. The page puts the stream's trace in the open params. The browser may send `take`, `release`, `detach`, `resize` and `unsize`
   controls and nothing else; the relay validates `cols` and `rows` as integers from 1 to 65535 and builds the frame itself (docs/PROTOCOL.md, `terminal`).
 - **Ended.** A pane on a session that exited shows `Exited (code N)`; a pane opened on an already ended session shows `Exited` with no code.
@@ -1588,8 +1512,8 @@ Input is enabled once attached, so tapping a live terminal pane focuses xterm di
 The page's Usage pane shows the windows of each tool whose adapter offers a rate-limit reader (`adapter.RateLimitReader`; Claude, Codex and agy today), drawn from the labels the node sends. The node reads them once, as the `usage` job
 (`OP_USAGE_INTERVAL`, default five minutes), only while a page is open or within one interval of the last one-shot request (no vendor call otherwise; the next request wakes a fresh read), and answers every page's `usage` frame from
 memory; a page adds no read, and a claude session's rate-limit event triggers one claude read. Claude's source is the `rate_limit_event` line of stream-json output from the sessions the node already runs: no token,
-no process, shown at once, in memory only. With no live window, the file its status line writes, `~/.claude/state/rate-limits.json`,
-answers, but only where that status line is set up. Codex's source is
+no process, shown at once when both windows are live and fresh (an incomplete report is taken at the next round while someone watches), kept in `~/.op/usage-observed.json` so a restart keeps them. When they are incomplete or older than one interval, the node runs `claude -p /usage --output-format json --no-session-persistence` (a local command: no turn, no token) and reads its `Current session` and `Current week (all models)` lines. Failing that, each window that is not live (never seen, or past its reset) is taken from the file its status line writes, `~/.claude/state/rate-limits.json`,
+with the older of the two times as `taken_at`, but only where that status line is set up. A joined node that is not the chief node sends each report on to the chief node (`usage.observe`), so a chief that runs no claude session itself keeps its reading current; this assumes one Claude account across the mesh, as containers take the chief's `claude-token` slot. Codex's source is
 `codex app-server`, the `account/rateLimits/read` call, on the login codex already holds. `agy`'s source is `agy -p /usage --output-format json` on its cached login; `agy` implements `adapter.OptionalRateLimitReader` so it is omitted when absent or signed out. Any other tool without its source, or whose
 file or binary is absent, has no reading and the pane says so. A failed read keeps the last reading, marks it stale and logs
 `usage.<tool>`.
@@ -1630,10 +1554,8 @@ Three channels, each with one job.
    `out.jsonl` (raw transcript), `events.jsonl` (state changes, with
    reasons), `err.log`; `~/.op/node/` holds the node's socket and its
    tailnet state. A host that creates containers or reaches hosts directly
-   keeps `~/.op/hosts.json` (per container host: template, revision, image,
-   lifetime, volume, caps, mounts), `~/.op/templates/` with
-   `<name>.json`, the generated `<name>.Containerfile` and
-   `<name>.build.log`, `~/.op/software.json` for user recipes, and the
+   keeps `~/.op/hosts.json` (per container host: image,
+   lifetime, volume, caps, mounts) and the
    secret store's own file. Files are written by temp-and-rename so a reader
    never sees a half write.
 
@@ -1765,7 +1687,7 @@ top later without undoing anything here.
 Who a message or request is from is written by the node that receives it, from the caller identity of section 12. The rule is one line: **a chief message from a node on your own tailnet is a directive.** The sending node states the role from its own record of the session, and the receiving node believes it from the chief's `tag:op-chief` device or an untagged one (see The stamp below for the tag caps).
 
 - **Role** of the sender: operator (you; a provenance, not a session role), chief (a session started with `--role chief`, a topic's lead included), or worker. The node rates a local session by the `OP_TOKEN` it sends, against its own record; no message text is read. A caller with no session is the operator.
-- **The stamp** carries a peer's role. Only op speaks on the wire: a session reaches another node only through its own node's `forward`, which writes into the inner `hello` the role that node proved (`operator`, `chief`, `lead` or `worker`; the receiver rates a stamped `operator` as `chief`) and its own name. The receiving node caps a device tagged `tag:op-worker` at `worker` whatever the stamp says. It believes `chief`, `lead` and `chief_node` from a `tag:op-chief` or untagged device; a host or chief node rates a `chief` stamp from any other tagged device (a pinned `tag:op` host) `worker`, while a container node still takes `chief` and `lead` from it (its host relays the chief's start) but `chief_node` only from `tag:op-chief` or untagged; the roles are chief, lead (on the chief node only) and worker. Containers, krun VMs and node hosts run op and join the tailnet as nodes (a worker or project container as `tag:op-worker`).
+- **The stamp** carries a peer's role. Only op speaks on the wire: a session reaches another node only through its own node's `forward`, which writes into the inner `hello` the role that node proved (`operator`, `chief`, `lead` or `worker`; the receiver rates a stamped `operator` as `chief`) and its own name. The receiving node caps a device tagged `tag:op-worker` at `worker` whatever the stamp says. It believes `chief`, `lead` and `chief_node` from a `tag:op-chief` or untagged device; a host or chief node rates a `chief` stamp from any other tagged device (a pinned `tag:op` host) `worker`, while a container node still takes `chief` and `lead` from it (its host relays the chief's start) but `chief_node` only from `tag:op-chief` or untagged; the roles are chief, lead (on the chief node only) and worker. Containers, VMs and node hosts run op and join the tailnet as nodes (a worker or project container as `tag:op-worker`).
 - **The tailnet is the security layer.** Only your tailnet's devices reach a node's port. The loop network the tests use (`internal/peernet/loopnet`) is a light envelope on 127.0.0.1 with no authentication beyond a registered name, on purpose.
 - **Accepted limit.** Every node attests its own sessions' roles; a compromised node, or anyone holding a node's tailnet key, can state any role for its sessions. The answer to a rogue worker is the container, not more checks here; these checks do not claim to stop one.
 - **Accepted limit.** N chiefs each hold full chief authority. A prompt injection in one topic's worker text reaches a session that can act broadly. Per-topic scoping only if real use shows it.
@@ -1792,7 +1714,7 @@ Rules:
   never from the name; on the tailnet the node has the sender's role from the
   peer's stamp. It refuses a call its row does not allow before the handler
   runs, with protocol code `forbidden`. The CLI checks the verbs that reach no
-  node (`template build`, `template update`): it says
+  node (`op node restart`): it says
   `hello` to the local node first and refuses a worker the same way. The
   refusal is exit 13, and nothing is done. A session name sent without its
   token is a worker on an `unknown` node, so the refusal holds for a session
@@ -1847,7 +1769,6 @@ Topic conversation isolation: the topic PM owns its context and cache. A named d
   does not ask: it moves the folder to the trash and deletes nothing (the daily `trash` job removes it after 14 days), except that
   the last kill in a worker container of this node removes the container,
   unless unpushed work is in `/work`.
-  `template rm` does not ask: `template add` puts the software back.
   Everything else runs without a prompt; warnings that fire on every
   command teach you to ignore warnings.
 
@@ -1879,9 +1800,9 @@ another machine, so the path is the agent's untrusted text and the node treats i
   (below).
 - **No HTTP route for assets.** A route would need its own authentication and role path beside the protocol's, and a page for a peer
   node already reaches it through relay frames. A JSON method reuses the allowlist, the role gate and the frame. The price is
-  one frame: the cap is 700 KiB. Mockups are the one exception: one route, `/mockups/`, exists,
-  authenticated by a per-pane token instead of the cookie. The reasons above do not hold for it. A mockup is a set of
-  static files the chief wrote, not a session's output, so there is no role path to mirror. A mockup needs no frame, so
+  one frame: the cap is 700 KiB. Mockups and theme packs are the exceptions: two routes, `/mockups/` and `/themes/`, exist. `/mockups/` is
+  authenticated by a per-pane token instead of the cookie; `/themes/` sits behind the page's own sign-in (see "Theme packs"). The reasons above do not hold for them. A mockup is a set of
+  static files the chief wrote, and a theme pack is files the owner imported, not a session's output, so there is no role path to mirror. A mockup needs no frame, so
   the 700 KiB budget does not apply. A browser iframe cannot send a relay frame at all. The token's risks are reviewed in
   "Mockups" below. Assets have no HTTP route.
 - **No path, no error text.** An answer carries a fixed sentence per state, and a log line carries the session, the id and
@@ -1952,6 +1873,15 @@ shows them on the page, on any device that has the page open.
 - **Knobs are code.** The limits are constants (`mockupTokenTTL`, `mockupRenewBelow`, `mockupMaxPanes`,
   `MockupFileCap`, `mockupCSP`), not settings, because each is a security limit and a setting would widen it.
 
+### Theme packs
+
+A theme pack is a zip of data: allowlisted CSS custom properties, up to four .woff2 fonts and one self-contained `backdrop.html`. It lives on the chief under `<state>/themes/<id>/` and is served by `/themes/` after the page's sign-in check, so a pack installed once shows in the Web page and in the Mac and iOS apps. The format is in docs/CLI.md (Page settings).
+
+- **Why a route.** A font and a backdrop are files a browser loads by URL (`@font-face`, an iframe); a relay frame cannot serve either. The route is read-only except import and removal, which need the signed-in page and a same-origin request, so a page that is not signed in, or a foreign origin, installs nothing.
+- **Why only tokens.** The pack sets custom properties from a fixed list, with values that cannot hold a URL or a function that loads one. It cannot restyle a selector, so it cannot make a card look like an Allow card or hide the control that confirms one. The page's own rule writes the tokens on `<html data-pack>` and High contrast ignores it.
+- **The backdrop frame.** The document runs in an iframe with `sandbox="allow-scripts"` and a response policy that starts `sandbox allow-scripts;` and sets `default-src 'none'` and `connect-src 'none'`. Its origin is opaque: no page DOM, cookies, storage, session or WebSocket, and no network. The page sends it the theme, accent and state with `postMessage`; it sends back one `ready`, accepted only from that frame. The Theme Pack page also frames each backdrop pack's own `backdrop.html` as a small thumbnail, paused, with the same sandbox and policy, and only while that page is shown.
+- **What it does not stop.** A pack can burn CPU or draw a distracting picture; the state message pauses it for a hidden tab and Reduce motion, and High contrast removes it. A pack the owner imports is trusted for looks only.
+
 ### The wrapper an agent sees
 
 The wrapper is context, not a defence: it tells the agent who is speaking
@@ -1965,9 +1895,10 @@ the body, and drawn again if the body contains it, so the body cannot
 close the block and reaches the agent unedited. `from` is the address the
 agent replies to with `op send`.
 
-There are five tags: `op-directive` (from the operator or a chief),
+There are six tags: `op-directive` (from the operator or a chief),
 `op-message` (from a worker), `op-notice` (from the node's own monitor, `from="op"`,
-`role="monitor"`), `op-image` (one line per image inside a message, with the
+`role="monitor"`), `op-external` (untrusted input from an external tailnet device on the
+status listener, `role="external"`), `op-image` (one line per image inside a message, with the
 block's own suffix) and `op-data` (written by the CLI, which quotes what a
 worker wrote, with `source` and `what`; the node takes no part). Each opens
 with a line that says who is speaking: "From the chief of staff, acting for
@@ -2012,7 +1943,7 @@ A read such as `op ps` logs nothing.
 
 ### The ask gate
 
-A sensitive call (`internal/authz/sensitive.go`) waits for the owner's Allow when the chief or a lead makes it, on a node that holds a passkey. The node holds the request, not a replay: params stay with the waiting handler, so a recovery code reaches only its caller and the node stores no result. The owner answers on the page card (a passkey tap bound to one ask) or with `op owner approve <id>` (which offers the login at a terminal). For `op release add` alone, the owner may also sign a 12-hour / 6-release standing grant (`op owner approve --release-grant`, persisted in `~/.op/authz/release-grant.json` with its ES256 passkey assertion); any failed guard falls back to a normal ask. No session answers an ask: a session, the chief included, gets exit 13, and the page key does not count, because a chief can run `op page link` and read it. A node with no passkey makes no ask. Asks last 1 hour, in memory, at most 8. The owner's words in the page prove nothing the node can check; the tap on the card is the owner's signature.
+A sensitive call (`internal/authz/sensitive.go`) waits for the owner's Allow when the chief or a lead makes it, on a node that holds a passkey. The node holds the request, not a replay: params stay with the waiting handler, so a recovery code reaches only its caller and the node stores no result. The owner answers on the page card (a passkey tap bound to one ask in a browser; inside the native app, whose web view refuses WebAuthn, the card sends `approve` yes on its page socket, which approves a release grant too only when the socket is a direct `human-<label>` device's) or with `op owner approve <id>` (which offers the login at a terminal). For `op release add` alone, the owner may also sign a 12-hour / 6-release standing grant (`op owner approve --release-grant`, persisted in `~/.op/authz/release-grant.json` with its ES256 passkey assertion, or with `approved_by` and no assertion when a direct device approved it); any failed guard falls back to a normal ask. No session answers an ask: a session, the chief included, gets exit 13, and the page key does not count, because a chief can run `op page link` and read it. A node with no passkey makes no ask. Asks last 1 hour, in memory, at most 8. The owner's words in the page prove nothing the node can check; the tap on the card is the owner's signature.
 
 Out of scope on purpose: sandboxing the agent's filesystem, auditing every
 tool call, per-tool allowlists, harness permission prompts (off). Containers give isolation where it is cheap; client workstations
@@ -2097,7 +2028,7 @@ protocol as "verify against the installed version" at build time.
 
 **pi.** The pi adapter is `internal/adapter/pi.go`, adapter name `pi-rpc`, on `pi --mode rpc` (pi RPC): JSONL commands on stdin, events on stdout, checked against pi 1.4.0. The run ends at `agent_settled`, not at `turn_end`; a prompt always carries `streamingBehavior: followUp`, so a message sent while pi is busy joins the run and `op` counts one turn. Wire shapes and refusals are in `docs/PROTOCOL.md`, Tool adapters.
 
-**agy.** The agy adapter is `internal/adapter/agy.go`, adapter name `agy-stream-json`, on `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions` (without `-p`), checked against agy 1.5.14. Instructions reach headless, resumed, and terminal (`op attach`) launches through `--add-dir <sessionDir>/agy-instructions` (`AGENTS.md`), and conversations persist via `--conversation <id>` reported in `init`. Per-turn usage sums `agent_response` `DONE` steps (falling back to `result.usage` when zero), and context fill tracks the last `agent_response` `DONE` step's `input_tokens + cache_read_tokens`. Wire shapes and current limits are in `docs/PROTOCOL.md`, Tool adapters.
+**agy.** The agy adapter is `internal/adapter/agy.go`, adapter name `agy-stream-json`, on `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions` (without `-p`), checked against agy 1.5.14. Instructions ride at the head of the first message of each headless agy process; `op attach` passes none. Conversations persist via `--conversation <id>` reported in `init`. Per-turn usage sums `agent_response` `DONE` steps (falling back to `result.usage` when zero), and context fill tracks the last `agent_response` `DONE` step's `input_tokens + cache_read_tokens`. Wire shapes and current limits are in `docs/PROTOCOL.md`, Tool adapters.
 
 **Library choices:** standard library for nearly everything. No web framework (`net/http` and embedded static files).
 SQLite is not needed: the data is a few small JSON files per session and
@@ -2155,7 +2086,6 @@ Each of these is a decision in force (section 21 lists them all).
 5. **No native app yet.** Home-screen web app plus Pushover first; a native
    app waits for a need the web page cannot meet, and would wrap the same
    page (section 11).
-6. **Templates are forward-only with an explicit `apply`**, not automatic.
 7. **The chief of staff is a role, not a component.** No special channel, no
    special program; it is a session with `op` and a skill. That is what lets
    it be Codex or Claude by choice.
@@ -2195,8 +2125,8 @@ In order of how early they must be proven:
    the cache.** The conversation is preserved across mode switches, and cache
    hits are measured via `op stats` (section 6). The redraw question is
    answered (section 6).
-3. **Apple `container` maturity.** Closed: measured and adopted as the
-   second runtime behind the engine seam (krun is a third, section 8).
+3. **A second runtime.** Closed: any engine is an external driver behind the engine seam
+   (`driver:docker`, `driver:tart`; section 8).
 4. **Codex's protocol stability.** Experimental by OpenAI's own description.
    The adapter isolates it; a Codex chief can also be run through plain
    `codex exec --json` turn by turn if the app-server proves fragile.
@@ -2285,7 +2215,7 @@ named.
 | Messages to a container worker | The first message, send, wait, peek and every session verb travel only over the tailnet, through the node in the container, with the same verified-caller stamp as any peer. `docker exec` is bootstrap only (copy op in, start the node, join key, start frame with secrets); the clone, checks and fail-safe archiving of `/work` are calls to the worker's node over its host door (`worker.clone`, `worker.status`, `worker.archive`). A joined container host never falls back to exec for a message; there is no exec message path until trust can be guaranteed, and no signing or key pinning for now. Tests may use loopnet in place of the tailnet; it is test-only and production has no localhost route. |
 | Tailscale | Embedded through `tsnet`, the one exception to standard library only, in one package behind the `peernet.Network` interface (sections 11, 17). |
 | Binary | One binary everywhere, `tsnet` included. No fixed size or memory target; section 20 records the baseline. |
-| Containers | Docker on macOS, Linux and Windows; Apple `container` on macOS; Cloud Hypervisor VMs (`cloudhv`) and Podman with libkrun (`krun`) on Linux (section 8). |
+| Containers | `driver:docker` on macOS, Linux and Windows; VMs through an external driver such as `driver:tart` (section 8). |
 | Windows install | `op.exe` on the account's PATH is fine (section 8). |
 | Permission prompts | Off (bypass) in every harness (section 6). |
 | Session naming | Name optional; `op` auto-names; a mutable title that the session may set itself (`op rename`) (section 6). |
@@ -2297,7 +2227,7 @@ named.
 | Chief of staff | Claude first, swappable. One live chief per node, addressed as `chief` (section 10). |
 | Peers | A peer's role is the stamp its op writes, believed from an untagged or `tag:op-chief` device; a `tag:op-worker` device is capped at `worker`, and a host or chief node rates any other tagged device's `chief` stamp `worker` (a container node still believes `chief` and `lead` from `tag:op`); the tailnet is the security layer (section 14). |
 | Roles | A worker reports on itself and sends messages (to a paired worker, or one bound to the same open topic); every row is in [SECURITY-MODEL.md, The role table](SECURITY-MODEL.md#the-role-table) (`internal/authz/roles.go`). Only the operator and the chiefs control sessions; a lead acts only on its own topic, as its rows say (section 14). |
-| Wrappers | Context, not a defence; the node stamps them. Five tags (`op-directive`, `op-message`, `op-notice`, `op-image`, `op-data`) with a random suffix the body cannot contain; the exact text is in docs/PROTOCOL.md (section 14). |
+| Wrappers | Context, not a defence; the node stamps them. Six tags (`op-directive`, `op-message`, `op-notice`, `op-external`, `op-image`, `op-data`) with a random suffix the body cannot contain; the exact text is in docs/PROTOCOL.md (section 14). |
 | Domains | Not built; a later layer (section 14). |
 | Registry | Discovered from the tailnet; each node answers for itself. Direct hosts and container records live with the machine that reaches or created them (sections 11, 12). |
 | Finding nodes | A peer named `op-...` that answers a hello on `op`'s port; the hello gives host name, version and roles. `tag:op-worker` caps a device at `worker`, and only `tag:op-chief` or no tag carries a `chief` stamp to a host or chief node (section 11). |
@@ -2319,7 +2249,7 @@ named.
 | Accessible from the phone | Section 11 |
 | A Windows client box: a node on the tailnet | Section 8 (Windows); the verbs are in docs/CLI.md |
 | A Linux client box: a node on the tailnet | Section 8 (A box on the tailnet) |
-| Local code in containers (Docker), deploy finished versions to the host | Sections 8 (Containers), 9 (Templates) |
+| Local code in containers (Docker), deploy finished versions to the host | Sections 8 (Containers), 9 (Worker environments) |
 | Local non-code projects with a coding harness | A session is a session, the folder is `~/xyz`; docs/CLI.md `op start` |
 | Three kinds of host: local, node, container; terminal based; cross platform | Section 4 (one host interface, three transports); section 17 (one binary per platform) |
 | Unified view of everything going on | `op node ls`, `op ps`, the page; sections 7, 11 |
@@ -2342,14 +2272,13 @@ named.
 | Reasonable security; accidents first; hostile later; external data as data; tighten the line | Section 14 |
 | Switchboards: deploy a small package; fidelity vs something to deploy | Sections 3 (the node), 5 (the node's process), 8 (node setup script), 11 (the tailnet) |
 | `op container create` of a remote box, probes | `op container add node <name>`, [CLI.md](CLI.md) |
-| `op container create container persist box1 using abc` | `op container add container box1 --template abc` |
-| `op container create template abc`, `template abc add xyz`, forward only | Sections 9 and 18 (item 6) |
+| `op container create container persist box1 using abc` | `op container add container box1 --image abc` |
 | `op container testbox agent add claude` (scan and note) | `op tool add <host> claude` |
 | `op node ls` | `op node ls` (hosts) and `op ps` (sessions), [CLI.md](CLI.md) |
 | `op testbox claude` attach, ctrl-c leaves it running | `op start --attach`, section 7; attach semantics in 6 |
 | `op testbox ls`, `attach`, `detached`, `peek`, `send` | `op ps`, `attach`, `start`, `peek`, `send`, [CLI.md](CLI.md) |
 | "wait for" with a bounded wait | `op wait --timeout`, section 6 |
-| Hosts, templates, tools/agents as the concepts | Section 3 |
+| Hosts, tools/agents as the concepts | Section 3 |
 | Chief of staff can spin up, connect, send and receive | Section 10 |
 | json vs tui; start json, drop in, resume json; cache maintained; metrics | Section 6 |
 
@@ -2361,7 +2290,7 @@ A node can offer a command as a named service, so speech to text and read-aloud 
 
 **The file.** `~/.op/services.json`, mode 0600, written with `internal/atomicfile`: `{"version": 1, "services": [<descriptor> + "cmd" + "added_at">]}`. `cmd` is the argv; element 0 is an absolute path. The node reads the file on each `service.list` and `hello`, so a hand edit needs no restart. A file that does not parse makes `service.list` answer `failed` with the hint `fix ~/.op/services.json`, drops the role and leaves the node running. A write refuses to replace a file that does not parse.
 
-**Registration has no wire method.** Only `op service add|rm`, run on the node's own machine, writes the file, like `op tool add local`. A chief at the chief node runs it through `op container shell`, only on a worker container node; a host node's services are added at its own console. `op service add`, `rm` and a local `ls` read and write `~/.op/services.json` on disk and call no node. The node-reaching sub-verbs follow the role table: `service.list` and `service.result` are lead-read rows, and `service.submit`, `service.put` and `service.cancel` are chief-only, so `op service ls --host <node>` and `op service test` refuse a worker with exit 13. The page relay's allowlist holds the five job and list methods and never registration (On the page, below).
+**Registration has no wire method.** Only `op service add|rm`, run on the node's own machine, writes the file, like `op tool add local`. A chief at the chief node runs it through `op container shell`, only on a worker container node; a host node's services are added at its own console. `op service add`, `rm` and a local `ls` read and write `~/.op/services.json` on disk and call no node. The node-reaching sub-verbs follow the role table: a lead may call `service.list` and `service.result`, and `service.put` is chief-only. A container worker may call all but `service.put`, for the services its project is granted, on the node that made its container: the node matches the caller's tailnet device id to the container's row and takes the project from the row. `op service ls --host <node>` and `op service test` refuse any other worker with exit 13. The page relay's allowlist holds the five job and list methods and never registration (On the page, below).
 
 **Threat model.** The asset is the node user's files and reach: a registered command runs as the node user. A same-user process that edits `services.json` can already run anything as that user, which section 14 does not claim to stop. `service.list` never carries `cmd`, `added_at` or a path, so an argv with a path or a flag cannot leak to a browser or a peer. `external` is shown to the page; it is not verified.
 
@@ -2399,7 +2328,7 @@ The page node answers `services` itself, like `nodes` and `usage`, and relays `s
 
 ### In the browser
 
-`page-voice.js` asks `services` when the page's node list changes its online set or the roles of a node. A mic shows in a session's message box only when `stt/1` is listed and the browser reports a secure context (`window.isSecureContext` and `getUserMedia`); there is no plain-HTTP workaround. A speaker shows on an assistant message when `tts/1` is listed and the text fits `max_input_bytes`. An `external` provider marks its button and says in the title that data leaves the tailnet.
+`page-voice.js` asks `services` when the page's node list changes its online set or the roles of a node. A mic shows in a session's message box only when `stt/1` is listed and the browser reports a secure context (`window.isSecureContext` and `getUserMedia`); there is no plain-HTTP workaround. The iOS app with `opHost.voice` dictates and reads aloud on the device instead, with no service (docs/APPS.md). A speaker shows on an assistant message when `tts/1` is listed and the text fits `max_input_bytes`. An `external` provider marks its button and says in the title that data leaves the tailnet.
 
 - **Recording.** An AudioWorklet (`recorder-worklet.js`) takes the microphone, the page resamples to 16 kHz mono and writes the WAV header and 16-bit samples itself. A second tap, `max_media_s` or 120 s stops it and closes the tracks.
 - **Upload and wait.** One `service.submit` carries a clip of at most 524288 bytes; a longer one goes in `service.put` chunks of at most 393216 raw bytes. The page then loops `service.result` with `wait_s` 30 and gives up after `timeout_s` plus 30 s. A tap while the job runs sends `service.cancel`.
@@ -2408,13 +2337,14 @@ The page node answers `services` itself, like `nodes` and `usage`, and relays `s
 
 ## 24. MCP for projects
 
-A project's agent uses the MCPs the operator granted it, which run on the operator's own node (node1), from inside a container. Credentials and the check are in docs/SECURITY-MODEL.md.
+A project's agent uses the MCPs the operator granted it, from a session on a host, in a worker container or in a legacy project container (a project with a `host` or `mode`). Only the legacy route uses a credential and a listener; there the MCPs are on the operator's own node (node1). Credentials and the check are in docs/SECURITY-MODEL.md.
 
-- **Node1 listens.** Behind the `mesh.Tailnet` seam node1 serves plain TCP on tailnet port 7181, once its registry holds an MCP (a node with none binds nothing; `mcp.ls` shows the listener `off` with a hint). WireGuard encrypts it and the project credential admits it; no certificate is requested (`internal/mcp/listen.go`). The first line is the project's credential; then newline-delimited `list` and `call` frames, nothing else. Each frame goes through the same `Service.Tools` and `Service.Call` as the local door, so the grants and the record apply on every request.
-- **The container node is the client.** It holds node1's endpoint and the credential in memory (`mcp.hold`) and forwards each list and call over a small connection pool (`internal/mcp/client.go`). It keeps no tool list and no grant: a list or call that node1 cannot answer fails within `OP_MCP_TIMEOUT`, naming node1.
-- **The agent talks to a bridge.** `op mcp bridge <mcp>` is a stdio MCP server, one per granted MCP, so tool names are as the MCP published them. It asks the container node and never sees the credential (`internal/cli/mcp/bridge.go`).
-- **Launch wires it.** After the launch joins the container's node to the tailnet and before the start frame, the CLI reads the project's grants from node1. With none, it does nothing. Otherwise it appends the adapter's MCP arguments (`internal/adapter/mcp.go`: claude `--mcp-config`, codex `-c mcp_servers.*`; pi, agy and terminal take none) to this start only, and delivers the credential: if the container node already holds one that node1 accepts, nothing is sent, else `credential.rotate` on node1 and `mcp.hold` on the container node (`internal/cli/projectrun/mcp.go`). The launch never fails for this: a refusal or an unreachable node1 starts the session without MCP access and says so on stderr.
+- **Legacy: node1 listens.** Behind the `mesh.Tailnet` seam node1 serves plain TCP on tailnet port 7181, once its registry holds an MCP (a node with none binds nothing; `mcp.ls` shows the listener `off` with a hint). WireGuard encrypts it and the project credential admits it; no certificate is requested (`internal/mcp/listen.go`). The first line is the project's credential; then newline-delimited `list` and `call` frames, nothing else. Each frame goes through the same `Service.Tools` and `Service.Call` as the local door, so the grants and the record apply on every request.
+- **Legacy: the container node is the client.** It holds node1's endpoint and the credential in memory (`mcp.hold`) and forwards each list and call over a small connection pool (`internal/mcp/client.go`). It keeps no tool list and no grant: a list or call that node1 cannot answer fails within `OP_MCP_TIMEOUT`, naming node1.
+- **The agent talks to a bridge.** `op mcp bridge <mcp>` is a stdio MCP server, one per granted MCP, so tool names are as the MCP published them. It asks its own node and never sees a credential (`internal/cli/mcp/bridge.go`).
+- **Legacy: launch wires it.** After the launch joins the container's node to the tailnet and before the start frame, the CLI reads the project's grants from node1. With none, it does nothing. Otherwise it appends the adapter's MCP arguments (`internal/adapter/mcp.go`: claude `--mcp-config`, codex `-c mcp_servers.*`; pi, agy and terminal take none) to this start only, and delivers the credential: if the container node already holds one that node1 accepts, nothing is sent, else `credential.rotate` on node1 and `mcp.hold` on the container node (`internal/cli/projectrun/mcp.go`). The launch never fails for this: a refusal or an unreachable node1 starts the session without MCP access and says so on stderr.
 - **Host projects use the node's session record.** The host node adds bridge arguments at launch and uses the caller's token-verified session record to select the project for each list and call.
+- **A worker container asks the node that made it.** The launch marks the container's row `mcp_grants` and tells the container's node its maker's name (`mcp.hold` with `host` alone: a local, chief-only call, refused with an invalid name or with `node1` or `credential` beside it), then adds the adapter's MCP arguments (`internal/cli/start/container.go`). The launch reports `delivered`, or `skipped` with a reason, or nothing when the project has no grants; it never fails for this. The container's node forwards `mcp.via.*` over the tailnet; the maker finds the row by the caller's device id, takes the project from it, and checks its own grants or relays to its chief. No credential is delivered: a project has one, kept only as a hash, so giving it to each new container would rotate it and cut off the project's other containers, and a node pinned to a chief cannot rotate it at all. The held name is in memory only, so a container node that restarts has no MCP access until the next launch.
 - **Revoke is immediate, grants are not.** `grant.rm`, `credential.rotate` and `mcp.rm` close the project's open connections; after `project rm` the next request on one fails `unauthorized`. A grant made while a container runs reaches its agent at the next launch.
 
 ## 25. The role table, sync, the scheduler, the release store and credential slots
@@ -2422,7 +2352,7 @@ A project's agent uses the MCPs the operator granted it, which run on the operat
 These five parts hold a fleet of nodes together. Each is one mechanism, and the reasons for the rest of this document do not change them.
 
 - **The role table.** `internal/authz/roles.go` has one row per method and says which of chief, lead, worker and terminal may call it; a method with no row is the chief's alone. The few calls that need the owner's Allow are in `internal/authz/sensitive.go` (section 14, SECURITY-MODEL.md).
-- **Sync.** Only the chief node holds the configuration: projects, tools, tool configurations, templates, secrets, MCPs and services. Another node takes a copy into memory with `config.pull`, at start or join, every 10 minutes, and when the chief node sends `config.sync`. `op node sync [<node>]` sends that nudge by hand. A tool record is never pushed.
+- **Sync.** Only the chief node holds the configuration: projects, tools, tool configurations, secrets, MCPs and services. Another node takes a copy into memory with `config.pull`, at start or join, every 10 minutes, and when the chief node sends `config.sync`. `op node sync [<node>]` sends that nudge by hand. A tool record is never pushed.
 - **The scheduler.** Repeating node work is a set of named jobs in `internal/schedule/`, one per kind of work and one per service (section 23); run `op node jobs ls` for the list on a node; `op node jobs run <name>` runs one now. A job is one function with an interval; a failed run is logged and tried again at the next one.
 - **The release store.** `op release add` keeps the latest build per platform on the chief node. The chief serves its build on tailnet port 7182 through Protocol Zero (`internal/zero`: `HEAD` and `GET /release/<os>-<arch>`, headers `Op-Version`, `Op-Sha256`, `Content-Length`), a fixed channel no protocol change touches. Job `sync` on a pulling node finds the chief as the one online `op-` peer tagged `tag:op-chief`, takes the build when its version differs from the running one (newer or older), and job `upgrade` checks it and swaps when no session is busy (section 5). The kept `op-linux-<arch>` builds come through Zero too. The kept `op-linux-<arch>` builds that worker containers use follow the store too.
 - **Credential slots.** A harness adapter declares the credential slots it needs: codex `codex-auth` and agy `agy-oauth` are refreshable files; claude and pi use env slots. A container node fills every declared slot from the chief with `credential.get` over the tailnet, and a host node that takes its configuration from a chief fills refreshable file slots the same way (replacing any file at the slot path and removing it once the last session ends, after sending any refreshed copy back with `credential.put`); the methods serve declared slot names only, never another secret (section 13).

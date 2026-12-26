@@ -115,7 +115,7 @@ func TestNodeSyncOK(t *testing.T) {
 
 	// evidence: op node set returned before the follower's async follow-up pull sent updated facts to the chief.
 	opc.MustOp(t, "node", "add", opn.Name)
-	opc.MustOp(t, "node", "set", opn.Name, "--isolation", "container", "--offers", "container=docker")
+	opc.MustOp(t, "node", "set", opn.Name, "--isolation", "container", "--offers", "container=driver:docker")
 	var afterSet struct {
 		Hosts []struct {
 			Name  string
@@ -127,9 +127,9 @@ func TestNodeSyncOK(t *testing.T) {
 		Name  string
 		Facts *struct{ Engine string }
 	}) bool {
-		return h.Name == opn.Name && h.Facts != nil && h.Facts.Engine == "docker"
+		return h.Name == opn.Name && h.Facts != nil && h.Facts.Engine == "driver:docker"
 	}) {
-		t.Fatalf("op node ls immediately after node set missing %s facts.engine=docker: %s", opn.Name, r.Stdout)
+		t.Fatalf("op node ls immediately after node set missing %s facts.engine=driver:docker: %s", opn.Name, r.Stdout)
 	}
 	opc.MustOp(t, "node", "rm", opn.Name)
 

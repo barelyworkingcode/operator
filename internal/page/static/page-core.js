@@ -5,13 +5,17 @@ const SAVE_KEY = "op-page-open";
 const PAGE = 200;
 let NODES = [];           // from `nodes`
 let MOCKUPS = [];         // from `mockups`: {id, slug, title, url}
+let FILES = [];            // from `files`: {id, host, path, name, size, url}
 let S = {};               // "node/name" -> ps row plus id, node
 let T = {};               // id -> {entries, first, last, total, err, pending, early}
-const REFS = {repos:{}, chief:"", rev:0};
+const REFS = {urls:{}, chief:"", rev:0};  // issue address templates by project, {number} for the issue
+const issueHref = (tpl,n) => tpl.replace("{number}",n);
 const ACTIONS = new Set(["send","slash","answer","stop","resume","clear","start","rename","project.put"]);
 let ns=null;              // the project popup: {node,state,tools,home,start,tool,dir,err,seq,projects,pick,sel,q,np,local,ui}
 let nsSeq=0;
-const drafts = {};        // pane id -> text typed and not yet sent
+const DRAFT_KEY = "op-page-drafts";  // localStorage: {"<pane id>": "<text typed and not yet sent>"}
+const drafts = Object.fromEntries(Object.entries(lsGet(DRAFT_KEY,null)||{}).filter(([,v])=>typeof v==="string"));  // pane id -> text typed and not yet sent
+const draftMine = Object.assign({}, drafts);  // pane id -> what this tab last stored; a send clears the stored draft only while it is still that
 const asking = {};        // pane id -> true while "Answer differently" is open
 let renaming = null;     // {id, text, err} while a pane header title is being edited
 const busyAct = {};       // pane id -> true while an action is in flight
@@ -28,7 +32,18 @@ const unreach = {};       // node -> true while it does not answer
 const streams = {};       // node -> a token while its changes (or, on a legacy node, events) stream runs
 const legacy = {};        // node -> true when it has no changes method and the page follows events
 let nodesLive = false;    // true while the nodes follow stream runs
-let open = load() || [];
+// The Mac host (version 3) opens a session in a window of its own; version 4 also a mockup or file preview. SOLO is that
+// session path or preview id ("mockup:<id>", "file:<id>"), shown alone and never saved as the open list.
+const HOST3 = !!(window.opHost && window.opHost.version >= 3 && window.webkit && webkit.messageHandlers.opHost);
+const HOST4 = HOST3 && window.opHost.version >= 4;
+const PREVIEW_ID = /^(mockup|file):[A-Za-z0-9_-]{1,64}$/;
+const SOLO = HOST3 && typeof window.opHost.solo === "string" && (window.opHost.solo.includes("/") || PREVIEW_ID.test(window.opHost.solo)) ? window.opHost.solo : "";
+let open = SOLO.includes("/") ? [SOLO] : SOLO ? [] : load() || [];
+const AWAY = new Set();   // preview pane ids torn off into a host window; they leave this workspace until the host returns them
+// a native host keeps the zoomed pane in localStorage, so a remount of its web view lands on the same session; the stored
+// id waits for every online node's first ps (a pinned chief joins the tree only then), then falls back to the overview
+const ZOOM_KEY = window.opHost && !SOLO ? "op-page-zoom" : "";
+let zoomWant = ZOOM_KEY ? lsGet(ZOOM_KEY,"",true) : "";
 let zoom = "root";
 
 function roleOf(s){ return s.lead_of ? "lead" : s.role==="chief" ? "chief" : "worker"; }
@@ -45,8 +60,14 @@ function stampRole(el,role){
 
 function lsGet(k,def,raw){ try{ const s=localStorage.getItem(k); return s===null ? def : raw ? s : JSON.parse(s); }catch(e){ return def; } }
 function lsSet(k,v,raw){ try{ if(v==null) localStorage.removeItem(k); else localStorage.setItem(k,raw?String(v):JSON.stringify(v)); return true; }catch(e){ return false; } }
+// one key read and written, so another tab's drafts stay
+function draftSave(id,sent){
+  const o=lsGet(DRAFT_KEY,null), d=o && typeof o==="object" ? o : {};
+  if(sent){ if(d[id]!==draftMine[id]) return; delete d[id]; } // another tab's newer draft stays
+  else if(drafts[id]) d[id]=drafts[id]; else delete d[id];
+  if(lsSet(DRAFT_KEY,Object.keys(d).length ? d : null)) draftMine[id]=d[id]; }
 function load(){ const v=lsGet(SAVE_KEY); return Array.isArray(v)?v.filter(x=>typeof x==="string"&&x.includes("/")):null; }
-function save(){ lsSet(SAVE_KEY,open); }
+function save(){ if(!SOLO) lsSet(SAVE_KEY,open); }
 
 // ---------- websocket: the WebSocket client ----------
 let sock=null, gen=0, nextId=0, pending=new Map(), delay=1000, retryTimer=null, everOpen=false, signedOut=false;
@@ -89,7 +110,7 @@ function frame(f){
   if(f.data!==undefined){ if(p.onData) p.onData(f.data); return; }
   if(f.event!==undefined){ if(p.onEvent) p.onEvent(f.event); return; }
   pending.delete(f.id);
-  if(f.error) p.reject(f.error); else p.resolve(f.result);
+  if(f.error){ trail("error",f.error.code+" "+f.error.message); p.reject(f.error); } else p.resolve(f.result);
 }
 // toolLabel is how a session names its tool: "pi · anthropic" with a configuration, "claude" without
 function toolLabel(tool,config){ return config?tool+" · "+config:tool; }
@@ -104,6 +125,8 @@ function call(node,method,params,onEvent){
     sock.send(JSON.stringify(f));
   });
 }
+// countUse adds one to a screen or feature on this node; the node holds the list of names
+function countUse(name){ call("","count",{client:"web",name}).catch(()=>{}); }
 // openStream opens a byte stream (terminal): the host's data and events go to the handlers, and send puts a frame on the open id
 function openStream(node,method,params,h){
   const id="r"+(++nextId);
@@ -114,17 +137,26 @@ function openStream(node,method,params,h){
   });
   return {promise,send(f){ if(sock && sock.readyState===1 && pending.has(id)) sock.send(JSON.stringify(Object.assign({id},f))); }};
 }
-addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible" && !(sock && sock.readyState<=1)){ delay=1000; connect(); } });
+addEventListener("visibilitychange",()=>{
+  if(document.visibilityState!=="visible") return;
+  if(!(sock && sock.readyState<=1)){ delay=1000; connect(); return; }
+  if(sock.readyState!==1) return;
+  // a socket the OS dropped while hidden can still read as open: no reply in 5s drops it and dials again now
+  const w=sock, my=gen; let ok=false;
+  call(LOCAL,"project.ls",{}).then(()=>{ ok=true; },()=>{ ok=true; });
+  setTimeout(()=>{ if(ok || my!==gen || sock!==w) return; gen++; try{ w.close(); }catch(e){} dropped(); connect(); },5000);
+});
 
 // ---------- loading ----------
 function resync(){
   startUsage();
   followMockups();
+  followFiles();
   topWatch();
   call(LOCAL,"project.ls",{}).then(r=>{
-    REFS.chief=r.chief_repo||"";
-    REFS.repos=Object.assign(Object.create(null),{"operator-chief":REFS.chief},
-      Object.fromEntries((r.projects||[]).map(p=>[p.name,p.repo||""])));
+    REFS.chief=r.chief_issue_url||"";
+    REFS.urls=Object.assign(Object.create(null),{"operator-chief":REFS.chief},
+      Object.fromEntries((r.projects||[]).map(p=>[p.name,p.issue_url||""])));
     REFS.rev++;
     wanted().forEach(id=>publish("tx:"+id));
     publish("ui:nodes");
@@ -134,8 +166,9 @@ function resync(){
 }
 // the node sends the whole pane list at once and after every change; the urls are relative and carry the token
 let focusSeq=null, pendingFocus=null;
-function applyFocus(){ const id=pendingFocus; if(!id||!S[id]) return; pendingFocus=null; publish("layout"); openPane(id); }
+function applyFocus(){ const id=pendingFocus; if(!id||!S[id]) return; pendingFocus=null; publish("layout"); openPane(id,true); }
 function followMockups(){
+  if(SOLO && !SOLO.startsWith("mockup:")) return;
   const my=gen; focusSeq=null;
   call("","mockups",{follow:true},ev=>{
     if(my!==gen) return;
@@ -160,6 +193,25 @@ function publishMockups(prev){
   now.forEach((m,id)=>{ const o=was.get(id); if(!o || o.url!==m.url || o.title!==m.title) publish("mockup:"+id); });
   was.forEach((m,id)=>{ if(!now.has(id)) publish("mockup:"+id); });
 }
+// the same follow for file panes; a file whose url or size differs publishes its own topic
+function followFiles(){
+  const my=gen;
+  call("","files",{follow:true},ev=>{
+    if(my!==gen) return;
+    const prev=FILES;
+    FILES=(ev&&Array.isArray(ev.panes))?ev.panes:[];
+    publishFiles(prev);
+  }).catch(()=>{});
+}
+function publishFiles(prev){
+  const was=new Map(prev.map(f=>[f.id,f])), now=new Map(FILES.map(f=>[f.id,f]));
+  if(was.size!==now.size || [...now.keys()].some(id=>!was.has(id))) publish("layout");
+  now.forEach((f,id)=>{ const o=was.get(id); if(!o || o.url!==f.url || o.size!==f.size) publish("file:"+id); });
+  was.forEach((f,id)=>{ if(!now.has(id)) publish("file:"+id); });
+}
+// a phone deck entry is "mockup:<id>", "file:<id>" or a session id
+function deckGone(id){ return (id.startsWith("mockup:") && !mockupOf(id.slice(7))) || (id.startsWith("file:") && !fileOf(id.slice(5))); }
+function deckCard(id){ return id.startsWith("mockup:") ? mockupCard(mockupOf(id.slice(7))) : id.startsWith("file:") ? fileCard(fileOf(id.slice(5))) : card(sessOf(id)); }
 function followNodes(){
   const my=gen;
   nodesLive=true;
@@ -249,7 +301,7 @@ function onChange(node,ev){
     if(wanted().includes(id)){ later("t:"+id,()=>loadTranscript(id),150); assetAgain(id); }
   }
 }
-function wanted(){ const c=chiefId(); return c && !open.includes(c) ? [c,...open] : open.slice(); }
+function wanted(){ const c=chiefId(); return !SOLO && c && !open.includes(c) ? [c,...open] : open.slice(); }
 
 const SUB_MAX_INFLIGHT=4;
 const subInFlight={};
@@ -471,12 +523,15 @@ function stateLabel(st){ return st==="exited"||st==="dead" ? "ended" : st; }
 function isEnded(s){ return s.state==="exited"||s.state==="dead"; }
 function nodeOfId(id){ return id.slice(0,id.indexOf("/")); }
 function nameOfId(id){ return id.slice(id.indexOf("/")+1); }
+// leadSid is the pane id of a topic's lead; a project worker on a peer leads as "<node>/<name>"
+function leadSid(r){ return r.lead.includes("/") ? r.lead : LOCAL+"/"+r.lead; }
 function sessOf(id){
   if(S[id]) return S[id];
   const node=nodeOfId(id);
   return {id,node,name:nameOfId(id),tool:"",state:"unknown",title:nameOfId(id),gone:loaded[node]&&!isDown(node),stub:true};
 }
 function mockupOf(id){ return MOCKUPS.find(m=>m.id===id); }
+function fileOf(id){ return FILES.find(f=>f.id===id); }
 function chiefId(){
   const ops=Object.values(S).filter(s=>s.role==="chief"&&!s.lead_of); // a topic's chief shows as a session card, never as the chief
   const live=s=>!isEnded(s);
@@ -504,7 +559,7 @@ function noteOf(s){
   if(s.state==="idle" && s.reason==="cancelled") return "idle · last turn cancelled";
   return s.note || stateLabel(s.state);
 }
-function kindOf(n){ return n.kind||""; }
+function kindOf(n){ return n.runtime_kind||n.kind||""; }
 function counts(){
   const c={idle:0,busy:0,"needs-you":0,stalled:0,ended:0};
   Object.values(S).forEach(s=>{ if(isDown(s.node)) return; const k=isEnded(s)?"ended":s.state==="running"?"idle":s.state; if(k in c) c[k]++; });
@@ -514,7 +569,11 @@ function counts(){
 // While no node is reachable (a restart, a reconnect) the last good numbers stay.
 let lastStatus=null;
 function statusNums(){
-  if(NODES.some(n=>n.online && loaded[n.name] && !isDown(n.name))) lastStatus={c:counts(), on:NODES.filter(n=>n.online).length, total:NODES.length};
+  if(NODES.some(n=>n.online && loaded[n.name] && !isDown(n.name))){
+    const c=counts();
+    c["needs-you"]+=ASKS.length; // an owner ask waits on the owner too
+    lastStatus={c, on:NODES.filter(n=>n.online).length, total:NODES.length};
+  }
   return lastStatus;
 }
 
@@ -525,9 +584,10 @@ let sideOpen=false;
 const sidePinned=()=>lsGet("op-page-pin","1",true)!=="0";
 function setPinned(on){ lsSet("op-page-pin",on?null:"0",true); sideOpen=false; layout(); }
 function baseTree(){
-  const chief=chiefId(), side=isNarrow() || sidePinned() || sideOpen;
-  const panes=(open.filter(id=>id!==chief).map(id=>({type:"pane",kind:"session",id:"p:"+id,sid:id})));
-  const allPanes=panes.concat(MOCKUPS.map(m=>({type:"pane",kind:"mockup",id:"p:mockup:"+m.id,mid:m.id})));
+  if(SOLO.startsWith("mockup:")) return {type:"pane", kind:"mockup", id:"p:"+SOLO, mid:SOLO.slice(7)};
+  if(SOLO.startsWith("file:")) return {type:"pane", kind:"file", id:"p:"+SOLO, fid:SOLO.slice(5)};
+  if(SOLO) return {type:"pane", kind:"session", id:"p:"+SOLO, sid:SOLO};
+  const chief=chiefId(), side=isNarrow() || sidePinned() || sideOpen, allPanes=areaPanes();
   const t={type:"split", dir:"row", id:"root", w:side?["230px",2]:[2], kids:[
     ...(side?[{type:"pane", kind:"nodes", id:"p:nodes"}]:[]),
     chief ? {type:"pane", kind:"session", id:"p:"+chief, sid:chief, chief:true}
@@ -538,6 +598,17 @@ function baseTree(){
     t.w.push(3.2);
   }
   return t;
+}
+// the panes beside the chief: sessions, then mockups, then files, until a swap sets paneOrder (kept until reload); a pane not in it follows
+let paneOrder=null;
+function areaPanes(){
+  const chief=chiefId();
+  const all=open.filter(id=>id!==chief).map(id=>({type:"pane",kind:"session",id:"p:"+id,sid:id}))
+    .concat(MOCKUPS.map(m=>({type:"pane",kind:"mockup",id:"p:mockup:"+m.id,mid:m.id})),FILES.map(f=>({type:"pane",kind:"file",id:"p:file:"+f.id,fid:f.id})))
+    .filter(p=>!AWAY.has(p.id));
+  if(!paneOrder) return all;
+  const at=p=>{ const i=paneOrder.indexOf(p.id); return i<0 ? paneOrder.length : i; };
+  return all.sort((x,y)=>at(x)-at(y));
 }
 // each new pane takes half of the previous pane's space; directions alternate col, row, col, ...
 function sessionTree(panes){
@@ -556,6 +627,7 @@ function label(t){
   if(t.kind==="nodes") return "Overview";
   if(t.kind==="nochief") return "Chief of staff";
   if(t.kind==="mockup"){ const m=mockupOf(t.mid); return m?m.title:"Mockup"; }
+  if(t.kind==="file"){ const f=fileOf(t.fid); return f?f.name:"File"; }
   if(t.kind==="session") return t.chief ? "Chief of staff" : (S[t.sid]&&S[t.sid].title)||nameOfId(t.sid);
   return "";
 }
@@ -566,7 +638,7 @@ ws.dataset.swaps="0";     // swaps committed since load; moves after the redraw
 let shown=new Set();      // terminal sessions shown
 let gutterHeld=null, deferred=false;
 const DRAG_PX = 6;
-let paneDrag=null;        // {sid, pid, pointerId, x0, y0, on, over, ghost, ended0, overEnded0}: a pointer is down on a session header or tile
+let paneDrag=null;        // {sid, pid, pointerId, x0, y0, on, over, ghost, ended0, overEnded0}: a pointer is down on a pane header or tile; sid is "" for a file or mockup
 function gutterBusy(){ return !!(gutterHeld && gutterHeld.isConnected); }
 function dragBusy(){ return gutterBusy() || !!(paneDrag && paneDrag.on); }
 // a layout change waits while a pointer is held on a gutter or a pane drag is on, then runs once
@@ -658,6 +730,7 @@ function topicsOf(o){
   else if(k==="nochief") t.add("nodes");
   else if(k==="session"){ t.add("minute"); t.add("fold"); t.add("markdown"); t.add("sess:"+o.p.sid); t.add("tx:"+o.p.sid); t.add("pend:"+o.p.sid); t.add("ui:"+o.p.sid); t.add("nodes"); t.add("reach:"+nodeOfId(o.p.sid)); if(hearsQuestions(o.p.sid)){ t.add("sessions"); each(id=>t.add("sess:"+id)); } }
   else if(k==="mockup") t.add("mockup:"+o.p.mid);
+  else if(k==="file") t.add("file:"+o.p.fid);
   return t;
 }
 function syncSubs(o){
@@ -819,12 +892,22 @@ function place(parent,want){
 }
 // layout puts the tree on screen: it reuses containers, moves pane els into them and builds no pane. A pane whose data
 // changed while it was off screen, or whose form changed with the width, is updated on the way in.
-let layoutGen=0, paintedGen=0, rt=0, modeTimer=0;
+let layoutGen=0, paintedGen=0, paintWorkGen=0, rt=0, modeTimer=0;
+// A frame pass that no frame came for counts as painted after this long: a headless or suspended page produces no
+// animation frames, but its timers still run, so the pass must not wait on a frame that may never come. The delay is
+// long beside two frames, so in normal use the frame path always marks the pass first.
+const PAINT_FALLBACK_MS=1000;
 // layoutSettled is true once the latest layout's frame pass has run and neither follow-up timer (resize 120 ms, mode 60 ms) is
 // pending. #ws carries data-layout=<generation> while settled and none while not; window.opLayoutSettled() answers the same.
 function layoutSettled(){ return paintedGen===layoutGen && !rt && !modeTimer; }
 function layoutPulse(){ if(layoutSettled()) ws.dataset.layout=layoutGen; else delete ws.dataset.layout; }
 window.opLayoutSettled=layoutSettled;
+function paintWork(gen, animateFrom){
+  if(paintWorkGen===gen) return;
+  if(!rootEl.querySelector(".phone")){ syncGutters(rootEl); compact(rootEl); watchModes(rootEl); }
+  OpTerminal.refit(); syncFrames(); if(animateFrom) fly(rootEl, animateFrom);
+  paintWorkGen=gen; // record completion only after the work succeeds: a throw leaves the pass unpainted for a retry
+}
 function layout(animateFrom){
   const gen=++layoutGen; layoutPulse();
   dropDrag();
@@ -836,10 +919,16 @@ function layout(animateFrom){
   const t = tree();
   const ls=leafList(t);
   drawnPager=pagerKey();
+  if(zoomWant){
+    if(zoom!=="root") zoomWant="";
+    else if(find(t,zoomWant)){ zoom=zoomWant; zoomWant=""; }
+    else if(NODES.length && !NODES.some(n=>n.online && !loaded[n.name] && !unreach[n.name])) zoomWant="";
+  }
   let path = find(t, zoom);
+  if(ZOOM_KEY && !zoomWant) lsSet(ZOOM_KEY,zoom,true);
   if(!path){ zoom="root"; path=[t]; }
   const target = path[path.length-1];
-  const narrow = ws.clientWidth < 640;
+  const narrow = isNarrow();
   // the registry follows the whole tree: a pane that left it is gone for good, one only off screen stays
   const ids=new Set(ls.map(p=>p.id));
   PANES.forEach(o=>{ if(!ids.has(o.id) || o.key!==leafKey(ls.find(p=>p.id===o.id))) disposePane(o); });
@@ -865,14 +954,15 @@ function layout(animateFrom){
   staleTerminals();
   if(tfocus) OpTerminal.refocus(tfocus);
   crumbs(path);
-  sideBtn.hidden=sideTab.hidden=narrow || ids.has("p:nodes");
+  sideBtn.hidden=sideTab.hidden=SOLO || narrow || ids.has("p:nodes");
   if(sideOpen && !narrow && !sidePinned()) ws.dataset.drawer="1"; else delete ws.dataset.drawer;
   document.getElementById("outBtn").disabled = zoom==="root";
   wanted().forEach(id=>{ if(S[id] && !T[id]) loadTranscript(id); });
   // a later layout does this work for itself; the root is shared, so an earlier one must not animate the later one's tree
-  requestAnimationFrame(() => { if(gen!==layoutGen) return; if(!rootEl.querySelector(".phone")){ syncGutters(rootEl); compact(rootEl); watchModes(rootEl); } OpTerminal.refit(); syncFrames(); if(animateFrom) fly(rootEl, animateFrom);
+  requestAnimationFrame(() => { if(gen!==layoutGen) return; paintWork(gen, animateFrom);
     // a second frame: the observers the pass armed have fired by then
     requestAnimationFrame(() => { if(gen===layoutGen){ paintedGen=gen; layoutPulse(); } }); });
+  setTimeout(() => { if(gen!==layoutGen || paintedGen===gen) return; paintWork(gen, animateFrom); paintedGen=gen; layoutPulse(); }, PAINT_FALLBACK_MS);
 }
 const sideBtn=el("button","tbtn","Overview");
 sideBtn.type="button"; sideBtn.dataset.act="side-open"; sideBtn.hidden=true;
@@ -880,6 +970,7 @@ sideBtn.type="button"; sideBtn.dataset.act="side-open"; sideBtn.hidden=true;
 function openSide(){ sideOpen=true; zoom="root"; zprev=null; layout(); }
 sideBtn.addEventListener("click",openSide);
 document.querySelector("header.top .brand").after(sideBtn);
+if(SOLO) document.querySelector("header.top").hidden=true;
 const sideTab=el("button","drawer-tab","&rsaquo;");
 sideTab.type="button"; sideTab.dataset.act="side-tab"; sideTab.hidden=true; sideTab.title="Open Overview"; sideTab.setAttribute("aria-label",sideTab.title);
 sideTab.addEventListener("click",openSide);
@@ -893,7 +984,7 @@ function mk(tag,cls,text){ const e=el(tag,cls); if(text!=null) e.textContent=tex
 function phoneOrder(){
   const c=chiefId();
   const rest=open.filter(id=>id!==c).sort((a,b)=>ORDER[eff(sessOf(a))]-ORDER[eff(sessOf(b))]);
-  const ms=MOCKUPS.map(m=>"mockup:"+m.id);
+  const ms=MOCKUPS.map(m=>"mockup:"+m.id).concat(FILES.map(f=>"file:"+f.id));
   return c ? [c,...rest,...ms] : [...rest,...ms];
 }
 // on a phone, fully zoomed out: summary, a card per open pane (most urgent first), then every node.
@@ -913,9 +1004,9 @@ function phoneOverview(){
   const cards=[];
   phoneOrder().forEach(id=>{
     const lf=leaves.get("p:"+id), o=lf ? paneFor(lf) : null;
-    if(id.startsWith("mockup:") && !mockupOf(id.slice(7))) return;
-    if(!o) return cards.push(id.startsWith("mockup:") ? mockupCard(mockupOf(id.slice(7))) : card(sessOf(id)));
-    if(!o.card) o.card=id.startsWith("mockup:") ? mockupCard(mockupOf(id.slice(7))) : card(sessOf(id));
+    if(deckGone(id)) return;
+    if(!o) return cards.push(deckCard(id));
+    if(!o.card) o.card=deckCard(id);
     fillCard(o); cards.push(o.card);
   });
   place(list,cards);
@@ -948,6 +1039,7 @@ function card(s){
 function fillCard(o){
   const c=o.card;
   if(c.dataset.mid){ const m=mockupOf(c.dataset.mid); if(m) fillMockupCard(c,m); return; }
+  if(c.dataset.fid){ const f=fileOf(c.dataset.fid); if(f) fillFileCard(c,f); return; }
   const s=sessOf(c.dataset.sid), stall=s.state==="stalled" ? Math.floor(Math.max(0,Date.now()-Date.parse((s.stall||{}).since||0))/60000) : 0;
   const sig=JSON.stringify([s,isDown(s.node),chiefId()===s.id,stall]);
   if(c._sig===sig) return;
@@ -1010,3 +1102,59 @@ function jumpSync(p){
   b.hidden=!up; bd.hidden=!c; bd.textContent=c>99 ? "99+" : String(c);
   b.setAttribute("aria-label", c ? "Jump to latest, "+c+" new" : "Jump to latest");
 }
+
+// ---------- running: work outside any agent's turn, a top-bar chip and the list it opens ----------
+const RUN_GROUPS={overdue:"Overdue",running:"Running",waiting:"Waiting on",finished:"Finished"};
+function runItems(){
+  const now=Date.now(), items=[], kinds=Object.keys(RUN_GROUPS);
+  const hhmm=iso=>new Date(iso).toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+  Object.values(S).forEach(s=>{
+    if(isEnded(s) || isDown(s.node)) return;
+    const add=(kind,what,at,age)=>items.push({kind,what,at:Date.parse(at)||0,age,sid:s.id,title:titleOf(s,s.id===chiefId())});
+    const r=s.run, w=s.waiting;
+    if(r) r.ended_at ? add("finished",r.command||"background process",r.ended_at,"finished "+agoShort(r.ended_at)+" ago")
+      : add("running",r.command||"background process",r.since,agoShort(r.since));
+    if(w) Date.parse(w.until)>now ? add("waiting",w.what,w.since||w.until,(w.since ? agoShort(w.since)+" · " : "")+"until "+hhmm(w.until))
+      : add("overdue",w.what,w.since||w.until,"overdue "+agoShort(w.until));
+  });
+  return items.sort((a,b)=>kinds.indexOf(a.kind)-kinds.indexOf(b.kind) || a.at-b.at);
+}
+const runBtn=el("button","tbtn runbtn");
+runBtn.type="button"; runBtn.id="runBtn"; runBtn.hidden=true; runBtn.title="What runs outside a turn"; runBtn.setAttribute("aria-expanded","false");
+document.getElementById("flagBtn").before(runBtn);
+let runPanel=null, runSig="";
+runBtn.addEventListener("click",()=>{
+  if(runPanel && runPanel.el.isConnected && runPanel.el.dataset.state!=="closing") return runPanel.close();
+  const list=el("div"); list.id="runList"; fillRunList(list,runItems());
+  runPanel=panelOpen({id:"runPanel",title:"Outside a turn",body:list,opener:runBtn});
+});
+function fillRunList(list,items){
+  list.replaceChildren();
+  items.forEach((i,n)=>{
+    if(!n || items[n-1].kind!==i.kind) list.appendChild(el("h3","",RUN_GROUPS[i.kind]));
+    const b=el("button","runitem",`<span class="rundot ${i.kind}"></span><span class="rwhat">${esc(i.what)}</span><span class="rage">${esc(i.age)}</span><span class="rwho">${esc(i.title+" · "+i.sid)}</span>`);
+    b.type="button"; b.dataset.sid=i.sid; b.dataset.kind=i.kind;
+    b.addEventListener("click",()=>{ runPanel.close(); openPane(i.sid); });
+    list.appendChild(b);
+  });
+}
+function drawRunning(){
+  const items=runItems(), sig=JSON.stringify(items);
+  if(sig===runSig) return;
+  runSig=sig;
+  const n=(...kinds)=>items.filter(i=>kinds.includes(i.kind)).length;
+  const parts=[["running",n("running","waiting")],["overdue",n("overdue")]].filter(p=>p[1]);
+  if(!parts.length && items.length) parts.push(["finished",items.length]);
+  runBtn.innerHTML=parts.map(([k,c])=>`<span class="rundot ${k}"></span><b>${c}</b><span class="rword"> ${k}</span>`).join(" ");
+  runBtn.setAttribute("aria-label",parts.map(([k,c])=>c+" "+k).join(" "));
+  runBtn.hidden=!items.length;
+  const list=document.getElementById("runList");
+  if(list) items.length ? fillRunList(list,items) : runPanel.close();
+}
+const runTopics=new Set();
+function watchRunning(){
+  Object.keys(S).map(id=>"sess:"+id).concat(NODES.map(n=>"reach:"+n.name)).forEach(t=>{ if(!runTopics.has(t)){ runTopics.add(t); subscribe(t,drawRunning); } });
+  drawRunning();
+}
+["sessions","nodes"].forEach(t=>subscribe(t,watchRunning));
+subscribe("minute",drawRunning);

@@ -5,6 +5,8 @@
 package frontend
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"barelyworkingcode/operator/e2e/fx"
@@ -56,12 +58,16 @@ func TestSwapPanes(t *testing.T) {
 		}
 		before := box(a)
 
-		var c struct{ DX, DY float64 }
-		tab.Eval(t, `(() => { const r = (s) => { const b = document.querySelector(s).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; };
-		  const x = r(`+page.JS(head(a))+`), y = r(`+page.JS(head(b))+`); return {DX: y[0] - x[0], DY: y[1] - x[1]}; })()`, &c)
-		tab.DragStart(t, head(a))
-		tab.DragMove(t, int(c.DX), int(c.DY))
-		tab.DragEnd(t)
+		drag := func(from, to string) {
+			t.Helper()
+			var c struct{ DX, DY float64 }
+			tab.Eval(t, `(() => { const r = (s) => { const b = document.querySelector(s).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; };
+			  const x = r(`+page.JS(from)+`), y = r(`+page.JS(to)+`); return {DX: y[0] - x[0], DY: y[1] - x[1]}; })()`, &c)
+			tab.DragStart(t, from)
+			tab.DragMove(t, int(c.DX), int(c.DY))
+			tab.DragEnd(t)
+		}
+		drag(head(a), head(b))
 		want(b, a)
 		if got := box(a); !near(got[0], before[0]) || !near(got[1], before[1]) {
 			t.Fatalf("terminal pane was %.1fx%.1f before the swap, %.1fx%.1f after", before[0], before[1], got[0], got[1])
@@ -72,6 +78,19 @@ func TestSwapPanes(t *testing.T) {
 		if got := box(a); !near(got[0], before[0]) || !near(got[1], before[1]) {
 			t.Fatalf("terminal pane was %.1fx%.1f before, %.1fx%.1f after swapping back", before[0], before[1], got[0], got[1])
 		}
+		// evidence: file and mockup panes had no grip and could not be moved; the owner found them hard to tear out of place.
+		doc := filepath.Join(t.TempDir(), "notes.md")
+		if err := os.WriteFile(doc, []byte("# notes\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var res struct{ Pane string }
+		op1.MustOpJSON(t, &res, "page", "open", doc, "--json")
+		fp := `.pane[data-id="p:file:` + res.Pane + `"]`
+		tab.WaitSel(t, fp+" > .phead > .grip")
+		drag(fp+" > .phead > .grip", head(a))
+		tab.Wait(t, `w => { const o = [...document.querySelectorAll(".pane[data-id]")].map(e => e.dataset.id); return o.indexOf(w[0]) >= 0 && o.indexOf(w[0]) < o.indexOf(w[1]); }`, []string{"p:file:" + res.Pane, "p:" + a})
+		tab.Click(t, fp+` [data-act="file-close"]`)
+		tab.WaitGone(t, fp)
 		// the CLI side: both sessions are untouched by the page's swap
 		for _, n := range []string{term, chat} {
 			if _, ok := op1.Ps(t, n); !ok {

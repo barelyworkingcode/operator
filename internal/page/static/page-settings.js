@@ -1,16 +1,22 @@
 "use strict";
 // ---------- settings: the gear and the panel it opens ----------
-// Display choices go through window.opPrefs (prefs.js). Only the start-open rows write storage here, in op-page-fold.
+// A drill-down drawer: home (preview, Mode, grouped rows) and one page per group. Display choices go through window.opPrefs (prefs.js). Only the start-open rows write storage here, in op-page-fold.
 (function () {
   const gear = document.getElementById("gearBtn");
   if (!gear) return;
   if (!window.opPrefs || typeof panelOpen !== "function") { gear.remove(); return; }
 
   const ACCENTS = {teal: "#2d5f73", blue: "#2f5fc0", violet: "#5f44b8", green: "#23784c", amber: "#9a5b00", rose: "#b0205a"};
-  const THEMES = [["system", "System", ["#fbfbfc", "#171c20"]], ["light", "Light", ["#fbfbfc"]], ["dark", "Dark", ["#171c20"]], ["contrast", "High contrast", ["#000000"]]];
-  const SIZES = [["small", "Small"], ["default", "Default"], ["large", "Large"], ["xlarge", "Extra large"]];
+  const THEMES = [["system", "System"], ["light", "Light"], ["dark", "Dark"], ["contrast", "High contrast"]];
+  const PAGES = [["home"], ["packs"], ["style"], ["surface"], ["reading"], ["fold"]];
+  const PAGE_TITLES = {home: "Settings", packs: "Theme Pack", style: "Style & Accent", surface: "Surface & Glass", reading: "Reading & Layout", fold: "Auto-expand Rows"};
+  const SIZES = [["small", "Small", "S"], ["default", "Default", "M"], ["large", "Large", "L"], ["xlarge", "Extra large", "XL"]];
   const FONTS = [["system", "System"], ["rounded", "Rounded"], ["serif", "Serif"]];
-  const FOLD_ROWS = ["inbound", "summary", "reminder", "echo"];
+  const FOLD_ROWS = [
+    ["inbound", "Inbound messages", "Messages from the chief, other sessions or a monitor"],
+    ["summary", "Turn summaries", "The summary that continues a long conversation"],
+    ["reminder", "Reminders", "System reminders added to a turn"],
+    ["echo", "Command echoes", "Shell commands and their output echoed into the chat"]];
 
   function btn(cls, text) { const b = mk("button", cls, text); b.type = "button"; return b; }
   function group(name, label, cls) { const g = mk("span", cls); g.setAttribute("role", "group"); g.setAttribute("aria-label", label); g.dataset.pref = name; return g; }
@@ -23,7 +29,53 @@
   function choice(g, value, text) { const b = btn(null, text); b.dataset.value = value; b.setAttribute("aria-pressed", "false"); g.appendChild(b); return b; }
   function seg(name, label, options) { const g = group(name, label, "seg p"); options.forEach(o => choice(g, o[0], o[1])); return g; }
 
-  let panel = null, previewNote = null, accentNote = null, backdropNote = null, fontNote = null, imageRow = null, imageNote = null;
+  let panel = null, previewCard = null, previewNote = null, accentNote = null, backdropNote = null, fontNote = null, imageRow = null, imageNote = null;
+  let packGroup = null, packRemove = null, packNote = null, packBackdropNote = null, packAccentNote = null;
+
+  // syncPacks rebuilds the Theme Pack cards when the installed list changes.
+  function syncPacks() {
+    const rows = opThemes.list(), key = JSON.stringify(rows.map(r => [r.id, r.name, r.description, r.backdrop, r.base, r.tokens["--bg"]]));
+    if (packGroup.dataset.key === key && packGroup.firstChild) return;
+    packGroup.dataset.key = key;
+    packGroup.replaceChildren();
+    [{id: "", name: "None", description: "The built-in look", tag: "Default"}].concat(rows).forEach(r => {
+      const b = choice(packGroup, r.id, null);
+      b.classList.add("pcard");
+      const thumb = mk("span", "pthumb");
+      thumb.dataset.packThumb = "";
+      thumb.style.background = r.id === "" ? "var(--sunk)" : (r.tokens["--bg"] || (r.base === "light" ? "#eef0f2" : "#0f1316"));
+      if (r.backdrop) thumb.dataset.src = r.backdrop;
+      const name = mk("span", "pname", r.name), desc = mk("small", "pnote", r.description || (r.backdrop ? "Colours with its own backdrop" : "Colours and fonts"));
+      const tag = mk("span", "ptag", r.tag || (r.backdrop ? "Backdrop" : "Palette"));
+      name.dataset.packName = ""; desc.dataset.packDesc = ""; tag.dataset.packTag = "";
+      b.append(thumb, name, desc, tag);
+    });
+    syncThumbs();
+  }
+
+  // syncThumbs frames each backdrop pack's own backdrop.html, paused, while the Theme Pack page is shown and nowhere else.
+  function syncThumbs() {
+    packGroup.querySelectorAll("[data-pack-thumb]").forEach(t => {
+      const shown = panel && panel.dataset.page === "packs" && t.dataset.src;
+      if (!shown) { t.replaceChildren(); return; }
+      if (t.firstChild) return;
+      const f = document.createElement("iframe"), row = opThemes.list().find(r => r.backdrop === t.dataset.src);
+      f.setAttribute("sandbox", "allow-scripts");
+      f.setAttribute("tabindex", "-1");
+      f.setAttribute("aria-hidden", "true");
+      f.addEventListener("load", () => {
+        const a = row && row.tokens["--accent"];
+        f.contentWindow.postMessage({op: "theme", dark: !row || row.base === "dark", accent: /^#[0-9a-f]{6}$/i.test(a || "") ? a : ACCENTS.teal, state: "paused"}, "*");
+      });
+      f.src = t.dataset.src;
+      t.appendChild(f);
+    });
+  }
+  window.addEventListener("message", ev => {
+    if (!packGroup || !ev.data || ev.data.op !== "ready") return;
+    const f = Array.from(packGroup.querySelectorAll("[data-pack-thumb] iframe")).find(x => x.contentWindow === ev.source);
+    if (f) f.dataset.ready = "";
+  });
 
   // foldExpand is the stored list of kinds that start open, with "all" written out in full.
   function foldExpand() {
@@ -40,12 +92,36 @@
 
   function sync() {
     if (!panel) return;
-    const p = opPrefs.get();
+    const p = opPrefs.get(), chosen = opThemes.current(), hasPack = !!(chosen && chosen.backdrop);
+    syncPacks();
+    // Backdrop "pack" means the chosen pack's backdrop; without one it reads as None.
+    const eff = p.backdrop === "pack" && !hasPack ? "none" : p.backdrop;
+    const backdrops = panel.querySelector('[data-pref="backdrop"]');
+    let packBtn = backdrops.querySelector('[data-value="pack"]');
+    if (hasPack && !packBtn) {
+      packBtn = choice(backdrops, "pack", null); packBtn.classList.add("ttile");
+      packBtn.append(mk("span", "sw2 bd-pack"), mk("span", "pn"));
+      backdrops.prepend(packBtn);
+    }
+    if (!hasPack && packBtn) packBtn.remove();
+    if (hasPack) packBtn.querySelector(".pn").textContent = "Pack (" + chosen.name + ")";
     panel.querySelectorAll("[data-pref]").forEach(g => {
-      g.querySelectorAll("[data-value]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.value === p[g.dataset.pref])));
+      const now = g.dataset.pref === "backdrop" ? eff : p[g.dataset.pref];
+      g.querySelectorAll("[data-value]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.value === now)));
     });
     const open = foldStart();
     panel.querySelectorAll("[data-fold]").forEach(c => c.setAttribute("aria-pressed", String(open.has(c.dataset.fold))));
+    const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+    const openRows = FOLD_ROWS.filter(r => open.has(r[0])).length;
+    const sizeName = (SIZES.find(s => s[0] === p.size) || SIZES[1])[1], fontName = (FONTS.find(f => f[0] === p.font) || [0, p.font])[1];
+    const kind = eff === "pack" ? "Pack" : eff === "custom" ? "Image" : "No backdrop";
+    const values = {packs: chosen ? chosen.name : "None", style: cap(p.style) + " · " + cap(p.accent),
+      surface: "Glass " + p.glass + " · " + kind, reading: sizeName + " · " + fontName, fold: openRows + " of " + FOLD_ROWS.length + " open"};
+    panel.querySelectorAll("[data-nav-value]").forEach(v => {
+      const id = v.closest("[data-nav]").dataset.nav;
+      Array.from(v.childNodes).filter(n => n.nodeType === 3).forEach(n => n.remove());
+      v.append(values[id]);
+    });
     fontNote.hidden = p.style !== "terminal";
     const custom = FONTS.every(f => f[0] !== p.font);
     previewNote.textContent = custom ? "Chat text uses " + p.font : "";
@@ -55,22 +131,32 @@
     accents.setAttribute("aria-disabled", String(locked));
     accents.querySelectorAll("button").forEach(b => { b.disabled = locked; b.setAttribute("aria-disabled", String(locked)); });
     accentNote.hidden = !locked;
-    ["backdrop", "glass"].forEach(name => {
+    packRemove.hidden = !chosen;
+    if (chosen) packRemove.textContent = "Remove " + chosen.name;
+    const packAccent = !!(chosen && chosen.tokens["--accent"]) && !locked;
+    packAccentNote.textContent = chosen ? chosen.name + " sets the accent" : "";
+    packAccentNote.hidden = !packAccent;
+    const packDraws = eff === "pack" && !locked;
+    [["backdrop", locked], ["glass", locked]].forEach(([name, off]) => {
       const g = panel.querySelector('[data-pref="' + name + '"]');
-      g.setAttribute("aria-disabled", String(locked));
-      g.querySelectorAll("button").forEach(b => { b.disabled = locked; b.setAttribute("aria-disabled", String(locked)); });
+      g.setAttribute("aria-disabled", String(off));
+      g.querySelectorAll("button").forEach(b => { b.disabled = off; b.setAttribute("aria-disabled", String(off)); });
     });
+    packBackdropNote.hidden = !packDraws;
     panel.querySelectorAll("[data-pref-range]").forEach(input => {
-      input.value = p[input.dataset.prefRange];
-      input.disabled = locked || p.glass === "off";
+      const name = input.dataset.prefRange, r = opPrefs.RANGES[name];
+      input.value = p[name];
+      input.disabled = locked || p.glass === "off" || (name === "blur" && eff === "none");
       input.setAttribute("aria-disabled", String(input.disabled));
+      input.closest(".prow").hidden = p.glass === "off";
+      panel.querySelector('[data-range-value="' + name + '"]').textContent = Math.round((p[name] - r.min) / (r.max - r.min) * 100) + "%";
     });
     const blur = panel.querySelector('[data-pref-range="blur"]');
-    const blurLabel = p.backdrop === "none" ? "Blur (no backdrop to blur)" : "Blur";
+    const blurLabel = eff === "none" ? "Blur (no backdrop to blur)" : "Blur";
     blur.setAttribute("aria-label", blurLabel);
     blur.closest(".prow").querySelector(".pl").textContent = blurLabel;
     backdropNote.hidden = !locked;
-    imageRow.hidden = p.backdrop !== "custom";
+    imageRow.hidden = eff !== "custom";
     imageRow.querySelectorAll("input, button").forEach(control => { control.disabled = locked; });
     imageNote.setAttribute("aria-disabled", String(locked));
   }
@@ -84,29 +170,95 @@
 
   function build() {
     const body = mk("div", "sbody");
-    if (panelIsSheet()) {
-      body.appendChild(mk("h3", null, "Keys"));
-      const k = btn("prow rowbtn", null); k.id = "stepKeysRow";
-      const l = mk("span", "pl", "Step keys"); l.appendChild(mk("small", "pnote", "Previous, next, up to the list"));
+    const pages = {};
+    PAGES.forEach(([id]) => { const d = mk("div", "spage"); d.dataset.pageId = id; d.hidden = id !== "home"; pages[id] = d; });
+    previewCard = mk("div", "pvcard");
+    previewCard.dataset.previewCard = "";
+    const pane = mk("div", "pvpane"), pv = mk("div", "preview");
+    pv.append("The worker found two stale rows in ", mk("code", null, "docs/LAB.md"), " and fixed them.");
+    previewNote = mk("small", "pnote");
+    pane.append(pv, previewNote);
+    const pvbar = mk("div", "pvbar");
+    pvbar.append(mk("span", "pvdot"), mk("span", "pvlab", "Accent"));
+    previewCard.append(pane, pvbar);
+    body.append(previewCard);
+    PAGES.forEach(([id]) => body.appendChild(pages[id]));
+
+    const home = pages.home;
+    home.appendChild(mk("h3", null, "Mode"));
+    const modes = seg("theme", "Theme", THEMES);
+    modes.classList.add("mode");
+    home.appendChild(modes);
+    function nav(into, id) {
+      const b = btn("prow rowbtn", null); b.dataset.nav = id;
+      const l = mk("span", "pl", PAGE_TITLES[id]);
+      const v = mk("small", "pnote"); v.dataset.navValue = "";
+      if (id === "style") v.prepend(mk("span", "navdot"));
+      l.appendChild(v);
       const go = mk("span", "go", "›"); go.setAttribute("aria-hidden", "true");
-      k.append(l, go);
-      k.addEventListener("click", () => { panelCloseAll(); keysPanel(); });
-      body.appendChild(k);
+      b.append(l, go);
+      into.appendChild(b);
     }
-    body.appendChild(mk("h3", null, "Appearance"));
-    const themes = group("theme", "Theme", "theme-tiles");
-    THEMES.forEach(t => {
-      const b = choice(themes, t[0], null); b.classList.add("ttile");
-      const sw = mk("span", "sw2"); sw.style.background = t[2].length > 1 ? "linear-gradient(100deg," + t[2][0] + " 50%," + t[2][1] + " 50%)" : t[2][0];
-      b.append(sw, mk("span", null, t[1]));
+    home.appendChild(mk("h3", null, "Appearance"));
+    ["packs", "style", "surface"].forEach(id => nav(home, id));
+    home.appendChild(mk("h3", null, "Reading & Behavior"));
+    ["reading", "fold"].forEach(id => nav(home, id));
+    home.appendChild(mk("h3", null, "General"));
+    function link(id, label, note, act) {
+      const b = btn("prow rowbtn", null); b.id = id;
+      const l = mk("span", "pl", label); if (note) l.appendChild(mk("small", "pnote", note));
+      const go = mk("span", "go", "›"); go.setAttribute("aria-hidden", "true");
+      b.append(l, go);
+      b.addEventListener("click", () => { panelCloseAll(); act(); });
+      home.appendChild(b);
+    }
+    if (window.opHost && window.opHost.platform === "ios" && window.webkit && webkit.messageHandlers.opHost)
+      link("hostSettings", "iOS App Settings", null, () => webkit.messageHandlers.opHost.postMessage({type: "openSettings"}));
+    if (panelIsSheet()) link("stepKeysRow", "Step keys", "Previous, next, up to the list", keysPanel);
+    if (typeof openHelp === "function") link("helpRow", "Help", "Gestures, keys, indicators", openHelp);
+
+    const packs = pages.packs;
+    packGroup = group("pack", "Theme pack", "pgrid");
+    const packControls = mk("div");
+    const packFile = mk("input");
+    packFile.type = "file";
+    packFile.accept = ".optheme,application/zip";
+    packFile.dataset.themeFile = "";
+    packFile.setAttribute("aria-label", "Import theme pack");
+    packFile.hidden = true;
+    const packImport = btn("pimport", "+ Import .optheme pack…");
+    packImport.dataset.themeImport = "";
+    packImport.addEventListener("click", () => packFile.click());
+    packRemove = btn(null, "Remove");
+    packRemove.dataset.themeRemove = "";
+    packNote = mk("small", "pnote");
+    packNote.dataset.note = "theme-pack";
+    packNote.setAttribute("role", "status");
+    packNote.hidden = true;
+    function packMessage(message) { packNote.textContent = message; packNote.hidden = !message; }
+    packFile.addEventListener("change", async () => {
+      const selected = packFile.files[0];
+      if (!selected) return;
+      try { await opThemes.install(selected); packMessage(""); }
+      catch (e) { packMessage(e.message); }
+      packFile.value = "";
     });
-    body.appendChild(themes);
+    packRemove.addEventListener("click", async () => {
+      const chosen = opThemes.current();
+      if (!chosen) return;
+      try { await opThemes.remove(chosen.id); packMessage(""); }
+      catch (e) { packMessage(e.message); }
+    });
+    packControls.append(packGroup, packImport, packFile, packRemove, packNote);
+    packs.appendChild(row("Theme pack", packControls));
+
+    const style = pages.style;
     const styles = group("style", "Style", "theme-tiles");
-    [["chat", "Chat", "Aa"], ["terminal", "Terminal", ">_"]].forEach(s => {
-      const b = choice(styles, s[0], null); b.classList.add("ttile");
-      b.append(mk("span", "sw2 sty-" + s[0], s[2]), mk("span", null, s[1]));
+    [["chat", "Chat", "Aa", "Proportional text with role tints"], ["terminal", "Terminal", ">_", "Mono text, square corners and role gutters"]].forEach(s => {
+      const b = choice(styles, s[0], null); b.classList.add("ttile", "tdesc");
+      b.append(mk("span", "sw2 sty-" + s[0], s[2]), mk("span", "tn", s[1]), mk("small", "pnote", s[3]));
     });
-    body.appendChild(styles);
+    style.appendChild(styles);
     const acc = group("accent", "Accent", "swatches");
     Object.keys(ACCENTS).forEach(n => {
       const b = choice(acc, n, null); b.classList.add("sw"); b.style.setProperty("--c", ACCENTS[n]); b.setAttribute("aria-label", "Accent " + n); b.title = n;
@@ -116,9 +268,15 @@
     accentNote.dataset.note = "accent";
     accentNote.hidden = true;
     accentRow.firstChild.appendChild(accentNote);
-    body.appendChild(accentRow);
+    packAccentNote = mk("small", "pnote");
+    packAccentNote.dataset.note = "pack-accent";
+    packAccentNote.hidden = true;
+    accentRow.firstChild.appendChild(packAccentNote);
+    style.appendChild(accentRow);
+
+    const surface = pages.surface;
     const backdrops = group("backdrop", "Backdrop", "theme-tiles");
-    [["none", "None"], ["matrix", "Matrix"], ["holiday", "Holiday"], ["custom", "Image"]].forEach(v => {
+    [["none", "None"], ["custom", "Image"]].forEach(v => {
       const b = choice(backdrops, v[0], null); b.classList.add("ttile");
       const sw = mk("span", "sw2 bd-" + v[0]); sw.dataset.preview = "";
       b.append(sw, mk("span", null, v[1]));
@@ -127,7 +285,11 @@
     backdropNote = mk("small", "pnote", "High contrast keeps panes opaque and hides the backdrop");
     backdropNote.dataset.note = "backdrop";
     backdropRow.firstChild.appendChild(backdropNote);
-    body.appendChild(backdropRow);
+    packBackdropNote = mk("small", "pnote", "The theme pack draws the backdrop");
+    packBackdropNote.dataset.note = "pack-backdrop";
+    packBackdropNote.hidden = true;
+    backdropRow.firstChild.appendChild(packBackdropNote);
+    surface.appendChild(backdropRow);
     const imageControls = mk("div");
     const file = mk("input");
     file.type = "file";
@@ -156,8 +318,8 @@
     });
     imageControls.append(file, clear, imageNote);
     imageRow = row("Image", imageControls);
-    body.appendChild(imageRow);
-    body.appendChild(row("Glass", seg("glass", "Glass", [["on", "On"], ["off", "Off"]])));
+    surface.appendChild(imageRow);
+    surface.appendChild(row("Glass", seg("glass", "Glass", [["on", "On"], ["off", "Off"]])));
     ["tint", "blur"].forEach(name => {
       const input = mk("input");
       input.type = "range";
@@ -168,39 +330,46 @@
       const label = name === "tint" ? "Tint" : "Blur";
       input.setAttribute("aria-label", label);
       input.addEventListener("input", () => opPrefs.set(name, Number(input.value)));
-      body.appendChild(row(label, input));
+      const wrap = mk("span", "rng"), val = mk("small", "pnote");
+      val.dataset.rangeValue = name;
+      wrap.append(input, val);
+      surface.appendChild(row(label, wrap));
     });
 
-    body.appendChild(mk("h3", null, "Reading"));
-    const sizes = seg("size", "Text size", SIZES.map(s => [s[0], "A"]));
+    const reading = pages.reading;
+    const sizes = seg("size", "Text size", SIZES.map(s => [s[0], s[2]]));
     sizes.classList.add("sizes");
     sizes.querySelectorAll("button").forEach((b, i) => b.setAttribute("aria-label", SIZES[i][1]));
-    body.appendChild(row("Text size", sizes));
+    reading.appendChild(row("Text size", sizes));
     const fonts = seg("font", "Font", FONTS);
     const fontRow = row("Font", fonts, "Chat text; code keeps the mono face");
     fontNote = mk("small", "pnote", "Terminal style uses the mono face");
     fontNote.dataset.note = "font";
     fontNote.hidden = true;
     fontRow.firstChild.appendChild(fontNote);
-    body.appendChild(fontRow);
-    const pv = mk("div", "preview");
-    pv.append("The worker found two stale rows in ", mk("code", null, "docs/LAB.md"), " and fixed them.");
-    previewNote = mk("small", "pnote");
-    pv.appendChild(previewNote);
-    body.appendChild(pv);
-    body.appendChild(row("Width", seg("width", "Reading width", [["narrow", "Narrow"], ["full", "Full"]]), "Narrow keeps a reply short"));
+    reading.appendChild(fontRow);
+    reading.appendChild(row("Line width", seg("width", "Reading width", [["narrow", "Narrow"], ["full", "Full"]]), "Narrow keeps a reply short"));
+    reading.appendChild(row("Density", seg("density", "Density", [["comfortable", "Comfortable"], ["compact", "Compact"]])));
+    reading.appendChild(row("Motion", seg("motion", "Motion", [["system", "Follow system"], ["reduce", "Reduce"]]), "Reduce stops the pulse, the spin and the zoom"));
 
-    body.appendChild(mk("h3", null, "Layout"));
-    body.appendChild(row("Density", seg("density", "Density", [["comfortable", "Comfortable"], ["compact", "Compact"]])));
-    body.appendChild(row("Motion", seg("motion", "Motion", [["system", "Follow system"], ["reduce", "Reduce"]]), "Reduce stops the pulse, the spin and the zoom"));
-
-    body.appendChild(mk("h3", null, "Rows that start open"));
-    const chips = mk("div", "chips");
-    FOLD_ROWS.forEach(k => { const c = btn("chipbtn", k); c.dataset.fold = k; c.setAttribute("aria-pressed", "false"); chips.appendChild(c); });
-    body.appendChild(chips);
+    FOLD_ROWS.forEach(([kind, label, note]) => {
+      const b = btn("prow rowbtn foldrow", null); b.dataset.fold = kind; b.setAttribute("aria-pressed", "false");
+      const l = mk("span", "pl", label); l.appendChild(mk("small", "pnote", note));
+      b.append(l, mk("span", "tog"));
+      pages.fold.appendChild(b);
+    });
 
     body.addEventListener("click", ev => {
+      const n = ev.target.closest("[data-nav]");
+      if (n) { showPage(n.dataset.nav); return; }
       const c = ev.target.closest("[data-value]");
+      if (c && c.parentElement.dataset.pref === "pack") {
+        const chosen = opThemes.list().find(r => r.id === c.dataset.value);
+        opPrefs.set("pack", c.dataset.value);
+        if (chosen) opPrefs.set("theme", chosen.base);
+        if (chosen && chosen.backdrop) opPrefs.set("backdrop", "pack");
+        return;
+      }
       if (c && c.parentElement.dataset.pref) { opPrefs.set(c.parentElement.dataset.pref, c.dataset.value); return; }
       const f = ev.target.closest("[data-fold]");
       if (f) foldToggle(f.dataset.fold);
@@ -214,10 +383,26 @@
     return {body, foot};
   }
 
+  // showPage shows one page of the drawer; the header names it and carries the way back.
+  function showPage(id) {
+    panel.dataset.page = id;
+    panel.querySelectorAll("[data-page-id]").forEach(d => { d.hidden = d.dataset.pageId !== id; });
+    previewCard.hidden = id === "fold";
+    panel.querySelector(".ph h2").textContent = PAGE_TITLES[id];
+    panel.querySelector('.ph [data-nav="home"]').hidden = id === "home";
+    panel.querySelector(".pb").scrollTop = 0;
+    syncThumbs();
+  }
+
   function open() {
     const {body, foot} = build();
     const h = panelOpen({id: "settingsPanel", title: "Settings", body, footer: foot, opener: gear});
     panel = h.el;
+    const back = btn("linkbtn back", "‹ Settings");
+    back.dataset.nav = "home";
+    back.addEventListener("click", () => showPage("home"));
+    panel.querySelector(".ph").prepend(back);
+    showPage("home");
     sync();
   }
 
@@ -228,4 +413,5 @@
     open();
   });
   document.addEventListener("op-prefs", sync);
+  document.addEventListener("op-host-compose", ev => { if (ev.detail === "settings") gear.click(); });
 })();

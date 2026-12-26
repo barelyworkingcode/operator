@@ -44,6 +44,35 @@ func TestAttachOK(t *testing.T) {
 	}
 	attachKeepsSecret(t, op1)
 	attachAgy(t, op1)
+	attachAgyTerminalStart(t, op1)
+	attachTyped(t, op1, "claude")
+	attachTyped(t, op1, "codex")
+	attachTyped(t, op1, "pi")
+}
+
+// attachTyped: a turn typed in the terminal of a session whose tool keeps its own log reaches the transcript once, after
+// the turn the harness ran before the attach, which is not copied again.
+func attachTyped(t *testing.T, op1 *fx.Node, adapter string) {
+	t.Helper()
+	tool, name := fx.Name(t, adapter+"t"), fx.Name(t, adapter+"s")
+	op1.AddTool(t, "local", tool, "--adapter", adapter, "--path", fx.Load(t).Standin)
+	// The stand-in's terminal logs each line of standin-typed to the tool's own log as a typed turn.
+	dir, pre, typed := t.TempDir(), fx.Name(t, "pre"), fx.Name(t, "typed")
+	if err := os.WriteFile(filepath.Join(dir, "standin-typed"), []byte(typed+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	op1.MustOp(t, "start", "local", tool, "--dir", dir, "--name", name, "--", pre)
+	t.Cleanup(func() { op1.Op(t, "kill", name) })
+	op1.WaitState(t, name, "idle")
+	if r := op1.RunPty(t, "attach", name); r.Exit != 0 {
+		t.Fatalf("attach %s: exit %d: %s", name, r.Exit, r.Stdout)
+	}
+	op1.WaitState(t, name, "idle")
+	p := op1.Op(t, "peek", name, "-n", "60")
+	if strings.Count(p.Stdout, "> "+pre+"\n") != 1 || strings.Count(p.Stdout, "> "+typed+"\n") != 1 || strings.Count(p.Stdout, "typed: "+typed) != 1 ||
+		strings.Index(p.Stdout, "> "+typed) < strings.Index(p.Stdout, "> "+pre) {
+		t.Fatalf("%s: after detach the transcript wants the headless turn, then the typed turn and its reply, once each: %s%s", adapter, p.Stdout, p.Stderr)
+	}
 }
 
 func attachKeepsSecret(t *testing.T, op1 *fx.Node) {
@@ -160,5 +189,30 @@ func TestAttachDetachDoesNotStallPs(t *testing.T) {
 	t.Logf("slowest ps during attach+detach: %v", worst)
 	if worst > 2*time.Second {
 		t.Fatalf("ps blocked for %v while the session switched back to headless", worst)
+	}
+}
+
+// attachAgyTerminalStart: an agy session started in its terminal has no conversation the node knows. Leaving the
+// terminal adopts the one it made, so Chat shows its turns and the next terminal continues it.
+func attachAgyTerminalStart(t *testing.T, op1 *fx.Node) {
+	t.Helper()
+	tool, name := fx.Name(t, "agyt"), fx.Name(t, "agyts")
+	op1.AddTool(t, "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin)
+	dir, typed := t.TempDir(), fx.Name(t, "ttyped")
+	if err := os.WriteFile(filepath.Join(dir, "standin-typed"), []byte(typed+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	op1.MustOp(t, "start", "local", tool, "--dir", dir, "--name", name, "--terminal")
+	t.Cleanup(func() { op1.Op(t, "kill", name) })
+	// Each terminal launch of the stand-in logs the typed line once more into the conversation it runs.
+	for want := 1; want <= 2; want++ {
+		if r := op1.RunPty(t, "attach", name); r.Exit != 0 {
+			t.Fatalf("attach %s (%d): exit %d: %s", name, want, r.Exit, r.Stdout)
+		}
+		op1.WaitState(t, name, "idle")
+		p := op1.Op(t, "peek", name, "-n", "60")
+		if got := strings.Count(p.Stdout, "> "+typed+"\n"); got != want {
+			t.Fatalf("after terminal %d the transcript holds the typed turn %d times, want %d: %s%s", want, got, want, p.Stdout, p.Stderr)
+		}
 	}
 }

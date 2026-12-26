@@ -50,13 +50,29 @@ func Verb(deps base.Deps) base.Verb {
 	}
 }
 
+// sentText is the plain-text answer; a counted APNs send names its devices, and 0 says why.
+func sentText(prefix string, res notify.TestResult) string {
+	text := fmt.Sprintf("%s %s through %s", prefix, res.Outcome, res.Kind)
+	if n := res.APNsDevices; n != nil {
+		unit := "devices"
+		if *n == 1 {
+			unit = "device"
+		}
+		text += fmt.Sprintf(" to %d %s", *n, unit)
+		if *n == 0 {
+			text += ": no iPhone is registered; open Operator-iOS on it"
+		}
+	}
+	return text + "\n"
+}
+
 func notifyTest(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
 		var res notify.TestResult
 		if err := link.CallNode(deps, hosts.Local, c.Trace, "notify.test", struct{}{}, &res); err != nil {
 			return base.Result{}, err
 		}
-		return base.Result{Text: fmt.Sprintf("test notification %s through %s\n", res.Outcome, res.Kind), Data: res}, nil
+		return base.Result{Text: sentText("test notification", res), Data: res}, nil
 	}
 }
 
@@ -66,7 +82,7 @@ func notifySend(deps base.Deps) func(base.Call) (base.Result, error) {
 		if err := link.CallNode(deps, hosts.Local, c.Trace, "notify.send", notify.SendParams{Text: c.Args[0], Class: c.Flags["--class"]}, &res); err != nil {
 			return base.Result{}, err
 		}
-		return base.Result{Text: fmt.Sprintf("notification %s through %s\n", res.Outcome, res.Kind), Data: res}, nil
+		return base.Result{Text: sentText("notification", res), Data: res}, nil
 	}
 }
 
@@ -127,7 +143,7 @@ func Prepare(deps base.Deps) error {
 	if !ok {
 		cfg = notify.Default()
 	}
-	if _, err := notify.New(cfg, deps.Secrets, page.Base(nil)); err != nil {
+	if _, err := notify.New(cfg, deps.Secrets, page.Base(nil), nil, nil); err != nil {
 		var be *notify.BuildError
 		if errors.As(err, &be) {
 			return base.Failed(be.Hint, "%s", be.Message)

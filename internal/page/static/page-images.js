@@ -135,7 +135,8 @@ function fillCompose(f,sid){
     th.replaceChildren(...list.map(x=>thumbEl(x,sid)));
   }
   f.querySelector(":scope > .imgerr").textContent=imgErr[sid]||"";
-  opVoice.mountMic(f.querySelector(":scope > .crow"),f.querySelector("textarea"));
+  const mic=opVoice.mountMic(f.querySelector(":scope > .crow"),f.querySelector("textarea"));
+  if(mic) mic.disabled=f.querySelector("textarea").disabled;
   const sb=f.querySelector(":scope > .crow > button[type=submit]");
   const empty=!f.querySelector("textarea").value.trim() && !list.length;
   if(sb) sb.disabled = f.dataset.off==="1" || empty || list.some(x=>x.state==="loading");

@@ -78,6 +78,7 @@ func (m *Manager) kill(ctx context.Context, req serve.Request) (any, error) {
 		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: err.Error(), Hint: again}
 	}
 	m.log(p.Name, "session.kill", "info", fmt.Sprintf("session %s killed", p.Name), req.Trace, nil)
+	m.cancelWaitsOf(p.Name)
 	m.sweepPairs("kill")
 	st := rec.Status()
 	lastLine := ""

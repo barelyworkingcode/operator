@@ -296,6 +296,10 @@ func (e *eng) inspect(args []string, kind string) int {
 		} else if v := e.s.volume(n); v != nil && (kind == "" || kind == "volume") {
 			obj = volumeMap(v)
 		}
+		if obj == nil && kind == "volume" {
+			code = e.fail(1, "Error response from daemon: get %s: no such volume", n)
+			continue
+		}
 		if obj == nil {
 			code = e.fail(1, "Error: No such %s: %s", cmpOr(kind, "object"), n)
 			continue

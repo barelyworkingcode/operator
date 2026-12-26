@@ -114,11 +114,11 @@ func Verb(deps base.Deps) base.Verb {
 			{
 				Name:    "add",
 				Summary: "find a tool on a host and record it",
-				Usage:   "op tool add <host> <tool> [--adapter claude|codex|pi|agy|terminal] [--path <path>] [--arg <arg>]... [--dir <folder>] [--json]",
+				Usage:   "op tool add <host> <tool> [--adapter claude|codex|pi|agy|agy-acp|terminal] [--path <path>] [--arg <arg>]... [--dir <folder>] [--json]",
 				Args:    []base.Arg{hostArg, toolArg},
 				Flags: []base.Flag{
 					{Name: "--dir", Value: "folder", Summary: "the folder the page's New session form starts in for this tool; an absolute path on the host, a start folder only"},
-					{Name: "--adapter", Value: "adapter", Summary: "the protocol the tool speaks, claude, codex, pi or agy, or terminal for any command-line tool; lets <tool> be any name matching " + session.NameRule},
+					{Name: "--adapter", Value: "adapter", Summary: "the protocol the tool speaks, claude, codex, pi, agy or agy-acp, or terminal for any command-line tool; lets <tool> be any name matching " + session.NameRule},
 					{Name: "--path", Value: "path", Summary: "record the tool at this path instead of looking in the host's login shell"},
 					{Name: "--arg", Value: "arg", Repeat: true, Summary: "an argument for the tool's launch, after the adapter's own; one argument each, repeat for more"},
 				},
@@ -280,7 +280,7 @@ func toolMissing(h hosts.Host, name, binary, path, reason, flag string) *base.Er
 	}
 	hint := fmt.Sprintf("pass --path <path>: op tool add %s %s%s --path <path>", h.Name, name, flag)
 	if h.Kind == hosts.KindContainer && h.Container != nil {
-		hint += fmt.Sprintf(", or put it in the template: op template add %s %s", h.Container.Template, binary)
+		hint += fmt.Sprintf(", or put it in the project's environment: op project set <project> --env-tool %s=<version>", binary)
 	}
 	msg := fmt.Sprintf("host %q has no %s in its login shell's PATH", h.Name, binary)
 	return &base.Error{Message: msg, Hint: hint, Code: base.CodeNotFound}

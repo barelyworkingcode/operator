@@ -43,6 +43,8 @@ type record struct {
 	ID string `json:"id,omitempty"`
 	// LastSeen is set by hand in a registry file, as a test seed; no node writes it.
 	LastSeen *time.Time `json:"last_seen,omitempty"`
+	// Shared is set by hand in a registry file, as a test seed; no node writes it.
+	Shared bool `json:"shared,omitempty"`
 }
 
 type loop struct {
@@ -249,7 +251,7 @@ func (l *loop) WhoIs(_ context.Context, remoteAddr string) (peernet.Identity, er
 	}
 	for _, r := range l.records() {
 		if r.Addr == ap.Addr() {
-			return peernet.Identity{Device: r.Device, Addr: r.Addr, Tags: r.Tags}, nil
+			return peernet.Identity{Device: r.Device, Addr: r.Addr, ID: r.ID, Tags: r.Tags, Shared: r.Shared}, nil
 		}
 	}
 	return peernet.Identity{}, fmt.Errorf("no node at %s on this network", ap.Addr())

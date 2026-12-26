@@ -3,7 +3,7 @@
 (function () {
   "use strict";
   var KEY = "op-page-prefs";
-  var DEFAULTS = {theme: "system", accent: "teal", size: "default", font: "system", density: "comfortable", motion: "system", width: "narrow", style: "chat", backdrop: "none", glass: "on", tint: 0.62, blur: 30};
+  var DEFAULTS = {theme: "system", accent: "teal", size: "default", font: "system", density: "comfortable", motion: "system", width: "narrow", style: "chat", backdrop: "pack", pack: "", glass: "on", tint: 0.62, blur: 30};
   var CHOICES = {
     theme: ["system", "light", "dark", "contrast"],
     accent: ["teal", "blue", "violet", "green", "amber", "rose"],
@@ -13,17 +13,21 @@
     motion: ["system", "reduce"],
     width: ["narrow", "full"],
     style: ["chat", "terminal"],
-    backdrop: ["none", "matrix", "holiday", "custom"],
+    backdrop: ["pack", "none", "custom"],
     glass: ["on", "off"]
   };
   var RANGES = {tint: {min: 0, max: 1.8}, blur: {min: 0, max: 40}};
   var FAMILY = /^[\p{L}\p{N} ._'-]{1,64}$/u;
+  var PACK = /^[a-z0-9][a-z0-9-]{0,31}$/;
   var root = document.documentElement;
+  if (window.opHost && (window.opHost.platform === "macos" || window.opHost.platform === "ios")) root.setAttribute("data-host", window.opHost.platform);
   var memory = null; // the page-life copy when localStorage throws
 
   function valid(name, value) {
     if (Object.prototype.hasOwnProperty.call(RANGES, name)) return typeof value === "number" && Number.isFinite(value) && value >= RANGES[name].min && value <= RANGES[name].max;
-    if (!Object.prototype.hasOwnProperty.call(CHOICES, name) || typeof value !== "string") return false;
+    if (typeof value !== "string") return false;
+    if (name === "pack") return value === "" || PACK.test(value);
+    if (!Object.prototype.hasOwnProperty.call(CHOICES, name)) return false;
     if (CHOICES[name].indexOf(value) >= 0) return true;
     return name === "font" && FAMILY.test(value);
   }

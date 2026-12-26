@@ -11,7 +11,7 @@ Not ordered; each waits for the thing that justifies it.
 - Rollback after the swap for a container host, whose node is its main
   process (§5, §8).
 - A node volume for containers made before the node volume existed, so
-  `op template apply` keeps their device (§8).
+  `op container up` keeps their device (§8).
 - Node-built `op-data` blocks inside a directive or message, for a chief
   relaying a worker's words (§14).
 - `secret deploy --as file`: a copy of a secret put on a host outside any

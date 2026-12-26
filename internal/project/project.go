@@ -23,7 +23,6 @@ import (
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mcp"
 	"barelyworkingcode/operator/internal/secret"
-	"barelyworkingcode/operator/internal/template"
 	"barelyworkingcode/operator/internal/tools"
 )
 
@@ -59,25 +58,27 @@ type Git struct {
 }
 
 type Project struct {
-	Name           string             `json:"name"`
-	Scope          string             `json:"scope,omitempty"` // global, local, or "" (legacy)
-	Git            *Git               `json:"git,omitempty"`
-	Dir            string             `json:"dir,omitempty"`     // absolute, or ~ or ~/x; expanded on the node at each launch
-	Tool           string             `json:"tool"`              // a tool name recorded on the node
-	Config         string             `json:"config,omitempty"`  // a configuration of Tool; "" = the tool's default
-	Configs        []hosts.ToolConfig `json:"configs,omitempty"` // project-specific overrides of Tool's configurations
-	Bindings       []Binding          `json:"bindings,omitempty"`
-	Workers        string             `json:"workers,omitempty"`
-	WorkerTemplate string             `json:"worker_template,omitempty"`
-	AllowedHosts   []string           `json:"allowed_hosts,omitempty"`
-	Node           string             `json:"node,omitempty"`  // canonical tailnet node name (or "local" when unjoined); "" = fleet-wide (legacy)
-	Nodes          []string           `json:"nodes,omitempty"` // assigned tailnet node names for scope global
-	AddedAt        time.Time          `json:"added_at"`
+	Name         string             `json:"name"`
+	Scope        string             `json:"scope,omitempty"` // global, local, or "" (legacy)
+	Git          *Git               `json:"git,omitempty"`
+	Dir          string             `json:"dir,omitempty"`     // absolute, or ~ or ~/x; expanded on the node at each launch
+	Tool         string             `json:"tool"`              // a tool name recorded on the node
+	Config       string             `json:"config,omitempty"`  // a configuration of Tool; "" = the tool's default
+	Configs      []hosts.ToolConfig `json:"configs,omitempty"` // project-specific overrides of Tool's configurations
+	Bindings     []Binding          `json:"bindings,omitempty"`
+	Workers      string             `json:"workers,omitempty"`
+	Mount        bool               `json:"mount,omitempty"` // bind-mount Dir read-write at /work in a contained worker
+	Env          *Env               `json:"env,omitempty"`
+	Services     []string           `json:"services,omitempty"` // service interfaces its container workers may call
+	AllowedHosts []string           `json:"allowed_hosts,omitempty"`
+	Node         string             `json:"node,omitempty"`       // canonical tailnet node name (or "local" when unjoined); "" = fleet-wide (legacy)
+	Nodes        []string           `json:"nodes,omitempty"`      // assigned tailnet node names for scope global
+	NoSummary    bool               `json:"no_summary,omitempty"` // no text of its topics goes to summary/1
+	AddedAt      time.Time          `json:"added_at"`
 
 	// Container fields. A project with a Host runs its tool in that container host.
 	Host     string `json:"host,omitempty"`      // container host name; "" = the tool runs on the node itself
 	Mode     string `json:"mode,omitempty"`      // ephemeral (default when Host is set) or persistent
-	Template string `json:"template,omitempty"`  // "" = use the host row or worker template defaults
 	Adapter  string `json:"adapter,omitempty"`   // for a tool with no built-in adapter
 	ToolPath string `json:"tool_path,omitempty"` // absolute path inside the container; "" = command -v
 
@@ -365,9 +366,17 @@ func Validate(p Project) error {
 			return err
 		}
 	}
-	if p.WorkerTemplate != "" {
-		if err := template.ValidName(p.WorkerTemplate); err != nil {
-			return fmt.Errorf("%w: worker template: %v", ErrInvalid, err)
+	if p.Mount {
+		if p.Scope != ScopeLocal || p.Dir == "" || p.Git != nil || p.Host != "" || p.Mode != "" {
+			return fmt.Errorf("%w: mount needs scope local and a dir, and no Git source or container host", ErrInvalid)
+		}
+		if slices.Contains(strings.FieldsFunc(p.Dir, func(r rune) bool { return r == '/' || r == '\\' }), "..") {
+			return fmt.Errorf("%w: a mounted dir has no .. element: %q", ErrInvalid, p.Dir)
+		}
+	}
+	if p.Env != nil {
+		if err := p.Env.Validate(); err != nil {
+			return err
 		}
 	}
 	if err := validateHostList(p.AllowedHosts, "allowed host", true); err != nil {
@@ -490,8 +499,8 @@ func validateContainer(p Project) error {
 		return fmt.Errorf("%w: isolation %q is not %s or %s", ErrInvalid, p.Isolation, IsolationStandard, IsolationVM)
 	}
 	if p.Host == "" {
-		if p.Mode != "" || p.Isolation != "" || p.Template != "" || p.Adapter != "" || p.ToolPath != "" {
-			return fmt.Errorf("%w: mode, isolation, template, adapter and tool path need a container host", ErrInvalid)
+		if p.Mode != "" || p.Isolation != "" || p.Adapter != "" || p.ToolPath != "" {
+			return fmt.Errorf("%w: mode, isolation, adapter and tool path need a container host", ErrInvalid)
 		}
 		return nil
 	}
@@ -500,11 +509,6 @@ func validateContainer(p Project) error {
 	}
 	if err := hosts.ValidName(p.Host); err != nil {
 		return fmt.Errorf("%w: host: %v", ErrInvalid, err)
-	}
-	if p.Template != "" {
-		if err := template.ValidName(p.Template); err != nil {
-			return fmt.Errorf("%w: template: %v", ErrInvalid, err)
-		}
 	}
 	if p.Adapter != "" && !slices.Contains(tools.Adapters(), p.Adapter) {
 		return fmt.Errorf("%w: adapter %q is not one of %s", ErrInvalid, p.Adapter, strings.Join(tools.Adapters(), ", "))

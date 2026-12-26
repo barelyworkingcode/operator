@@ -14,7 +14,10 @@ import (
 	"barelyworkingcode/operator/e2e/fx"
 )
 
-func chiefJSON(t *testing.T, n *fx.Node) (r struct{ Dir, Tool, Config string }) {
+func chiefJSON(t *testing.T, n *fx.Node) (r struct {
+	Dir, Tool, Config string
+	AssistantProject  string `json:"assistant_project"`
+}) {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(n.Home, ".op", "chief.json"))
 	if err != nil || json.Unmarshal(b, &r) != nil {
@@ -52,8 +55,28 @@ func TestChiefSetOK(t *testing.T) {
 	if b, err := os.ReadFile(keep); err != nil || string(b) != "mine\n" {
 		t.Fatalf("keep.txt: err=%v body=%q", err, b)
 	}
+	// The assistant project is kept by every later set without --assistant, across --dir, --tool, --config and op start chief.
+	var asst struct {
+		AssistantProject string `json:"assistant_project"`
+	}
+	op2.MustOpJSON(t, &asst, "chief", "set", "--assistant", "assistant", "--json")
+	if asst.AssistantProject != "assistant" || chiefJSON(t, op2).AssistantProject != "assistant" {
+		t.Fatalf("set --assistant: json %q, chief.json %+v", asst.AssistantProject, chiefJSON(t, op2))
+	}
 	initWithConfig(t, op2)
 	chiefAgy(t, op2)
+	if got := chiefJSON(t, op2).AssistantProject; got != "assistant" {
+		t.Fatalf("assistant_project %q after later sets, want it kept", got)
+	}
+	op2.MustOp(t, "chief", "set", "--assistant", "")
+	var raw map[string]any
+	b, err := os.ReadFile(filepath.Join(op2.Home, ".op", "chief.json"))
+	if err != nil || json.Unmarshal(b, &raw) != nil {
+		t.Fatalf("chief.json: err=%v body=%s", err, b)
+	}
+	if _, ok := raw["assistant_project"]; ok {
+		t.Fatalf("chief.json after --assistant \"\" still has assistant_project: %s", b)
+	}
 }
 
 // initWithConfig covers chief.json recording tool/config: a later set without --config keeps it,

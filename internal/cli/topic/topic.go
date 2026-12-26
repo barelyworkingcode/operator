@@ -31,12 +31,13 @@ func Verb(deps base.Deps) base.Verb {
 			{
 				Name:    "new",
 				Summary: "make a topic with one PM and print its id",
-				Usage:   `op topic new "<title>" [--agent <name>] [--project <name>] [--brief <file>] [--issue <N> [--workflow <name>]] [--tool <name>] [--model <name>] [--effort <level>] [--json]`,
+				Usage:   `op topic new "<title>" [--agent <name>] [--project <name>] [--brief <file> | --post <file>] [--issue <N> [--workflow <name>]] [--tool <name>] [--model <name>] [--effort <level>] [--json]`,
 				Args:    []base.Arg{titleArg},
 				Flags: []base.Flag{
 					{Name: "--project", Value: "name", Summary: "project name and, for a local project, its folder"},
 					{Name: "--agent", Value: "name", Summary: "named agent instructions for the PM"},
-					{Name: "--brief", Value: "file", Summary: "UTF-8 file for the PM first message; replaces --workflow/--issue"},
+					{Name: "--brief", Value: "file", Summary: "UTF-8 file for the PM first message; given with --workflow, it replaces the run line"},
+					{Name: "--post", Value: "file", Summary: "UTF-8 file for a post: the topic opens with no PM until the owner's first send"},
 					{Name: "--workflow", Value: "name", Summary: "workflow for the PM first brief; requires --issue"},
 					{Name: "--issue", Value: "N", Summary: "positive issue number to record on the topic"},
 					{Name: "--tool", Value: "name", Summary: "lead's tool: claude, codex, pi or agy; default the chief's recorded tool"},
@@ -127,17 +128,22 @@ func newTopic(deps base.Deps) func(base.Call) (base.Result, error) {
 		}
 		brief := ""
 		if file, ok := c.Flags["--brief"]; ok {
-			if _, ok := c.Flags["--workflow"]; ok {
-				return base.Result{}, base.Usage("", "--brief and --workflow give the first message twice; use one")
+			var err error
+			if brief, err = firstMessageFile("brief", file); err != nil {
+				return base.Result{}, err
 			}
-			if _, ok := c.Flags["--issue"]; ok {
-				return base.Result{}, base.Usage("", "--brief and --workflow give the first message twice; use one")
+		}
+		post := ""
+		if file, ok := c.Flags["--post"]; ok {
+			for _, other := range []string{"--brief", "--workflow", "--issue", "--agent"} {
+				if _, ok := c.Flags[other]; ok {
+					return base.Result{}, base.Usage(`op topic new "<title>" --post <file>`, "--post cannot be combined with %s", other)
+				}
 			}
-			data, err := os.ReadFile(file)
-			if file == "-" || err != nil || len(data) == 0 || len(data) > 65536 || !utf8.Valid(data) {
-				return base.Result{}, base.Usage("use a UTF-8 file of 1 to 65536 bytes", "invalid brief file %q", file)
+			var err error
+			if post, err = firstMessageFile("post", file); err != nil {
+				return base.Result{}, err
 			}
-			brief = string(data)
 		}
 		workflow, hasWorkflow := c.Flags["--workflow"]
 		issueText, hasIssue := c.Flags["--issue"]
@@ -183,6 +189,7 @@ func newTopic(deps base.Deps) func(base.Call) (base.Result, error) {
 			Issue:       issue,
 			Agent:       snapshot,
 			Brief:       brief,
+			Post:        post,
 			Project:     projectName,
 			Tool:        toolName,
 			Model:       modelName,
@@ -202,6 +209,15 @@ func newTopic(deps base.Deps) func(base.Call) (base.Result, error) {
 		}
 		return base.Result{Text: rec.ID + "\n", Data: rec}, nil
 	}
+}
+
+// firstMessageFile reads the --brief or --post file: UTF-8 of 1 to 65536 bytes, never stdin.
+func firstMessageFile(kind, file string) (string, error) {
+	data, err := os.ReadFile(file)
+	if file == "-" || err != nil || len(data) == 0 || len(data) > 65536 || !utf8.Valid(data) {
+		return "", base.Usage("use a UTF-8 file of 1 to 65536 bytes", "invalid %s file %q", kind, file)
+	}
+	return string(data), nil
 }
 
 func ls(deps base.Deps) func(base.Call) (base.Result, error) {

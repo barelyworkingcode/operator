@@ -14,7 +14,7 @@ let zprev=null;
 const TOUCH=matchMedia("(pointer:coarse)").matches, TAP=TOUCH?"Double-tap":"Double-click";
 // a pane rebuilds its content into its own el, so a header listener may hold a spare; the live one is the registry's
 function zoomTo(id,fromEl){ if(id===zoom) return; const f=fromEl && !fromEl.isConnected ? paneEl(id) : fromEl; const r=f?f.getBoundingClientRect():null; zprev=zoom; zoom=id; layout(r); }
-function isNarrow(){ return ws.clientWidth < 640; }
+function isNarrow(){ return matchMedia("(max-width:640px)").matches; }
 function step(dir){
   const ord=phoneOrder(), i=ord.indexOf(zoom.slice(2)), j=i+dir;
   if(i<0 || j<0 || j>=ord.length) return;
@@ -56,7 +56,7 @@ function stepKeyHandler(ev){
   if(document.activeElement && document.activeElement.closest("#ws .term[data-term=live]")) return;
   const boxed=document.activeElement && document.activeElement.tagName==="TEXTAREA" && ws.contains(document.activeElement);
   const before=zoom;
-  if(a==="up"){ zoom="root"; zprev=null; layout(); }
+  if(a==="up"){ zoom="root"; zprev=null; layout(); backToMode(); }
   else step(a==="prev" ? -1 : 1);
   if(zoom===before) return;
   ev.preventDefault();
@@ -103,12 +103,11 @@ function keysPanel(){
   keysRedraw=draw; draw();
   document.body.appendChild(p);
 }
-document.getElementById("keysBtn").addEventListener("click",keysPanel);
-function zoomOut(){ if(zoom==="root") return; if(isNarrow()){ zoom="root"; zprev=null; return layout(); } const p=find(tree(),zoom); const back=zprev && p.slice(0,-1).some(t=>t.id===zprev); zoom = back ? zprev : p.length>1 ? p[p.length-2].id : "root"; zprev=null; layout(); }
+function zoomOut(){ if(zoom==="root") return; if(isNarrow()){ zoom="root"; zprev=null; layout(); return backToMode(); } const p=find(tree(),zoom); const back=zprev && p.slice(0,-1).some(t=>t.id===zprev); zoom = back ? zprev : p.length>1 ? p[p.length-2].id : "root"; zprev=null; layout(); backToMode(); }
 function crumbs(path){
   const c=document.getElementById("crumbs"); c.replaceChildren();
   if(isNarrow() && path.length>1){
-    const back=el("button","back","‹ Sessions"); back.title="All sessions ("+keyLabel("up")+")"; back.addEventListener("click",()=>{ zoom="root"; zprev=null; layout(); });
+    const back=el("button","back","‹ Sessions"); back.title="All sessions ("+keyLabel("up")+")"; back.addEventListener("click",()=>{ zoom="root"; zprev=null; layout(); backToMode(); });
     c.appendChild(back);
     const ord=phoneOrder(), i=ord.indexOf(zoom.slice(2));
     if(i>=0 && ord.length>1){
@@ -126,7 +125,7 @@ function crumbs(path){
   path.forEach((t,i)=>{
     if(i) c.appendChild(el("span","sep","›"));
     const b=el("button",null,esc(label(t))); if(i===path.length-1) b.setAttribute("aria-current","true");
-    b.addEventListener("click",()=>{ zoom=t.id; zprev=null; layout(); }); c.appendChild(b);
+    b.addEventListener("click",()=>{ zoom=t.id; zprev=null; if(t.id==="root") setMode("workspace"); layout(); }); c.appendChild(b);
   });
 }
 function fly(root,from){
@@ -148,7 +147,10 @@ function startUsage(){
     if(USAGE && USAGE.json===j) return;
     USAGE={json:j,tools};
     publish("usage");
-  }).catch(()=>{});
+  }).catch(()=>{}).then(()=>{
+    // the relay's link to the node can close under the follow while this socket stays open; resync never runs then
+    if(my===gen && sock && sock.readyState===1) setTimeout(()=>{ if(my===gen && sock && sock.readyState===1) startUsage(); },5000);
+  });
 }
 function usageResets(at){
   if(!at) return "";
@@ -158,6 +160,19 @@ function usageResets(at){
   const d=new Date(at*1000);
   return "resets "+d.toLocaleDateString(undefined,{month:"short",day:"numeric"})+", "+d.toLocaleTimeString(undefined,{hour:"numeric"}).toLowerCase();
 }
+// a window's length in minutes from the name the node sends; 0 when unknown
+function usageMins(n){ const m=/^(\d+)_min$/.exec(n); return m ? +m[1] : /^five_hour$|5h$/.test(n) ? 300 : /^seven_day$|weekly$/.test(n) ? 10080 : 0; }
+// usagePace projects the burn so far to the reset; null for a five-hour window, when the reset is unknown or past, or before a tenth of the window or 15% use
+function usagePace(w,mins,now){
+  const span=mins*60, left=(w.resets_at||0)-now/1000, el=Math.min(1,1-left/span);
+  if(!span||mins===300||left<=0||el<.1||w.used<15) return null;
+  const proj=w.used/el, k=w.used>=100||proj>120 ? "out" : proj<=95 ? "clean" : "tight";
+  const unit=mins<1440?"hr":"day", per=unit==="hr"?3600:86400, rate=w.used/(el*span);
+  let pill=k==="clean"?"":"Tight";
+  if(k==="out"){ const out=new Date(now+(100-w.used)/rate*1000); pill=w.used>=100?"At limit":"Out "+(out-now<864e5?out.toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"}).toLowerCase():out.toLocaleDateString(undefined,{weekday:"short"})); }
+  return {k,pill,elapsed:Math.round(el*100),burn:Math.round(rate*per),left:Math.round(Math.max(0,100-w.used)/(left/per)),unit};
+}
+const usageOpen=new Set();
 function usageBody(b){
   if(!USAGE) return;
   const box=el("div","usage"); box.dataset.part="usage";
@@ -173,9 +188,11 @@ function usageBody(b){
     wins.forEach(w=>{
       const l=w.label||w.name;
       const pct=Math.max(0,Math.min(100,Math.round(w.used)));
-      const lvl=w.used>95?"crit":w.used>80?"warn":"ok";
+      const p=t.stale?null:usagePace(w,usageMins(w.name),Date.now()), key=t.tool+"|"+l, open=!!p&&usageOpen.has(key);
+      const lvl=p?{clean:"ok",tight:"warn",out:"crit"}[p.k]:w.used>=90?"crit":w.used>=70?"warn":"ok";
       const row=el("div","uwin"); row.dataset.window=l;
-      row.innerHTML=`<span class="ul">${esc(l)}</span><span class="ubar ${lvl}" role="progressbar" aria-label="${esc(label+" "+l)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></span><span class="up">${pct}%</span>${w.resets_at?`<span class="ur">${esc(usageResets(w.resets_at))}</span>`:""}`;
+      if(p){ row.dataset.pace=p.k; row.setAttribute("aria-expanded",open); row.addEventListener("click",()=>{ toggleSet(usageOpen,key); publish("usage"); }); }
+      row.innerHTML=`<span class="ul">${esc(l)}</span><span class="ubar ${lvl}" role="progressbar" aria-label="${esc(label+" "+l)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></span><span class="up">${pct}%</span>${w.resets_at?`<span class="ur">${esc(usageResets(w.resets_at))}${p&&p.pill?`<span class="upace">${esc(p.pill)}</span>`:""}</span>`:""}${open?`<div class="udrawer"><span>Elapsed ${p.elapsed}%</span><span>Burn ${p.burn}%/${p.unit}</span><span>Left ${p.left}%/${p.unit}</span></div>`:""}`;
       sec.appendChild(row);
     });
     box.appendChild(sec);
@@ -189,6 +206,10 @@ function esc(s){ return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;"
 document.getElementById("outBtn").addEventListener("click",zoomOut);
 addEventListener("keydown",e=>{
   if(e.key==="Escape" && paneDrag){ e.preventDefault(); endDrag(false); return; }
+  if(e.key==="Escape" && typeof MODE!=="undefined" && MODE!=="workspace"){
+    if(!/TEXTAREA|INPUT/.test(document.activeElement.tagName) && !document.querySelector("dialog[open]")){ e.preventDefault(); setMode("workspace"); }
+    return;
+  }
   if(e.key==="Escape" && !/TEXTAREA|INPUT/.test(document.activeElement.tagName)) zoomOut();
 });
 // the observer also fires once on observe(); a size layout() already drew needs no second draw
@@ -202,9 +223,11 @@ function barOnly(){
 new ResizeObserver(sizeChanged).observe(ws);
 // the window's resize event runs before the scroll events the reflow causes; the observer runs after them
 addEventListener("resize",sizeChanged);
-// #s=<node>/<session> opens that pane; it waits for the node's ps before giving up
+// #s=<node>/<session> opens that pane; it waits for the node's ps before giving up. #p=<preview id> returns a torn-off preview.
 function clearHash(){ history.replaceState(null,"",location.pathname+location.search); }
 function openFromHash(){
+  const p=/^#p=(.+)$/.exec(location.hash);
+  if(p){ let id=""; try{ id=decodeURIComponent(p[1]); }catch(e){} clearHash(); if(PREVIEW_ID.test(id) && AWAY.delete("p:"+id)) layout(); return; }
   const m=/^#s=(.+)$/.exec(location.hash); if(!m) return;
   let id; try{ id=decodeURIComponent(m[1]); }catch(e){ clearHash(); return; }
   if(!id.includes("/")){ clearHash(); return; }
@@ -215,6 +238,7 @@ let hashWait=null;
 function openPending(){
   if(!hashWait || !(S[hashWait]||loaded[nodeOfId(hashWait)])) return;
   const id=hashWait; hashWait=null; openPane(id); clearHash();
+  if(HOST3 && !SOLO && paneEl("p:"+id)) document.dispatchEvent(new CustomEvent("op-pane-opened",{detail:id}));
 }
 addEventListener("hashchange",openFromHash);
 document.addEventListener("opmarkdown",()=>{ publish("markdown"); });
@@ -222,3 +246,15 @@ restoreUnsent();
 layout();
 connect();
 openFromHash();
+// The Mac host takes the window background and appearance from the page's look.
+if(window.opHost && window.webkit && webkit.messageHandlers.opHost){
+  const postTheme=()=>{
+    const r=document.documentElement;
+    let c=getComputedStyle(r).getPropertyValue("--bg").trim().toLowerCase();
+    if(/^#[0-9a-f]{3}$/.test(c)) c="#"+c.slice(1).replace(/./g,"$&$&");
+    if(/^#[0-9a-f]{6}$/.test(c)) webkit.messageHandlers.opHost.postMessage({type:"themeChanged",backdrop:c,dark:r.hasAttribute("data-dark")});
+  };
+  document.addEventListener("op-prefs",postTheme);
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change",postTheme);
+  postTheme();
+}

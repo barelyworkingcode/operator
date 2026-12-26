@@ -6,7 +6,12 @@ package release
 
 import (
 	"bufio"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -59,6 +64,117 @@ func build(t *testing.T, dir, tag string) string {
 	return p
 }
 
+// cleanMainRepo makes a bare origin with one pushed commit on main and returns its clone and the stamp for that commit.
+func cleanMainRepo(t *testing.T, dir, name string) (string, string) {
+	t.Helper()
+	noErr(t, os.MkdirAll(filepath.Join(dir, name), 0o755))
+	origin, repo := filepath.Join(dir, name, "origin.git"), filepath.Join(dir, name, "repo")
+	for _, a := range [][]string{{"init", "--bare", "-b", "main", origin}, {"clone", origin, repo}, {"-C", repo, "commit", "--allow-empty", "-m", "m1"}, {"-C", repo, "push", "origin", "main"}} {
+		gitCmd(t, dir, a...)
+	}
+	return repo, "v0.1.0-1-g" + gitCmd(t, repo, "rev-parse", "main")
+}
+
+func writeReleaseFetch(t *testing.T, n *fx.Node, repo string) {
+	t.Helper()
+	noErr(t, os.WriteFile(filepath.Join(n.Home, ".op", "release-fetch.json"), []byte(fmt.Sprintf(`{"repo":%q}`, repo)), 0o600))
+}
+
+// signedBuild writes a minimal 64-bit Mach-O carrying an LC_CODE_SIGNATURE to a SuperBlob, plus the stamp bytes.
+// A proper build carries a CMS blob and a non-adhoc CodeDirectory; an adhoc build carries only a CodeDirectory
+// with CS_ADHOC set, as the Go linker signs darwin builds.
+func signedBuild(t *testing.T, dir, name, ver string, adhoc bool) string {
+	t.Helper()
+	p := filepath.Join(dir, name, "op-"+foreign)
+	noErr(t, os.MkdirAll(filepath.Dir(p), 0o755))
+	var blob []byte
+	putBE := func(v uint32) {
+		var tmp [4]byte
+		binary.BigEndian.PutUint32(tmp[:], v)
+		blob = append(blob, tmp[:]...)
+	}
+	flags := uint32(0x20000)
+	count := uint32(2)
+	if adhoc {
+		flags, count = 0x20002, 1
+	}
+	cdOff := 12 + 8*int(count)
+	total := cdOff + 44
+	if !adhoc {
+		total += 24
+	}
+	putBE(0xfade0cc0) // SuperBlob
+	putBE(uint32(total))
+	putBE(count)
+	putBE(0) // CodeDirectory
+	putBE(uint32(cdOff))
+	if !adhoc {
+		putBE(0x10000) // CMS
+		putBE(uint32(cdOff + 44))
+	}
+	putBE(0xfade0c02) // CodeDirectory
+	putBE(44)
+	putBE(0x20000) // version
+	putBE(flags)
+	putBE(44)                       // hashOffset
+	putBE(44)                       // identOffset
+	putBE(0)                        // nSpecialSlots
+	putBE(0)                        // nCodeSlots
+	putBE(0)                        // codeLimit
+	blob = append(blob, 0, 0, 0, 0) // hashSize, hashType, platform, pageSize
+	putBE(0)                        // spare2
+	if !adhoc {
+		putBE(0xfade0b01) // CMS
+		putBE(24)
+		blob = append(blob, 0x30, 0x10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+	}
+	var b []byte
+	put := func(v uint32) {
+		var tmp [4]byte
+		binary.LittleEndian.PutUint32(tmp[:], v)
+		b = append(b, tmp[:]...)
+	}
+	put(0xFEEDFACF)        // MH_MAGIC_64
+	put(0x0100000C)        // CPU_TYPE_ARM64
+	put(0)                 // CPU subtype
+	put(2)                 // MH_EXECUTE
+	put(1)                 // ncmds
+	put(16)                // sizeofcmds
+	put(0)                 // flags
+	put(0)                 // reserved
+	put(0x1D)              // LC_CODE_SIGNATURE
+	put(16)                // cmdsize
+	put(48)                // dataoff
+	put(uint32(len(blob))) // datasize
+	b = append(b, blob...)
+	b = append(b, []byte("\nopstamp["+ver+"]\n")...)
+	noErr(t, os.WriteFile(p, b, 0o755))
+	return p
+}
+
+// signRelease makes the folder of file an intact release: the other builds, build-id.txt, SHA256SUMS and its
+// signature by key. It returns file.
+func signRelease(t *testing.T, file string, key *rsa.PrivateKey) string {
+	t.Helper()
+	dir := filepath.Dir(file)
+	var sums []byte
+	for _, name := range []string{"op-darwin-arm64", "op-linux-amd64", "op-linux-arm64", "op-windows-amd64.exe", "op-windows-arm64.exe", "build-id.txt"} {
+		p := filepath.Join(dir, name)
+		if p != file {
+			noErr(t, os.WriteFile(p, []byte(name), 0o755))
+		}
+		b, err := os.ReadFile(p)
+		noErr(t, err)
+		sums = fmt.Appendf(sums, "%x  %s\n", sha256.Sum256(b), name)
+	}
+	noErr(t, os.WriteFile(filepath.Join(dir, "SHA256SUMS"), sums, 0o644))
+	sum := sha256.Sum256(sums)
+	sig, err := rsa.SignPKCS1v15(nil, key, crypto.SHA256, sum[:])
+	noErr(t, err)
+	noErr(t, os.WriteFile(filepath.Join(dir, "SHA256SUMS.sig"), sig, 0o644))
+	return file
+}
+
 // TestReleaseAddOK: the owner adds a build and a second one for the same platform replaces it; the chief's add
 // waits for the owner's Allow.
 func TestReleaseAddOK(t *testing.T) {
@@ -66,6 +182,11 @@ func TestReleaseAddOK(t *testing.T) {
 	n := fx.Load(t).StartNode(t, "opr", fx.NoJoin(), fx.Env("OP_CONTAINER", ""))
 	dir := t.TempDir()
 	var prev, repo string
+	// The fixture op trusts the public half of this key for releases.
+	der, err := os.ReadFile(fx.Bin("release-signer.key"))
+	noErr(t, err)
+	key, err := x509.ParsePKCS1PrivateKey(der)
+	noErr(t, err)
 
 	t.Run("owner", func(t *testing.T) {
 		r := n.MustOp(t, "release", "add", build(t, dir, "a"))
@@ -96,6 +217,78 @@ func TestReleaseAddOK(t *testing.T) {
 		}
 		if rows := list(t, n); len(rows) != 1 || rows[0].SHA256 == prev {
 			t.Fatalf("release ls after the chief's add: %+v, want one row with the chief's build", rows)
+		}
+	})
+
+	t.Run("chief_clean_main", func(t *testing.T) {
+		repo, ver := cleanMainRepo(t, dir, "clean-main")
+		writeReleaseFetch(t, n, repo)
+		before := list(t, n)
+		if r := n.AsSessionStart(t, "chief", "release", "add", signRelease(t, signedBuild(t, dir, "clean-main", ver, false), key)).Wait(t); r.Exit != 0 {
+			t.Fatalf("chief clean-main release add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+		}
+		if asks, used := grantStatus(t, n); asks != 0 || used != -1 {
+			t.Fatalf("chief clean-main release add: asks=%d used=%d, want 0 and no grant", asks, used)
+		}
+		if rows := list(t, n); len(rows) != 1 || len(before) != 1 || rows[0].SHA256 == before[0].SHA256 {
+			t.Fatalf("release ls after clean-main add: %+v, want one new row", rows)
+		}
+	})
+
+	t.Run("adhoc_signed_asks", func(t *testing.T) {
+		repo, ver := cleanMainRepo(t, dir, "adhoc")
+		writeReleaseFetch(t, n, repo)
+		before := list(t, n)
+		expectAsk(t, n, "op release add op-"+foreign, "release", "add", signRelease(t, signedBuild(t, dir, "adhoc", ver, true), key))
+		if rows := list(t, n); len(rows) != 1 || len(before) != 1 || rows[0].SHA256 != before[0].SHA256 {
+			t.Fatalf("release ls after adhoc add: %+v, want the previous row unchanged", rows)
+		}
+	})
+
+	t.Run("bad_signature_asks", func(t *testing.T) {
+		repo, ver := cleanMainRepo(t, dir, "bad-sig")
+		writeReleaseFetch(t, n, repo)
+		other, err := rsa.GenerateKey(rand.Reader, 2048)
+		noErr(t, err)
+		double := func(p string) {
+			b, err := os.ReadFile(p)
+			noErr(t, err)
+			noErr(t, os.WriteFile(p, append(b, b...), 0o644))
+		}
+		for name, spoil := range map[string]func(file string){
+			"missing signature":    func(f string) { noErr(t, os.Remove(filepath.Join(filepath.Dir(f), "SHA256SUMS.sig"))) },
+			"altered SHA256SUMS":   func(f string) { double(filepath.Join(filepath.Dir(f), "SHA256SUMS")) },
+			"another key":          func(f string) { signRelease(t, f, other) },
+			"altered build-id.txt": func(f string) { double(filepath.Join(filepath.Dir(f), "build-id.txt")) },
+		} {
+			t.Log(name)
+			file := signRelease(t, signedBuild(t, dir, "bad-sig", ver, false), key)
+			spoil(file)
+			expectAsk(t, n, "op release add op-"+foreign, "release", "add", file)
+		}
+	})
+
+	t.Run("worker_refused", func(t *testing.T) {
+		repo, ver := cleanMainRepo(t, dir, "worker")
+		writeReleaseFetch(t, n, repo)
+		w := n.Session(t)
+		if r := n.AsClaim(t, w, "release", "add", signedBuild(t, dir, "worker", ver, false)); r.Exit != 13 {
+			t.Fatalf("worker release add: exit %d, want 13", r.Exit)
+		}
+		if asks, _ := grantStatus(t, n); asks != 0 {
+			t.Fatalf("worker release add: asks=%d, want 0", asks)
+		}
+	})
+
+	t.Run("branch_refused", func(t *testing.T) {
+		repo, _ := cleanMainRepo(t, dir, "branch")
+		writeReleaseFetch(t, n, repo)
+		gitCmd(t, repo, "commit", "--allow-empty", "-m", "m2")
+		ver := "v0.1.0-2-g" + gitCmd(t, repo, "rev-parse", "HEAD")
+		before := list(t, n)
+		expectAsk(t, n, "op release add op-"+foreign, "release", "add", signRelease(t, signedBuild(t, dir, "branch", ver, false), key))
+		if rows := list(t, n); len(rows) != 1 || len(before) != 1 || rows[0].SHA256 != before[0].SHA256 {
+			t.Fatalf("release ls after branch add: %+v, want the previous row unchanged", rows)
 		}
 	})
 

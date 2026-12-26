@@ -135,11 +135,12 @@ func (s *Service) serveConn(ctx context.Context, conn net.Conn, remote string, t
 		return
 	}
 	caller := protocol.Caller{
-		Carrier: protocol.CarrierTailnet,
-		Role:    protocol.RoleWorker,
-		Device:  id.Device,
-		Login:   id.Login,
-		Tags:    id.Tags,
+		Carrier:  protocol.CarrierTailnet,
+		Role:     protocol.RoleWorker,
+		Device:   id.Device,
+		DeviceID: id.ID,
+		Login:    id.Login,
+		Tags:     id.Tags,
 	}
 	_ = srv.ServeCaller(ctx, conn, conn, caller)
 }

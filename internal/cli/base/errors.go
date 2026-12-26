@@ -12,6 +12,8 @@ type Error struct {
 	Wire    string `json:"-"`
 	// Node names the node that can answer; set with a topic_elsewhere answer, never printed.
 	Node string `json:"-"`
+	// Silent is set when the node gave no reply at all; a node that answers with an error is not silent. Never printed.
+	Silent bool `json:"-"`
 	// SkipLoginOffer preserves a login refusal whose remedy cannot be handled by local login.
 	SkipLoginOffer bool `json:"-"`
 }

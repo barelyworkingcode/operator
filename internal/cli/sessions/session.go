@@ -45,11 +45,6 @@ func PsHostLaunch(ctx context.Context, deps base.Deps, host, trace string, launc
 	var res session.PsResult
 	conn, err := link.ConnectHost(ctx, deps, host, trace)
 	if err != nil {
-		if deps.StateDir != "" && host != hosts.Local && ctx.Err() == nil && peerGone(host, err) {
-			if cleanupErr := peerworkers.Remove(deps.StateDir, host); cleanupErr != nil {
-				return nil, nil, base.Failed("check the peer worker records", "%v; cannot remove peer worker %q: %v", err, host, cleanupErr)
-			}
-		}
 		return nil, nil, err
 	}
 	defer conn.Close()
@@ -86,16 +81,6 @@ func containerBrief(stateDir, host string) (*ContainerBrief, error) {
 		return nil, err
 	}
 	return BriefOfRecord(r), nil
-}
-
-func peerGone(host string, err error) bool {
-	var e *base.Error
-	if !errors.As(err, &e) {
-		return false
-	}
-	// A silent tailnet node is reported as failed, while a missing peer falls through to host lookup.
-	return e.Code == base.CodeNotFound ||
-		(e.Code == base.CodeFailed && strings.HasPrefix(e.Message, "node "+host+" (") && strings.Contains(e.Message, ") does not answer"))
 }
 
 // OneLine keeps a title or a line from breaking the table.

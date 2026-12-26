@@ -164,10 +164,11 @@ func readWireSecret(fileEnv, valEnv, root, name, errMsg string) (string, error) 
 	return strings.TrimSpace(string(b)), nil
 }
 
-// JoinKey mints one ephemeral join key on the dev tailnet, for op node join --key-stdin.
-func JoinKey(t testing.TB) string {
+// JoinKey mints one ephemeral join key on the dev tailnet, for op node join --key-stdin. Its tag is tag:op, or
+// tag:op-chief with the flag --chief.
+func JoinKey(t testing.TB, flags ...string) string {
 	t.Helper()
-	out, err := exec.Command(Bin("fixture"), "key").Output()
+	out, err := exec.Command(Bin("fixture"), append([]string{"key"}, flags...)...).Output()
 	if err != nil {
 		t.Fatalf("fixture key: %v", err)
 	}
@@ -187,8 +188,8 @@ type Node struct {
 	Name       string   `json:"name"`
 	Home       string   `json:"home"`
 	Credential string   `json:"credential"`
-	cliEnv     []string // set for every op call on the node, from DockerStub
-	noRecord   bool     // a container node (OP_CONTAINER=1) reads host, and a node on a net of its own has no chief row
+	cliEnv     []string // set for every op call on the node
+	noRecord   bool     // a container node (OP_CONTAINER=1) reads host, and a node on a net of its own or with the chief tag has no chief row
 	netDir     string   // the loop network the node joined by hand, when it is not the fixture's
 }
 
@@ -229,6 +230,9 @@ func Load(t testing.TB) *Fixture {
 	}
 	f := raw.Fixture
 	f.nodes = raw.Nodes
+	for _, n := range f.nodes {
+		n.cliEnv = append(n.cliEnv, "OP_DOCKER_IMAGE="+driverImage)
+	}
 	return &f
 }
 
@@ -448,6 +452,9 @@ func (n *Node) AsClaim(t testing.TB, session string, args ...string) Result {
 	return n.run(t, "", []string{"OP_SESSION=" + session, "OP_TOKEN=" + n.liveToken(session)}, args...)
 }
 
+// Token is the session's live OP_TOKEN, for a hello the test writes itself.
+func (n *Node) Token(session string) string { return n.liveToken(session) }
+
 // liveToken is OP_TOKEN in the environment of the session's harness (the pid in its state.json). It waits up to 15s for
 // a running harness, since a node restart resumes the session shortly after it answers, then gives "".
 func (n *Node) liveToken(session string) string {
@@ -521,11 +528,12 @@ func LockJoin() func() {
 }
 
 type nodeCfg struct {
-	noJoin  bool
-	noTool  bool
-	loopNet string
-	cliEnv  []string
-	env     []string
+	noJoin   bool
+	noTool   bool
+	chiefTag bool
+	loopNet  string
+	cliEnv   []string
+	env      []string
 }
 
 type NodeOpt func(*nodeCfg)
@@ -536,8 +544,82 @@ func NoJoin() NodeOpt { return func(c *nodeCfg) { c.noJoin = true } }
 // NoTool starts the node without the stand-in tool: it holds no configuration of its own.
 func NoTool() NodeOpt { return func(c *nodeCfg) { c.noTool = true } }
 
+// ChiefTag joins the node as tag:op-chief on a Tailscale run, so its peers believe its operator. Such a node pins to no
+// chief, so it gets the stand-in tool and a login of its own. On loopnet it does nothing: the untagged join is believed.
+func ChiefTag() NodeOpt { return func(c *nodeCfg) { c.chiefTag = true } }
+
 // LoopNet joins the node to dir instead of the fixture's loop registry, so it does not pin to op1.
 func LoopNet(dir string) NodeOpt { return func(c *nodeCfg) { c.loopNet = dir } }
+
+const driverImage = "op-worker:optest-driver"
+
+var (
+	driverImageOnce sync.Once
+	driverImageErr  error
+)
+
+// InstallDriverScript copies drivers/<name> (found from the working directory up to go.mod) into stateDir/drivers.
+func InstallDriverScript(stateDir, name string) error {
+	dir, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			break
+		}
+		up := filepath.Dir(dir)
+		if up == dir {
+			return errors.New("go.mod not found above the working directory")
+		}
+		dir = up
+	}
+	script, err := os.ReadFile(filepath.Join(dir, "drivers", name))
+	if err != nil {
+		return err
+	}
+	drivers := filepath.Join(stateDir, "drivers")
+	if err := os.MkdirAll(drivers, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(drivers, name), script, 0o700)
+}
+
+func driverScript(t testing.TB, stateDir string) {
+	t.Helper()
+	if err := InstallDriverScript(stateDir, "docker"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// DriverImageEnv builds the one fake image the driver's workers run, once per process, and returns the OP_DOCKER_IMAGE setting that names it.
+func DriverImageEnv() (string, error) {
+	driverImageOnce.Do(func() {
+		ctx, err := os.MkdirTemp("", "optest-image-")
+		if err != nil {
+			driverImageErr = err
+			return
+		}
+		defer os.RemoveAll(ctx)
+		if err := os.WriteFile(filepath.Join(ctx, "Dockerfile"), []byte("FROM scratch\nLABEL op.test=1\n"), 0o600); err != nil {
+			driverImageErr = err
+			return
+		}
+		if out, err := exec.Command("docker", "build", "-t", driverImage, ctx).CombinedOutput(); err != nil {
+			driverImageErr = fmt.Errorf("docker build %s: %v: %s", driverImage, err, out)
+		}
+	})
+	return "OP_DOCKER_IMAGE=" + driverImage, driverImageErr
+}
+
+func driverEnv(t testing.TB) string {
+	t.Helper()
+	e, err := DriverImageEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
 
 // Env sets k=v in the environment of the node's own process (the node up step).
 func Env(k, v string) NodeOpt { return func(c *nodeCfg) { c.env = append(c.env, k+"="+v) } }
@@ -555,20 +637,6 @@ func ContainerNode(t testing.TB) NodeOpt {
 	}
 }
 
-// DockerStub puts a docker stand-in first on the node's PATH and selects it as the runtime: every call succeeds and inspect finds no container.
-func DockerStub(t testing.TB) NodeOpt {
-	t.Helper()
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\n[ \"$1\" = inspect ] && echo []\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return func(c *nodeCfg) {
-		env := []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "OP_RUNTIME=docker"}
-		c.env = append(c.env, env...)
-		c.cliEnv = append(c.cliEnv, env...)
-	}
-}
-
 // StartNode starts a fourth node of this run at /t/<name>-<rand> on the run's loop registry, with the
 // stand-in tool and, unless it pins to op1's chief, an operator login (on a Tailscale run it joins the dev tailnet as optest-<run>-<dir>), and stops it and removes its folder when the test ends.
 // It is the node a test may restart, upgrade or take down; op1-op3 are never touched.
@@ -580,7 +648,10 @@ func (f *Fixture) StartNode(t testing.TB, name string, opts ...NodeOpt) *Node {
 	}
 	sum := sha1.Sum([]byte(t.Name() + fmt.Sprint(counter.Add(1))))
 	dir := name + "-" + hex.EncodeToString(sum[:])[:4]
-	n := &Node{Name: dir, Home: filepath.Join(Root(), dir), cliEnv: cfg.cliEnv, noRecord: cfg.loopNet != "" || slices.Contains(cfg.env, "OP_CONTAINER=1")}
+	e := driverEnv(t)
+	cfg.env = append(cfg.env, e)
+	cfg.cliEnv = append(cfg.cliEnv, e)
+	n := &Node{Name: dir, Home: filepath.Join(Root(), dir), cliEnv: cfg.cliEnv, noRecord: cfg.loopNet != "" || (cfg.chiefTag && f.Tailscale()) || slices.Contains(cfg.env, "OP_CONTAINER=1")}
 	if f.Tailscale() && cfg.loopNet == "" {
 		n.Name = "optest-" + f.Run + "-" + dir
 	}
@@ -589,9 +660,10 @@ func (f *Fixture) StartNode(t testing.TB, name string, opts ...NodeOpt) *Node {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(stateDir, "hosts.json"), []byte(`{"hosts":[{"name":"local","kind":"local","isolation":{"minimum":"host","offers":{"container":"docker"}}}]}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(stateDir, "hosts.json"), []byte(`{"hosts":[{"name":"local","kind":"local","isolation":{"minimum":"host","offers":{"container":"driver:docker"}}}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	driverScript(t, stateDir)
 	t.Cleanup(func() {
 		// op node down is an operator verb: without the login it is refused and the node would outlive its test, and
 		// the page phase would count its sessions.
@@ -616,7 +688,8 @@ func (f *Fixture) StartNode(t testing.TB, name string, opts ...NodeOpt) *Node {
 	joinMu.Lock()
 	defer joinMu.Unlock()
 	steps := [][]string{{"node", "up"}}
-	if !cfg.noTool && (cfg.noJoin || cfg.loopNet != "") {
+	pinned := !cfg.noJoin && cfg.loopNet == "" && !(cfg.chiefTag && f.Tailscale())
+	if !cfg.noTool && !pinned {
 		steps = append(steps, []string{"tool", "add", "local", "claude", "--adapter", "claude", "--path", f.Standin})
 	}
 	if !cfg.noJoin && (cfg.loopNet != "" || !f.Tailscale()) {
@@ -636,11 +709,15 @@ func (f *Fixture) StartNode(t testing.TB, name string, opts ...NodeOpt) *Node {
 		}
 	}
 	if !cfg.noJoin && cfg.loopNet == "" && f.Tailscale() {
-		if r := n.runIn(t, "", JoinKey(t)+"\n", nil, "node", "join", "--key-stdin", "--name", n.Name); r.Exit != 0 {
+		var flags []string
+		if cfg.chiefTag {
+			flags = []string{"--chief"}
+		}
+		if r := n.runIn(t, "", JoinKey(t, flags...)+"\n", nil, "node", "join", "--key-stdin", "--name", n.Name); r.Exit != 0 {
 			t.Fatalf("op node join: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 		}
 	}
-	if !cfg.noJoin && cfg.loopNet == "" {
+	if pinned {
 		// It pins to op1's chief and runs no passkey ceremony: its console needs no login.
 		if err := os.MkdirAll(filepath.Dir(n.Credential), 0o700); err != nil {
 			t.Fatal(err)
@@ -845,23 +922,14 @@ func (f *Fixture) HostName(t testing.TB) string {
 	return Name(t, "optest-"+f.Run)
 }
 
-// Template returns the small template, built, that fixture up made once on op1 for a run that has a container
-// runtime: debian with no software, the op build in the image. Tests make hosts from it; they never change or
-// remove it. It is named optest-<run>-t, so the run's teardown removes it and its image.
-func Template(t testing.TB) string {
-	t.Helper()
-	return "optest-" + Load(t).Run + "-t"
-}
-
-// Host adds a container host from the shared template on op1 under a run-prefixed name (extra are more flags of host add) and removes it, with
+// Host adds a container host on op1 under a run-prefixed name (extra are more flags of host add) and removes it, with
 // its volumes, when the test ends.
 func (f *Fixture) Host(t testing.TB, extra ...string) string {
 	t.Helper()
 	name := f.HostName(t)
-	tmpl := Template(t)
 	n := f.Node(0)
 	t.Cleanup(func() { n.Op(t, "container", "rm", name, "--destroy", "--yes") })
-	args := append([]string{"container", "add", "container", name, "--template", tmpl}, extra...)
+	args := append([]string{"container", "add", "container", name}, extra...)
 	if r := n.Op(t, args...); r.Exit != 0 {
 		t.Fatalf("container add: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
 	}
@@ -1022,7 +1090,7 @@ func DuplicateDevices(t testing.TB, n *Node) [2]string {
 	return devs
 }
 
-// record gives a node on the mesh the isolation row the chief would hold for it: the minimum host and docker for
+// record gives a node on the mesh the isolation row the chief would hold for it: the minimum host and driver:docker for
 // container, which is what every test node had before the record moved to the chief. A pinned node learns its
 // record from the chief and has none without a row. The row goes when the test ends.
 func (n *Node) record(t testing.TB, f *Fixture) {
@@ -1031,7 +1099,9 @@ func (n *Node) record(t testing.TB, f *Fixture) {
 		return
 	}
 	chief := f.Node(0)
-	for _, args := range [][]string{{"node", "add", n.Name}, {"node", "set", n.Name, "--isolation", "host", "--offers", "container=docker"}} {
+	offer := "container=driver:docker"
+	driverScript(t, filepath.Join(chief.Home, ".op"))
+	for _, args := range [][]string{{"node", "add", n.Name}, {"node", "set", n.Name, "--isolation", "host", "--offers", offer}} {
 		if r := chief.Op(t, args...); r.Exit != 0 {
 			t.Fatalf("op %s: exit %d: %s%s", strings.Join(args, " "), r.Exit, r.Stdout, r.Stderr)
 		}

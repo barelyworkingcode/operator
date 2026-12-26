@@ -13,6 +13,7 @@ import (
 	"barelyworkingcode/operator/internal/cli/hostenv"
 	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/container"
+	"barelyworkingcode/operator/internal/driver"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/projecthost"
@@ -84,6 +85,9 @@ func retireTopicWorker(ctx context.Context, deps base.Deps, h hosts.Host, joined
 		return RetiredWorker{}, err
 	}
 	if !force {
+		if h, err = withoutMountedDir(deps, h); err != nil {
+			return RetiredWorker{}, err
+		}
 		if err := projecthost.WorkTreeSafe(ctx, rt, h); err != nil && !errors.Is(err, container.ErrNotFound) {
 			return RetiredWorker{}, err
 		}
@@ -276,14 +280,131 @@ func (r TopicReaper) ReapTopicContainers(ctx context.Context, topicID string, fo
 }
 
 // RetireIdleProjectWorkers removes safe, unassigned workers of key while the caller holds the launch lock.
+// Pinned driver:* workers are kept warm for project reuse and never destroyed here.
 func RetireIdleProjectWorkers(ctx context.Context, deps base.Deps, key string) (WorkerSweep, error) {
 	return retireMatching(ctx, deps, func(h hosts.Host) bool {
 		c := h.Container
+		if _, isDriver := driver.ParseEngine(c.RuntimeName()); isDriver {
+			return false
+		}
 		return c.Worker && c.Project == key && c.Topic == "" && !c.Starting
 	})
 }
 
+// WorkerLiveSessions names the sessions in a running worker container/VM that have not ended.
+func WorkerLiveSessions(ctx context.Context, deps base.Deps, h hosts.Host) ([]string, error) {
+	rt, err := hostenv.HostRuntime(deps, h)
+	if err != nil {
+		return nil, err
+	}
+	info, err := rt.Inspect(ctx, h.Name)
+	if errors.Is(err, container.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.State != "running" {
+		return nil, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	conn, release, err := hostenv.HostConnect(cctx, deps, h, "")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	defer conn.Close()
+	if conn.Hello.Caller.Role != protocol.RoleOperator {
+		return nil, base.Failed("run: op container rm "+h.Name+" --destroy --yes", "cannot check sessions of %q: node rates door %s, not operator", h.Name, conn.Hello.Caller.Role)
+	}
+	var rows struct {
+		Sessions []struct {
+			Name  string         `json:"name"`
+			State protocol.State `json:"state"`
+		} `json:"sessions"`
+	}
+	if err := conn.Call(cctx, "ps", struct{}{}, &rows); err != nil {
+		return nil, err
+	}
+	var live []string
+	for _, row := range rows.Sessions {
+		if !row.State.Ended() {
+			live = append(live, row.Name)
+		}
+	}
+	return live, nil
+}
+
+// StopIdlePinnedWorker stops one running driver:* worker with zero live sessions to free a worker slot,
+// keeping its disk and host row intact. It returns the stopped host name, or "" and the <host>/<session>
+// of each live session in the running driver workers it skipped.
+func StopIdlePinnedWorker(ctx context.Context, deps base.Deps, excludeName string) (stopped string, busy []string, err error) {
+	file, err := hostenv.HostLoad(deps)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, h := range file.Hosts {
+		c := h.Container
+		if h.Kind != hosts.KindContainer || c == nil || !c.Worker || c.Starting || h.Name == excludeName {
+			continue
+		}
+		if _, isDriver := driver.ParseEngine(c.RuntimeName()); !isDriver {
+			continue
+		}
+		rt, err := hostenv.HostRuntime(deps, h)
+		if err != nil {
+			continue
+		}
+		info, err := rt.Inspect(ctx, h.Name)
+		if err != nil || info.State != "running" {
+			continue
+		}
+		live, err := WorkerLiveSessions(ctx, deps, h)
+		if err != nil {
+			continue
+		}
+		if len(live) > 0 {
+			for _, s := range live {
+				busy = append(busy, h.Name+"/"+s)
+			}
+			continue
+		}
+		if err := rt.Stop(ctx, h.Name); err != nil {
+			continue
+		}
+		return h.Name, nil, nil
+	}
+	return "", busy, nil
+}
+
+// DestroyPinnedWorker destroys an idle pinned worker VM/container and removes its host row for --refresh.
+// Refuses with exit 1 if a live session is still running inside it.
+func DestroyPinnedWorker(ctx context.Context, deps base.Deps, h hosts.Host) error {
+	live, err := WorkerLiveSessions(ctx, deps, h)
+	if err != nil {
+		var be *base.Error
+		if errors.As(err, &be) {
+			return be
+		}
+		return base.Failed("check host "+h.Name+" and try again", "cannot check sessions on %s: %v", h.Name, err)
+	}
+	if len(live) > 0 {
+		return base.Failed("stop the running session first, then run op start --refresh again", "cannot refresh %s: a session is still running", h.Name)
+	}
+	_, joined, meshErr := mesh.LoadConfig(deps.StateDir)
+	if _, err := removeRetired(ctx, deps, h, joined, meshErr, ""); err != nil {
+		var be *base.Error
+		if errors.As(err, &be) {
+			return be
+		}
+		return base.Failed("run: op container rm "+h.Name+" --destroy --yes", "cannot refresh %s: %v", h.Name, err)
+	}
+	return nil
+}
+
 // RetireIdleWorkers removes safe, unassigned workers named in names. It takes the launch lock itself.
+// Pinned driver:* workers are kept warm for project reuse and never destroyed here.
 func RetireIdleWorkers(ctx context.Context, deps base.Deps, names map[string]bool) (WorkerSweep, error) {
 	if len(names) == 0 {
 		return WorkerSweep{}, nil
@@ -295,6 +416,9 @@ func RetireIdleWorkers(ctx context.Context, deps base.Deps, names map[string]boo
 	defer unlock()
 	return retireMatching(ctx, deps, func(h hosts.Host) bool {
 		c := h.Container
+		if _, isDriver := driver.ParseEngine(c.RuntimeName()); isDriver {
+			return false
+		}
 		return c.Worker && c.Topic == "" && !c.Starting && names[h.Name]
 	})
 }
@@ -330,10 +454,13 @@ func retireMatching(ctx context.Context, deps base.Deps, match func(hosts.Host) 
 }
 
 // retireWorker removes a worker. With force it goes on past work that is not pushed and returns a warning naming it.
-// For VM workers without force, unpushed /work is archived to <state>/kept-work/ so the VM, TAP, disks, and tailnet entry are still released.
+// For VM workers without force, unpushed /work is archived to <state>/kept-work/ so the VM, disks, and tailnet entry are still released.
 func retireWorker(ctx context.Context, deps base.Deps, h hosts.Host, joined bool, meshErr error, force bool) (RetiredWorker, string, error) {
 	rt, err := hostenv.HostRuntime(deps, h)
 	if err != nil {
+		return RetiredWorker{}, "", err
+	}
+	if h, err = withoutMountedDir(deps, h); err != nil {
 		return RetiredWorker{}, "", err
 	}
 	var warning, savedWork string
@@ -360,6 +487,20 @@ func retireWorker(ctx context.Context, deps base.Deps, h hosts.Host, joined bool
 	}
 	retired, err := removeRetired(ctx, deps, h, joined, meshErr, savedWork)
 	return retired, warning, err
+}
+
+// withoutMountedDir is h with no host folder to compare its commits with when another worker mounts that folder.
+func withoutMountedDir(deps base.Deps, h hosts.Host) (hosts.Host, error) {
+	file, err := hostenv.HostLoad(deps)
+	if err != nil {
+		return h, err
+	}
+	if _, ok := projecthost.MountedBy(file, h.Container.Dir, h.Name); ok {
+		c := *h.Container
+		c.Dir = ""
+		h.Container = &c
+	}
+	return h, nil
 }
 
 // removeRetired ends a retired worker once its work check has passed: it fails on a mesh error, deletes

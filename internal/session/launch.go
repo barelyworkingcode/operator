@@ -71,6 +71,7 @@ func (r inProcess) Start(ctx context.Context, rec *Record, a adapter.Adapter, re
 		rec: rec, a: a, logger: r.logger, cmd: cmd, stdin: stdin, pgid: cmd.Process.Pid, group: group,
 		exited: make(chan struct{}), pumpDone: make(chan struct{}), done: make(chan struct{}),
 	}
+	rec.backlog.Store(0)
 	if err := r.recordStarted(rec, cmd.Process.Pid, "session.start", "harness"); err != nil {
 		p.cleanupStart()
 		pr.Close()

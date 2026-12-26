@@ -16,14 +16,20 @@
 <body>
 <header class="top">
   <span class="brand"><b>op</b> workspace</span>
+  <nav id="modes" class="modes" aria-label="Workspace mode">
+    <button type="button" class="tbtn" data-mode="pulse" aria-pressed="false">Pulse</button>
+    <button type="button" class="tbtn" data-mode="workspace" aria-pressed="true">Workspace</button>
+    <button type="button" class="tbtn" data-mode="triage" aria-pressed="false">Triage</button>
+    <button type="button" class="tbtn" data-mode="mesh" aria-pressed="false">Mesh</button>
+  </nav>
   <nav class="crumbs" id="crumbs" aria-label="Zoom level"></nav>
-  <button class="tbtn" id="keysBtn" title="Change the keys that step between sessions">Keys</button>
   <button class="tbtn" id="outBtn" title="Zoom out (Esc)">Zoom out</button>
-  <button type="button" class="tbtn ibtn" id="helpBtn" title="Help" aria-label="Help" aria-expanded="false" aria-controls="helpPanel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><path d="M9.3 9.5a2.8 2.8 0 0 1 5.4.9c0 1.9-2.7 2.3-2.7 4"/><circle cx="12" cy="17.6" r=".9" fill="currentColor" stroke="none"/></svg></button>
+  <button type="button" class="tbtn ibtn" id="flagBtn" title="Report a problem" aria-label="Report a problem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4M5 4c4.5-2.2 9.5 2.2 14 0v10c-4.5 2.2-9.5-2.2-14 0"/></svg></button>
   <button type="button" class="tbtn ibtn" id="gearBtn" title="Settings" aria-label="Settings" aria-expanded="false" aria-controls="settingsPanel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
 </header>
 <div class="recon" id="recon" role="status" hidden>Connecting…</div>
 <main id="ws" aria-live="polite"></main>
+<section id="modeview" hidden></section>
 <div id="frames"></div>
 <div class="toast" id="toast" role="status"></div>
 <script src="/static/terminal.js"></script>
@@ -36,9 +42,14 @@
 <script src="/static/page-voice.js"></script>
 <script src="/static/page-panes.js"></script>
 <script src="/static/page-tree.js"></script>
+<script src="/static/page-modes.js"></script>
+<script src="/static/page-pulse.js"></script>
+<script src="/static/page-mesh-graph.js"></script>
 <script src="/static/page-images.js"></script>
 <script src="/static/page-actions.js"></script>
 <script src="/static/page-panel.js"></script>
+<script src="/static/page-report.js"></script>
+<script src="/static/themes.js"></script>
 <script src="/static/page-settings.js"></script>
 <script src="/static/backdrop.js"></script>
 <script src="/static/help-data.js"></script>

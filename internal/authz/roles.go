@@ -43,7 +43,7 @@ var (
 	leadStart = Rule{Roles: []string{kindLead}}
 	// chiefOnly: the chief and the owner.
 	chiefOnly = Rule{}
-	// nodeOnly: a worker or host node's own plumbing call (credential slots).
+	// nodeOnly: a worker or host node's own plumbing call (credential slots, shared ports).
 	nodeOnly = Rule{Roles: []string{kindWorkerNode, kindHostNode}}
 	// hostNodeOnly: a pinned host node's own pull of its config.
 	hostNodeOnly = Rule{Roles: []string{kindHostNode}}
@@ -62,18 +62,21 @@ var roles = map[string]Rule{
 	"ask": anyCaller, "send": anyCaller,
 	"login.begin": anyCaller, "login.wait": anyCaller, "login.status": anyCaller,
 
+	// A container worker's own jobs. The service handlers admit only the services its project is granted.
+	"service.list": anyCaller, "service.result": anyCaller, "service.submit": {Roles: []string{kindWorker}}, "service.cancel": {Roles: []string{kindWorker}},
+
 	// Reads.
 	"peek": leadRead, "transcript": leadRead, "image": leadRead, "asset": leadRead, "assets": leadRead, "watch": leadRead,
-	"wait": leadRead, "events": leadRead, "changes": leadRead, "logs": leadRead, "stats": leadRead, "trace": leadRead, "questions": leadRead,
+	"wait": leadRead, "wait.async": leadRead, "events": leadRead, "changes": leadRead, "logs": leadRead, "stats": leadRead, "trace": leadRead, "questions": leadRead,
 	"node.stats": leadRead, "node.jobs": leadRead, "node.upgrade_status": leadRead, "tools": leadRead, "mesh.peers": leadRead, "notify.log": leadRead,
 	"project.ls": leadRead, "project.plan": leadRead, "mockup.list": leadRead, "refusals": leadRead, "asks": leadRead,
-	"service.list": leadRead, "service.result": leadRead, "topic.show": leadRead, "topic.ls": leadRead, "topic.audit": leadRead,
+	"topic.show": leadRead, "topic.ls": leadRead, "topic.audit": leadRead,
 	"agent.ls": leadRead, "agent.show": leadRead, "mcp.ls": leadRead, "mcp.endpoint": leadRead, "mcp.state": leadRead,
 	"grant.ls": leadRead, "pairs": leadRead, "usage": leadRead,
 
 	// A lead's own topic.
 	"start": leadStart, "resume": leadOwn, "stop": leadOwn, "kill": leadOwn, "cancel": leadOwn, "answer": leadOwn,
-	"topic.new": leadStart, "topic.done": leadOwn, "topic.log": leadOwn, "topic.record": leadOrNode, "topic.join": leadOwn,
+	"topic.new": leadStart, "topic.done": leadOwn, "topic.log": leadOwn, "topic.summary": leadOwn, "topic.record": leadOrNode, "topic.join": leadOwn,
 	// A lead's node tells the peer that holds its worker to bind, stop, reap and audit it: the topic coordinator's calls.
 	"topic.bind": leadOwn, "topic.stop": leadOrHost, "topic.reap": leadOrHost, "topic.audit.record": leadOrNode,
 	"worker.retire": leadOwn,
@@ -82,21 +85,23 @@ var roles = map[string]Rule{
 	"echo": chiefOnly, "probe": chiefOnly, "attach": chiefOnly, "terminal": chiefOnly, "slash": chiefOnly, "clear": chiefOnly,
 	"shell": chiefOnly, "project.start": chiefOnly, "project.put": chiefOnly, "project.rm": chiefOnly,
 	"mesh.join": chiefOnly, "mesh.leave": chiefOnly, "mesh.check": chiefOnly, "notify.start": chiefOnly, "notify.test": chiefOnly,
-	"notify.send": chiefOnly, "page.start": chiefOnly, "page.focus": chiefOnly, "page.link": chiefOnly, "page.apps": chiefOnly, "page.apps.rm": chiefOnly, "mockup.open": chiefOnly,
+	"notify.send": chiefOnly, "page.start": chiefOnly, "page.focus": chiefOnly, "page.link": chiefOnly, "page.apps": chiefOnly, "page.apps.rm": chiefOnly, "mockup.open": chiefOnly, "page.open": chiefOnly, "file.read": chiefOnly, "file.write": chiefOnly,
 	"topic.reopen": chiefOnly, "topic.release": chiefOnly, "topic.rename": chiefOnly,
-	"mcp.hold": chiefOnly, "mcp.put": chiefOnly, "mcp.rm": chiefOnly, "mcp.run": chiefOnly,
+	"mcp.hold": chiefOnly, "mcp.put": chiefOnly, "mcp.rm": chiefOnly, "mcp.run": chiefOnly, "mcp.call": chiefOnly,
 	// A pinned node relays its project sessions' MCP lists and calls to the chief, which checks and records them.
 	"mcp.relay.tools": hostNodeOnly, "mcp.relay.call": hostNodeOnly,
-	"service.submit": chiefOnly, "service.put": chiefOnly, "service.cancel": chiefOnly,
-	"config.pull": hostNodeOnly, "config.facts": chiefOnly, "config.sync": chiefOnly, "config.nudge": chiefOnly, "config.get": chiefOnly, "secret.get": chiefOnly, "credential.get": nodeOnly, "credential.put": nodeOnly,
+	"service.put": chiefOnly,
+	"config.pull": hostNodeOnly, "config.facts": chiefOnly, "config.sync": chiefOnly, "config.nudge": chiefOnly, "config.get": chiefOnly, "secret.get": chiefOnly, "credential.get": nodeOnly, "credential.put": nodeOnly, "usage.observe": nodeOnly,
 	"tool.config.put": chiefOnly, "tool.config.rm": chiefOnly, "tool.config.default": chiefOnly,
 	"grant.put": chiefOnly, "grant.rm": chiefOnly, "credential.rotate": chiefOnly, "owner.allow": chiefOnly,
 	"node.restart": chiefOnly, "node.down": chiefOnly, "node.set": chiefOnly,
 	// The node that made a worker clones, reads and archives its /work over the host door; the handlers admit nothing else.
 	"worker.clone": chiefOnly, "worker.status": chiefOnly, "worker.archive": chiefOnly,
-	"node.sweep": chiefOnly, "template.build": chiefOnly, "container.run": chiefOnly, "node.jobs.run": chiefOnly, "pair": chiefOnly, "unpair": chiefOnly, "pairs.prune": chiefOnly,
+	"node.sweep": chiefOnly, "container.run": leadOwn, "node.jobs.run": chiefOnly, "pair": chiefOnly, "unpair": chiefOnly, "pairs.prune": chiefOnly,
 	"passkey.add": chiefOnly, "passkey.recovery": chiefOnly, "approve": chiefOnly,
-	"goal.add": chiefOnly, "goal.ls": chiefOnly, "goal.done": chiefOnly, "goal.rm": chiefOnly,
+	"goal.add": chiefOnly, "goal.ls": chiefOnly, "goal.done": chiefOnly, "goal.rm": chiefOnly, "schedule.add": chiefOnly, "schedule.ls": chiefOnly, "schedule.rm": chiefOnly, "schedule.run": chiefOnly, "snapshot": chiefOnly,
+	"port.add": chiefOnly, "port.ls": chiefOnly, "port.rm": chiefOnly, "port.dial": nodeOnly,
+	"share.add": chiefOnly, "share.ls": nodeOnly, "share.enable": chiefOnly, "share.disable": chiefOnly, "share.rm": chiefOnly,
 }
 
 // Known reports whether a method has a row. serve refuses to register a method without one.

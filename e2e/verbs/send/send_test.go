@@ -303,8 +303,44 @@ func slashAgy(t *testing.T, op1 *fx.Node) {
 		for _, c := range list.Commands {
 			names[c.Name] = true
 		}
-		if names["cancel"] || !names["stop"] {
-			t.Fatalf("slash --list: want stop and no cancel for agy: %+v", list.Commands)
+		if names["cancel"] || !names["stop"] || !names["clear"] {
+			t.Fatalf("slash --list: want stop and clear and no cancel for agy: %+v", list.Commands)
+		}
+
+		// agy refuses /clear on its input, so op starts it again on a new conversation.
+		recall := func() string {
+			op1.MustOp(t, "send", "local/"+w, "standin recall")
+			var d struct{ Reply string }
+			op1.MustOpJSON(t, &d, "wait", w, "--json", "--timeout", "30s")
+			return strings.TrimSpace(d.Reply)
+		}
+		op1.MustOp(t, "send", "local/"+w, "/clear")
+		if s := op1.MustOp(t, "stats", w, "--json"); strings.Contains(s.Stdout, `"context"`) || strings.Contains(s.Stdout, `"tier":"1h"`) {
+			t.Fatalf("stats after /clear: want no context and no cache tier: %s", s.Stdout)
+		}
+		if r := recall(); r != "recall:" {
+			t.Fatalf("recall after send /clear = %q, want no earlier line", r)
+		}
+		var tr struct{ Entries []struct{ Kind, Text string } }
+		op1.PipeRPC(t, "transcript", map[string]any{"name": w}, &tr)
+		marker := false
+		for _, e := range tr.Entries {
+			marker = marker || (e.Kind == "marker" && e.Text == "/clear")
+			if strings.Contains(e.Text, "echo: /clear") {
+				t.Fatalf("transcript: /clear reached agy: %+v", tr.Entries)
+			}
+		}
+		if !marker {
+			t.Fatalf("transcript: want a /clear marker: %+v", tr.Entries)
+		}
+		op1.MustOp(t, "send", "local/"+w, "standin prompt-has Report to chief")
+		op1.MustOpJSON(t, &doc, "wait", w, "--json", "--timeout", "30s")
+		if doc.Reply != "prompt:yes" {
+			t.Fatalf("prompt-has after /clear = %q, want prompt:yes", doc.Reply)
+		}
+		op1.MustOp(t, "slash", w, "/clear")
+		if r := recall(); r != "recall:" {
+			t.Fatalf("recall after slash /clear = %q, want no earlier line", r)
 		}
 	})
 }

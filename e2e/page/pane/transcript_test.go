@@ -50,6 +50,7 @@ func TestTranscriptFolds(t *testing.T) {
 			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"claude prose one"}]}}`,
 			use("tu-1", "Bash", `{"command":"echo fold-one"}`), res("tu-1", "out-one"),
 			use("tu-2", "Read", `{"file_path":"/tmp/fold-two"}`), res("tu-2", "out-two"),
+			use("tu-3", "Bash", `{"command":"echo run-three"}`), res("tu-3", "out-three"),
 			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"claude prose two"}]}}`,
 			use("toolu_1", "Bash", `{"command":"echo live-call"}`), res("toolu_1", "claude tool out"),
 			wrap("op-notice", `from="op" role="monitor" node="local"`, "notice: finished"),
@@ -58,11 +59,14 @@ func TestTranscriptFolds(t *testing.T) {
 			fmt.Sprintf(`{"type":"user","isMeta":true,"message":{"role":"user","content":[{"type":"text","text":%q}]}}`, skill),
 		}
 		dir := t.TempDir()
-		path, cpath := filepath.Join(dir, "journal"), filepath.Join(dir, "commit")
+		path, cpath, rpath := filepath.Join(dir, "journal"), filepath.Join(dir, "commit"), filepath.Join(dir, "run")
 		if err := os.WriteFile(cpath, []byte(strings.Join(journal[:2], "\n")+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(strings.Join(journal[2:], "\n")+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(rpath, []byte(strings.Join(journal[2:8], "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(strings.Join(journal[8:], "\n")+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		mkFifo := func(label string) (string, func()) {
@@ -82,13 +86,14 @@ func TestTranscriptFolds(t *testing.T) {
 		}
 		sfifo, releaseStream := mkFifo("claude-stream")
 		kfifo, releaseCommit := mkFifo("claude-commit")
+		rfifo, releaseRun := mkFifo("claude-run")
 		cfifo, releaseClaude := mkFifo("claude-hold")
-		op1.MustOp(t, "send", name, "standin journal "+spath+"\nstandin hold "+sfifo+"\nstandin journal "+cpath+"\nstandin hold "+kfifo+"\nstandin journal "+path+"\nstandin hold "+cfifo)
+		op1.MustOp(t, "send", name, "standin journal "+spath+"\nstandin hold "+sfifo+"\nstandin journal "+cpath+"\nstandin hold "+kfifo+"\nstandin journal "+rpath+"\nstandin hold "+rfifo+"\nstandin journal "+path+"\nstandin hold "+cfifo)
 		op1.WaitState(t, name, "busy")
 		tab, pane := v.OpenPane(t, op1, name)
 		checkClaudeOrder := func() {
 			tab.Wait(t, `(a) => { const els=[...document.querySelectorAll(a.s)], i1=els.findIndex(e=>e.matches(".msg.agent")&&e.textContent.includes(a.p1)), ifold=els.findIndex((e,i)=>i>i1&&e.matches(".foldrow")&&e.textContent.includes(a.fold)), i2=els.findIndex((e,i)=>i>ifold&&e.matches(".msg.agent")&&e.textContent.includes(a.p2)); return i1>=0&&ifold>i1&&i2>ifold }`,
-				map[string]string{"s": pane + " .log .msg.agent, " + pane + " .log .toolfold > .foldrow", "p1": "claude prose one", "fold": "2 tool calls · Bash, Read", "p2": "claude prose two"})
+				map[string]string{"s": pane + " .log .msg.agent, " + pane + " .log .toolfold > .foldrow", "p1": "claude prose one", "fold": "3 tool calls · Bash, Read", "p2": "claude prose two"})
 		}
 		tab.Wait(t, `(s) => !!document.querySelector(s)?.textContent.includes("working")`, pane+" .log")
 		tab.Wait(t, `(s) => !!document.querySelector(s)?.textContent.includes("claude prose one")`, pane+" .log .msg.agent.streaming")
@@ -96,8 +101,22 @@ func TestTranscriptFolds(t *testing.T) {
 		releaseStream()
 		tab.Wait(t, proseOnce, pane+" .log")
 		releaseCommit()
-		underCall := `(a) => { const l=document.querySelector(a.log); return !!l && l.textContent.includes("working") && [...l.querySelectorAll(".callline")].some(c => c.textContent.includes(a.call) && !!c.closest(".callwrap")?.querySelector(".callresult")?.textContent.includes(a.res)) }`
+		// Active trailing tool run while busy: single collapsed row with running summary, zero call cards below; tap expands and collapses.
+		activeFold := pane + ` .toolfold[data-active="1"]`
+		activeRow := activeFold + " > .foldrow"
+		tab.WaitText(t, activeRow, "3 tool calls · running Bash: echo run-three…")
+		tab.Wait(t, `(s) => { const f=document.querySelector(s), r=f?.querySelector(":scope > .foldrow"), cs=r&&getComputedStyle(r); return !!r && r.getAttribute("aria-expanded")==="false" && cs.whiteSpace==="nowrap" && cs.textOverflow==="ellipsis" }`, activeFold)
+		if n := tab.Count(t, activeFold+" .callline"); n != 0 {
+			t.Fatalf("active collapsed fold shows %d calls before a tap", n)
+		}
+		tab.Tap(t, activeRow)
+		tab.Wait(t, `(s) => document.querySelector(s+" > .foldrow")?.getAttribute("aria-expanded")==="true" && document.querySelectorAll(s+" .callline").length===3`, activeFold)
+		tab.Tap(t, activeRow)
+		tab.Wait(t, `(s) => document.querySelector(s+" > .foldrow")?.getAttribute("aria-expanded")==="false" && document.querySelectorAll(s+" .callline").length===0`, activeFold)
+		releaseRun()
+		underCall := `(a) => { const l=document.querySelector(a.log); return !!l && l.textContent.includes("working") && [...l.querySelectorAll(".callline")].some(c => c.textContent.includes(a.call) && !c.closest(".toolfold") && !!c.closest(".callwrap")?.querySelector(".callresult")?.textContent.includes(a.res)) }`
 		tab.Wait(t, underCall, map[string]string{"log": pane + " .log", "call": "echo live-call", "res": "claude tool out"})
+		tab.Wait(t, `(s) => { const f=document.querySelector(s); return !!f && f.dataset.active==="0" && f.querySelectorAll(".callline").length===0 }`, pane+" .toolfold")
 		checkClaudeOrder()
 		releaseClaude()
 		var lines []string
@@ -115,15 +134,16 @@ func TestTranscriptFolds(t *testing.T) {
 		fold := pane + " .toolfold"
 		tab.WaitSel(t, fold)
 		row := fold + " > .foldrow"
-		tab.WaitText(t, row, "2 tool calls · Bash, Read")
+		tab.WaitText(t, row, "3 tool calls · Bash, Read")
 		if n := tab.Count(t, fold+" .callline"); n != 0 {
 			t.Fatalf("the fold shows %d calls before a tap", n)
 		}
 		tab.Tap(t, row)
-		tab.Wait(t, `(s) => document.querySelectorAll(s).length === 2`, fold+" .callline")
+		tab.Wait(t, `(s) => document.querySelectorAll(s).length === 3`, fold+" .callline")
 		for i, want := range []struct{ line, in, out string }{
 			{"Bash: echo fold-one", "echo fold-one", "out-one"},
 			{"Read: /tmp/fold-two", "/tmp/fold-two", "out-two"},
+			{"Bash: echo run-three", "echo run-three", "out-three"},
 		} {
 			if !hasLine(lines, want.line) {
 				t.Fatalf("op peek holds no line %q: %q", want.line, lines)
@@ -214,11 +234,13 @@ func TestTranscriptFolds(t *testing.T) {
 			`{"event":"step_update","step_update":{"step_index":13,"state":"ACTIVE","step_type":"agent_response","text_delta":"agy prose two"}}`,
 			`{"event":"step_update","step_update":{"step_index":13,"state":"DONE","step_type":"agent_response"}}`,
 			agyTool(14, "echo a3"),
+			`{"event":"step_update","step_update":{"step_index":15,"state":"ACTIVE","step_type":"subagent","tool_info":{"name":"invoke_subagent","parameters":{"Subagents":[{"TypeName":"researcher","Prompt":"read x"}]}}}}`,
 		)
+		aj4 := writeAgyJ("agy4", `{"event":"step_update","step_update":{"step_index":15,"state":"DONE","step_type":"subagent","tool_info":{"name":"invoke_subagent","output":"sub done"}}}`)
 		af1, relA1 := mkFifo("agy-f1")
 		af2, relA2 := mkFifo("agy-f2")
 		af3, relA3 := mkFifo("agy-f3")
-		op1.MustOp(t, "send", agyName, fmt.Sprintf("agy final\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s", aj1, af1, aj2, af2, aj3, af3))
+		op1.MustOp(t, "send", agyName, fmt.Sprintf("agy final\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s\nstandin journal %s\nstandin hold %s\nstandin journal %s", aj1, af1, aj2, af2, aj3, af3, aj4))
 		op1.WaitState(t, agyName, "busy")
 
 		// Live streaming before DONE: first text_delta renders in .msg.agent.streaming while working; second updates the same DOM node in place.
@@ -253,11 +275,15 @@ func TestTranscriptFolds(t *testing.T) {
 			t.Fatalf("committed agy prose one rendered %d times, want 1", proseOneCount)
 		}
 		atab.Wait(t, underCall, map[string]string{"log": apane + " .log", "call": "echo a3", "res": "ok"})
+		// An agy subagent step is its own panel with its type, running while open.
+		agySub := apane + ` .log .subagent[data-pid$="step-15"]`
+		atab.Wait(t, `(s) => { const e=document.querySelector(s), h=e?.querySelector(":scope > .subhead"); return !!h && !e.closest(".toolfold") && h.textContent.includes("researcher") && !h.querySelector(".subrun").hidden }`, agySub)
 
 		relA3()
 		op1.WaitState(t, agyName, "idle")
 		atab.Wait(t, `(a) => { if(document.querySelectorAll(a.st).length!==0) return false; const els=[...document.querySelectorAll(a.s)], i1=els.findIndex(e=>e.matches(".msg.agent")&&e.textContent.includes(a.p1)), i2=els.findIndex((e,i)=>i>i1&&e.matches(".foldrow")&&e.textContent.includes(a.fold)), i3=els.findIndex((e,i)=>i>i2&&e.matches(".msg.agent")&&e.textContent.includes(a.p2)), i4=els.findIndex((e,i)=>i>i3&&!e.matches(".msg.agent")&&e.textContent.includes(a.t3)), i5=els.findIndex((e,i)=>i>i4&&e.matches(".msg.agent")&&e.textContent.includes(a.fin)); return i1>=0&&i2>i1&&i3>i2&&i4>i3&&i5>i4 }`,
 			map[string]string{"st": streamSel, "s": agySel, "p1": "agy prose one", "fold": "2 tool calls · bash", "p2": "agy prose two", "t3": "bash", "fin": "echo: agy final"})
+		atab.Wait(t, `(s) => { const e=document.querySelector(s); return !!e && e.querySelector(":scope > .subhead .subrun").hidden && e.querySelector(":scope > .callresult").textContent.includes("sub done") }`, agySub)
 		var finCount int
 		atab.Eval(t, `[...document.querySelectorAll(`+page.JS(apane+" .log .msg.agent")+`)].filter(e => e.textContent.includes("echo: agy final")).length`, &finCount)
 		if finCount != 1 {
@@ -265,6 +291,93 @@ func TestTranscriptFolds(t *testing.T) {
 		}
 		if n := atab.Count(t, streamSel); n != 0 {
 			t.Fatalf("streaming agy node still present after turn end: %d", n)
+		}
+
+		// evidence: reusing step_index across conversations (c1 subagent, c2 run_command at 51) and legacy shared step-52 must not mislabel or duplicate on live re-render.
+		aj5 := writeAgyJ("agy5",
+			`{"event":"init","conversation_id":"c1"}`,
+			`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":51,"state":"ACTIVE","step_type":"subagent"}}`,
+			`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":51,"state":"DONE","step_type":"subagent","tool_info":{"output":"c1 done"}}}`,
+			`{"event":"init","conversation_id":"c2"}`,
+			`{"event":"step_update","step_update":{"conversation_id":"c2","step_index":51,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo reuse"}}}}`,
+			`{"event":"step_update","step_update":{"conversation_id":"c2","step_index":51,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo reuse"},"output":"reused ok"}}}`,
+			`{"event":"init"}`,
+			`{"event":"step_update","step_update":{"step_index":52,"state":"ACTIVE","step_type":"subagent"}}`,
+			`{"event":"step_update","step_update":{"step_index":52,"state":"DONE","step_type":"subagent","tool_info":{"output":"leg1"}}}`,
+			`{"event":"init"}`,
+			`{"event":"step_update","step_update":{"step_index":52,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo legacy"}}}}`,
+			`{"event":"step_update","step_update":{"step_index":52,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo legacy"},"output":"leg2"}}}`,
+			`{"event":"init","conversation_id":"c3:step-7"}`,
+			`{"event":"step_update","step_update":{"conversation_id":"c3:step-7","step_index":53,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo delim"},"output":"delim ok"}}}`,
+		)
+		aj6 := writeAgyJ("agy6",
+			`{"event":"step_update","step_update":{"step_index":54,"state":"ACTIVE","step_type":"agent_response","text_delta":"after reuse"}}`,
+			`{"event":"step_update","step_update":{"step_index":54,"state":"DONE","step_type":"agent_response"}}`,
+		)
+		af4, relA4 := mkFifo("agy-f4")
+		op1.MustOp(t, "send", agyName, fmt.Sprintf("reuse done\nstandin journal %s\nstandin hold %s\nstandin journal %s", aj5, af4, aj6))
+		atab.Wait(t, underCall, map[string]string{"log": apane + " .log", "call": "run_command: echo reuse", "res": "reused ok"})
+		relA4()
+		op1.WaitState(t, agyName, "idle")
+		atab.Wait(t, `(a) => [...document.querySelectorAll(a.s)].some(e => e.textContent.includes(a.want))`,
+			map[string]string{"s": apane + " .log .msg.agent", "want": "after reuse"})
+		var tr struct {
+			Entries []struct {
+				N        int    `json:"n"`
+				ID       string `json:"id"`
+				Tool     string `json:"tool"`
+				Subagent string `json:"subagent"`
+			} `json:"entries"`
+			Subagents map[string]struct {
+				Type string `json:"type"`
+			} `json:"subagents"`
+		}
+		op1.PipeRPC(t, "transcript", map[string]any{"name": agyName, "fold_subagents": true}, &tr)
+		var sawC1, sawC2 bool
+		callN := map[string]int{}
+		for _, e := range tr.Entries {
+			if e.ID == "c1:step-51" && e.Subagent == "invoke_subagent" {
+				sawC1 = true
+			}
+			if e.ID == "c2:step-51" && e.Tool == "run_command" && e.Subagent == "" {
+				sawC2 = true
+			}
+			if e.Tool == "run_command" {
+				callN[e.ID] = e.N
+			}
+		}
+		if !sawC1 || !sawC2 || tr.Subagents["c1:step-51"].Type != "invoke_subagent" || tr.Subagents["c2:step-51"].Type != "" {
+			t.Fatalf("folded transcript c1/c2 step-51 = (sawC1=%v sawC2=%v subagents=%+v)", sawC1, sawC2, tr.Subagents)
+		}
+		for _, want := range []struct{ id, in, out string }{
+			{"c2:step-51", "echo reuse", "reused ok"},
+			{"step-52", "echo legacy", "leg2"},
+			{"c3:step-7:step-53", "echo delim", "delim ok"},
+		} {
+			var cd struct {
+				Entries []struct {
+					Input   string `json:"input"`
+					Output  string `json:"output"`
+					Pending bool   `json:"pending"`
+				} `json:"entries"`
+			}
+			op1.PipeRPC(t, "transcript", map[string]any{"name": agyName, "call": callN[want.id]}, &cd)
+			if len(cd.Entries) != 1 || cd.Entries[0].Input != want.in || cd.Entries[0].Output != want.out || cd.Entries[0].Pending {
+				t.Fatalf("call detail %s (n=%d) = %+v, want %q / %q pending=false", want.id, callN[want.id], cd.Entries, want.in, want.out)
+			}
+		}
+		var reuseCounts struct{ Call, Sub, C1Sub, LegSub int }
+		atab.Eval(t, `(() => {
+			const log = document.querySelector(`+page.JS(apane+" .log")+`);
+			return {
+				Call: [...log.querySelectorAll(".callline")].filter(e => e.textContent.includes("run_command: echo reuse")).length,
+				Sub: [...log.querySelectorAll(".subagent")].filter(e => e.textContent.includes("echo reuse")).length,
+				C1Sub: log.querySelectorAll('.subagent[data-pid="c1:step-51"]').length,
+				LegSub: log.querySelectorAll('.subagent[data-pid="step-52"]').length,
+			};
+		})()`, &reuseCounts)
+		if reuseCounts.Call != 1 || reuseCounts.Sub != 0 || reuseCounts.C1Sub != 1 || reuseCounts.LegSub != 2 {
+			t.Fatalf("reused step_index render counts = %+v, want Call=1 Sub=0 C1Sub=1 LegSub=2", reuseCounts)
 		}
 		atab.Close()
 		testSubagentPanels(t, v, op1, mkFifo)
@@ -320,7 +433,7 @@ func testSubagentPanels(t *testing.T, v *page.View, op1 *fx.Node, mkFifo func(st
 	stab.Wait(t, `(a) => {
 		const chk = (s, type, desc, cnt) => {
 			const e = document.querySelector(s), h = e?.querySelector(":scope > .subhead"), b = e?.querySelector(":scope > .subbody"), r = h?.querySelector(".subrun");
-			return !!e && !e.closest(".toolfold") && h?.getAttribute("aria-expanded")==="false" && h.textContent.includes(type) && h.textContent.includes(desc) && h.textContent.includes(cnt) && !!r && !r.hidden && b?.children.length===0;
+			return !!e && !e.closest(".toolfold") && h?.getAttribute("aria-expanded")==="false" && h.textContent.includes(type) && h.textContent.includes(desc) && !h.textContent.includes("Agent:") && h.textContent.includes(cnt) && !!r && !r.hidden && b?.children.length===0;
 		};
 		return chk(a.exp, "Explore", "Sweep transcript code", "3 calls") && chk(a.rev, "code-reviewer", "Check wire", "1 call");
 	}`, map[string]string{"exp": exp, "rev": rev})

@@ -243,7 +243,7 @@ func (m *Manager) toTerminal(ctx context.Context, name string, spec TerminalSpec
 	if err := e.run.Release(ctx); err != nil {
 		return nil, false, failed(err)
 	}
-	e.termCursor = terminalLogCursor(e.rec, a)
+	e.termCursor, e.termConv = terminalLogCursor(e.rec, a), logConversation(e.rec.Meta())
 	tp, err := m.runner.StartTerminal(ctx, e.rec, a, spec, append(slices.Clone(e.secrets), e.configSecrets...))
 	if err != nil {
 		m.log(name, "session.attach", "error", "session "+name+" terminal did not start", trace, err)
@@ -276,12 +276,21 @@ func terminalLogCursor(rec *Record, a adapter.Adapter) int {
 	if !ok {
 		return -1
 	}
-	b, err := os.ReadFile(tl.TerminalLog(os.Environ(), rec.Meta().Conversation))
+	b, err := os.ReadFile(tl.TerminalLog(os.Environ(), logConversation(rec.Meta())))
 	if err != nil {
 		return -1
 	}
 	_, last := tl.TerminalLines(b, -1)
 	return last
+}
+
+// logConversation is the id the tool's own log is kept under: a tool the node names the conversation of
+// (claude) keeps no conversation in meta until it changes, and runs under the session id.
+func logConversation(mt Meta) string {
+	if mt.Conversation != "" {
+		return mt.Conversation
+	}
+	return mt.SessionID
 }
 
 // copyTerminalLog appends to out.jsonl the turns the tool's own log gained after step after. The
@@ -291,7 +300,7 @@ func copyTerminalLog(rec *Record, a adapter.Adapter, after int) error {
 	if !ok {
 		return nil
 	}
-	path := tl.TerminalLog(os.Environ(), rec.Meta().Conversation)
+	path := tl.TerminalLog(os.Environ(), logConversation(rec.Meta()))
 	if path == "" {
 		return nil
 	}
@@ -532,6 +541,7 @@ func (m *Manager) pumpViewer(b *serve.Bytes, rec *Record, tp Terminal, v *Viewer
 				<-tp.Exited()
 				return endTool
 			}
+			v.queued.Add(-int64(len(chunk)))
 			if b.Data(chunk) != nil {
 				return endWrite
 			}
@@ -602,6 +612,7 @@ func flush(b *serve.Bytes, v *Viewer) string {
 			if !open {
 				return endTool
 			}
+			v.queued.Add(-int64(len(chunk)))
 			if b.Data(chunk) != nil {
 				return endWrite
 			}
@@ -641,12 +652,26 @@ func (m *Manager) toHeadless(ctx context.Context, rec *Record, tp Terminal, reas
 	if err != nil {
 		return nil, err
 	}
+	taken := func(id string) bool {
+		for n, o := range m.entries {
+			if n != name && o.rec.Meta().Conversation == id {
+				return true
+			}
+		}
+		return false
+	}
 	if st := rec.Status(); st.StartedAt != nil {
-		if err := adoptTerminalConversation(rec, a, *st.StartedAt); err != nil {
+		if err := adoptTerminalConversation(rec, a, *st.StartedAt, taken); err != nil {
 			m.log(name, "session.attach", "error", "cannot record the conversation the terminal of "+name+" made", trace, err)
 		}
 	}
-	if err := copyTerminalLog(rec, a, e.termCursor); err != nil {
+	// The cursor counts the log of the conversation it was read on. A terminal that made or adopted another
+	// one, or that the session started in, has a log that is new here as a whole.
+	after := e.termCursor
+	if logConversation(rec.Meta()) != e.termConv {
+		after = -1
+	}
+	if err := copyTerminalLog(rec, a, after); err != nil {
 		m.log(name, "session.attach", "error", "cannot copy the turns the terminal of "+name+" logged", trace, err)
 	}
 	if err := m.restartHeadless(ctx, e, a, !tp.Viewers().Typed(), true); err != nil {

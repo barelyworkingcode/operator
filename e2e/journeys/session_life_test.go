@@ -125,41 +125,73 @@ func TestJourneySessionLife(t *testing.T) {
 		// A background run that ends with no turn after it wakes its session: the idle notice above proves a tick took the harness's helpers.
 		op1.MustOp(t, "send", idle, "standin child")
 		waitOK(t, idle)
-		childPid := regexp.MustCompile(`child: pid=(\d+)`)
-		var pid int
-		fx.Eventually(t, 15*time.Second, func() bool {
-			m := childPid.FindStringSubmatch(op1.Op(t, "peek", idle, "-n", "20").Stdout)
-			if m != nil {
-				pid, _ = strconv.Atoi(m[1])
-			}
-			return pid > 0
-		})
-		fx.Eventually(t, 15*time.Second, func() bool {
-			return strings.Contains(op1.Op(t, "logs", idle, "--event", "session.run").Stdout, idle)
-		})
-		turns := func() int {
+		type psRun struct {
+			Command string     `json:"command"`
+			Since   time.Time  `json:"since"`
+			EndedAt *time.Time `json:"ended_at"`
+		}
+		ps := func(name string) (turns int, run *psRun) {
 			var doc struct {
 				Sessions []struct {
 					Name  string `json:"name"`
 					Turns int    `json:"turns"`
+					Run   *psRun `json:"run"`
 				} `json:"sessions"`
 			}
 			op1.MustOpJSON(t, &doc, "ps", "--json")
 			for _, s := range doc.Sessions {
-				if s.Name == idle {
-					return s.Turns
+				if s.Name == name {
+					return s.Turns, s.Run
 				}
 			}
-			return 0
+			return 0, nil
 		}
-		before := turns()
-		child, _ := os.FindProcess(pid)
-		if err := child.Kill(); err != nil {
-			t.Fatalf("kill child %d: %v", pid, err)
+		childPid := regexp.MustCompile(`child: pid=(\d+)`)
+		pidOf := func(name string) (pid int) {
+			fx.Eventually(t, 15*time.Second, func() bool {
+				if m := childPid.FindStringSubmatch(op1.Op(t, "peek", name, "-n", "20").Stdout); m != nil {
+					pid, _ = strconv.Atoi(m[1])
+				}
+				return pid > 0
+			})
+			return pid
 		}
+		kill := func(pid int) {
+			child, _ := os.FindProcess(pid)
+			if err := child.Kill(); err != nil {
+				t.Fatalf("kill child %d: %v", pid, err)
+			}
+		}
+		pid := pidOf(idle)
+		fx.Eventually(t, 15*time.Second, func() bool {
+			return strings.Contains(op1.Op(t, "logs", idle, "--event", "session.run").Stdout, idle)
+		})
+		fx.Eventually(t, 15*time.Second, func() bool {
+			_, run := ps(idle)
+			return run != nil && run.Command != "" && !run.Since.IsZero() && run.EndedAt == nil
+		})
+		before, _ := ps(idle)
+		kill(pid)
 		fx.Eventually(t, 15*time.Second, func() bool {
 			return strings.Contains(op1.Op(t, "logs", idle, "--event", "session.notice").Stdout, "wake")
 		})
-		fx.Eventually(t, 15*time.Second, func() bool { return turns() > before })
+		fx.Eventually(t, 15*time.Second, func() bool {
+			turns, run := ps(idle)
+			return turns > before && run == nil
+		})
+		// A shell session shows the command under its wrapper, then when it ended.
+		sh := fx.Name(t, "jsh")
+		op1.MustOp(t, "start", "local", "shell", "--dir", t.TempDir(), "--name", sh)
+		t.Cleanup(func() { op1.Op(t, "kill", sh) })
+		op1.MustOp(t, "send", sh, "bash -c 'sleep 600 & echo child: pid=$!; wait'")
+		fx.Eventually(t, 15*time.Second, func() bool {
+			_, run := ps(sh)
+			return run != nil && run.Command == "sleep 600" && run.EndedAt == nil
+		})
+		kill(pidOf(sh))
+		fx.Eventually(t, 15*time.Second, func() bool {
+			_, run := ps(sh)
+			return run != nil && run.EndedAt != nil
+		})
 	})
 }

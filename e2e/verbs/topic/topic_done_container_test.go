@@ -17,14 +17,14 @@ import (
 func TestTopicDoneStoppedContainerHost(t *testing.T) {
 	f := fx.Load(t)
 	net := fx.LoopNet(t.TempDir())
-	n := f.StartNode(t, "op4", fx.DockerStub(t), net)
+	n := f.StartNode(t, "op4", net)
 	n.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(n.Home, "chief"))
 	rec := newTopic(t, n, fx.Name(t, "topic"))
 	h, sess := fx.Name(t, "ch"), fx.Name(t, "w")
 
 	state := filepath.Join(n.Home, ".op")
 	hosts := map[string]any{"hosts": []any{map[string]any{"name": h, "kind": "container", "container": map[string]any{
-		"template": "worker", "image": "stand-in", "lifetime": "persistent", "worker": true, "topic": rec.ID, "runtime": "docker",
+		"template": "worker", "image": "stand-in", "lifetime": "persistent", "worker": true, "topic": rec.ID, "runtime": "driver:docker",
 	}}}}
 	b, _ := json.Marshal(hosts)
 	if err := os.WriteFile(filepath.Join(state, "hosts.json"), b, 0o600); err != nil {
@@ -39,11 +39,11 @@ func TestTopicDoneStoppedContainerHost(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	peer, rh := f.StartNode(t, "op4", fx.DockerStub(t), net), fx.Name(t, "rh")
-	pb, _ := json.Marshal(map[string]any{"hosts": []any{map[string]any{"name": rh, "kind": "container", "container": map[string]any{"template": "worker", "image": "stand-in", "lifetime": "persistent", "worker": true, "topic": rec.ID, "runtime": "docker"}}}})
+	peer, rh := f.StartNode(t, "op4", net), fx.Name(t, "rh")
+	pb, _ := json.Marshal(map[string]any{"hosts": []any{map[string]any{"name": rh, "kind": "container", "container": map[string]any{"template": "worker", "image": "stand-in", "lifetime": "persistent", "worker": true, "topic": rec.ID, "runtime": "driver:docker"}}}})
 	_ = os.WriteFile(filepath.Join(peer.Home, ".op", "hosts.json"), pb, 0o600)
 	pwPath := filepath.Join(state, "peer-workers.json")
-	pwb, _ := json.Marshal(map[string]any{rh: map[string]any{"host": rh, "node": peer.Name, "name": rh, "runtime": "docker"}})
+	pwb, _ := json.Marshal(map[string]any{rh: map[string]any{"host": rh, "node": peer.Name, "name": rh, "runtime": "driver:docker"}})
 	_ = os.WriteFile(pwPath, pwb, 0o600)
 	doc["participants"] = []any{map[string]any{"session": h + "/" + sess, "harness": "claude"}, map[string]any{"session": peer.Name + "/" + fx.Name(t, "rw"), "harness": "claude"}}
 	b, _ = json.Marshal(doc)

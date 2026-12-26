@@ -34,7 +34,7 @@ func TestNodeJobsRunOK(t *testing.T) {
 	name := fx.Name(t, "optest-"+f.Run+"-jr")
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
 	sweepDocker(t, "", "run", "--name", name, "--label", sweepNodeLabel+"="+strings.TrimSpace(string(id)),
-		"--label", "com.barelyworkingcode.op.project="+name, "debian:trixie-slim", "true")
+		"--label", sweepDriverLabel, "--label", "com.barelyworkingcode.op.project="+name, "debian:trixie-slim", "true")
 
 	var s jobStatus
 	n.MustOpJSON(t, &s, "node", "jobs", "run", "sweep", "--json")
@@ -56,7 +56,7 @@ func TestNodeJobsRunOK(t *testing.T) {
 			return r.Exit == 0 && strings.Contains(r.Stdout, `"`+peer.Name+`"`)
 		})
 		chief.MustOp(t, "node", "add", peer.Name)
-		chief.MustOp(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=docker")
+		chief.MustOp(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=driver:docker")
 		peer.MustOp(t, "node", "jobs", "run", "sync")
 		var topic struct{ ID, Lead string }
 		chief.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "jrt"), "--json")

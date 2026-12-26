@@ -34,11 +34,12 @@ func Verb(deps base.Deps) base.Verb {
 			{
 				Name:    "set",
 				Summary: "record the chief's folder, tool and configuration",
-				Usage:   "op chief set [--dir <dir>] [--tool <claude|codex|pi|agy>] [--config <name>] [--json]",
+				Usage:   "op chief set [--dir <dir>] [--tool <claude|codex|pi|agy>] [--config <name>] [--assistant <project>] [--json]",
 				Flags: []base.Flag{
 					{Name: "--dir", Value: "dir", Summary: "the chief's folder, under your home folder; kept for later runs; default ~/chief"},
 					{Name: "--tool", Value: "tool", Summary: "the chief's tool: claude, codex, pi or agy; kept for later runs; default claude"},
 					{Name: "--config", Value: "name", Summary: "a configuration of the chief's tool, kept for later runs; \"\" clears it; default the tool's default"},
+					{Name: "--assistant", Value: "project", Summary: "the project that backs Voice Mode, kept for later runs; \"\" clears it"},
 				},
 				Handler: chiefInit(deps),
 			},
@@ -62,7 +63,11 @@ func chiefInit(deps base.Deps) func(base.Call) (base.Result, error) {
 		if v, ok := c.Flags["--config"]; ok {
 			config = &v
 		}
-		res, err := chiefdir.Init(chiefdir.Options{Dir: c.Flags["--dir"], Home: home, StateDir: deps.StateDir, Tool: c.Flags["--tool"], Config: config})
+		var assistant *string
+		if v, ok := c.Flags["--assistant"]; ok {
+			assistant = &v
+		}
+		res, err := chiefdir.Init(chiefdir.Options{Dir: c.Flags["--dir"], Home: home, StateDir: deps.StateDir, Tool: c.Flags["--tool"], Config: config, Assistant: assistant})
 		if err != nil {
 			var cerr *chiefdir.Error
 			if errors.As(err, &cerr) {
@@ -83,6 +88,9 @@ func chiefInitText(res chiefdir.Result) string {
 	fmt.Fprintf(&b, "chief folder: %s\nchief tool: %s\n", res.Dir, res.Tool)
 	if res.Config != "" {
 		fmt.Fprintf(&b, "chief configuration: %s\n", res.Config)
+	}
+	if res.AssistantProject != "" {
+		fmt.Fprintf(&b, "assistant project: %s\n", res.AssistantProject)
 	}
 	if res.Note != "" {
 		fmt.Fprintf(&b, "%s\n", res.Note)

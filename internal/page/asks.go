@@ -14,6 +14,7 @@ type AskAnswerer interface {
 	AnswerAsk(id string, yes bool, door string) error
 	GrantAskOptions(id, rpID, origin string) (challenge string, ok bool) // ok false: not a pending release-grant ask
 	SignGrantAsk(id string, assertion []byte) (ok bool, err error)       // ok false: not a release-grant ask
+	ApproveGrantAsk(id, label string) (ok bool, err error)               // ok false: not a pending release-grant ask
 }
 
 // serveAsk answers POST /asks/<id>/options and /asks/<id>/finish, after the page sign-in. A yes needs a

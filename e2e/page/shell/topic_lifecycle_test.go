@@ -11,8 +11,8 @@ import (
 	"barelyworkingcode/operator/e2e/page"
 )
 
-// TestTopicLifecycle: Mark done closes an open topic and its row moves under Closed; the closed row opens its PM read-only (no Reopen button) and Resume there
-// reopens the topic, so the row returns to the open list. The page offers both on this node's topics only.
+// TestTopicLifecycle: Mark done closes an open topic and its row moves under Closed; the closed row opens its PM (no Reopen button) and a message
+// sent there reopens the topic, so the row returns to the open list. The page offers both on this node's topics only.
 func TestTopicLifecycle(t *testing.T) {
 	page.Views(t, func(t *testing.T, v *page.View) {
 		op1 := fx.Load(t).Node(0)
@@ -45,23 +45,22 @@ func TestTopicLifecycle(t *testing.T) {
 			t.Fatalf("closed row has %d Reopen buttons, want none", n)
 		}
 
-		// the row title opens the PM read-only; Resume there reopens the topic
+		// the row title opens the PM; a message sent there reopens the topic
 		lead := showTopic(t, op1, id).Lead
 		lead = lead[strings.LastIndex(lead, "/")+1:]
 		pane := `.pane[data-id$="/` + lead + `"]`
 		tab.Tap(t, closed+` [data-act="tree-open"]`)
-		resume := pane + ` [data-act="resume"]`
-		tab.WaitSel(t, resume)
-		var ph string
-		tab.Eval(t, "document.querySelector(`"+pane+" textarea`).placeholder", &ph)
-		if ph != "Resume the session to send" {
-			t.Fatalf("composer placeholder = %q, want the resume prompt", ph)
+		box := pane + ` textarea[name="message"]`
+		tab.WaitSel(t, box+`:not([disabled])[placeholder="Reply to continue..."]`)
+		if n := tab.Count(t, pane+` [data-act="resume"]`); n != 0 {
+			t.Fatalf("done topic PM pane has %d Resume buttons, want none", n)
 		}
-		tab.Tap(t, resume)
+		tab.Fill(t, box, "again")
+		tab.Tap(t, pane+` form.compose button[type="submit"]`)
 		fx.Eventually(t, 30e9, func() bool { return showTopic(t, op1, id).Status == "open" })
 		op1.WaitState(t, lead, "idle")
+		tab.Wait(t, `(p) => [...document.querySelectorAll(p+" .msg.op:not(.pending)")].some(x=>x.textContent.includes("again"))`, pane)
 		tab.WaitSel(t, pane)
-		tab.Wait(t, `(sel) => !document.querySelector(sel)`, resume)
 		if v.Touch {
 			tab.Tap(t, "#crumbs .back")
 		}

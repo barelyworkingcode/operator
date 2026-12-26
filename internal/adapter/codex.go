@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,42 @@ func (*codex) Home(env []string) string {
 		return dir
 	}
 	return homeOf(env, ".codex")
+}
+
+// TerminalLog is the thread's rollout, which codex writes in its terminal as in app-server.
+func (c *codex) TerminalLog(env []string, id string) string {
+	if id == "" {
+		return ""
+	}
+	return firstGlob(filepath.Join(c.Home(env), "sessions", "*", "*", "*", "rollout-*-"+id+".jsonl"))
+}
+
+// TerminalLines copies the user_message and agent_message events of the rollout as the item/completed
+// notifications app-server sends for them.
+func (*codex) TerminalLines(log []byte, after int) ([][]byte, int) {
+	return lineLog(log, after, func(line []byte) []byte {
+		var l struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &l) != nil || l.Type != "event_msg" || strings.TrimSpace(l.Payload.Message) == "" {
+			return nil
+		}
+		var item map[string]any
+		switch l.Payload.Type {
+		case "user_message":
+			item = map[string]any{"type": "userMessage", "content": []any{map[string]string{"type": "text", "text": l.Payload.Message}}}
+		case "agent_message":
+			item = map[string]any{"type": "agentMessage", "text": l.Payload.Message}
+		default:
+			return nil
+		}
+		b, _ := marshal(map[string]any{"method": "item/completed", "params": map[string]any{"item": item}})
+		return b
+	})
 }
 
 func (c *codex) Caps() Capabilities {
@@ -128,7 +165,7 @@ var codexEffortLevels = []string{"low", "medium", "high", "xhigh", "max", "ultra
 // EffortArgs is the tool args that start a session at level; nil for an adapter that takes no launch effort.
 func EffortArgs(a Adapter, level string) []string {
 	switch a.Name() {
-	case claudeName, agyName:
+	case claudeName, agyName, agyACPName:
 		return []string{"--effort", level}
 	case codexName:
 		return []string{"-c", "model_reasoning_effort=" + level}

@@ -68,7 +68,7 @@ Owns: `scripts/node-setup.sh`, `internal/install/`,
 
 ## 4. A session's whole life (`TestJourneySessionLife`)
 
-User story: I launch a worker from a project with a secret in my home folder, talk to it, cancel a turn, answer its question, look in on it from a terminal, stop and resume it, read its stats, hear from the monitor when workers sit idle or report done, and see an ended background run wake its worker.
+User story: I launch a worker from a project with a secret in my home folder, talk to it, cancel a turn, answer its question, look in on it from a terminal, stop and resume it, read its stats, hear from the monitor when workers sit idle or report done, see an ended background run wake its worker, and see on `op ps` what runs outside a turn.
 
 | Step | What it does |
 |---|---|
@@ -79,7 +79,7 @@ User story: I launch a worker from a project with a secret in my home folder, ta
 | 5 attach to the session and to a terminal session | `op attach` and detach; `op start --attach` of a terminal session and `op attach` to it |
 | 6 stop, then resume names the unanswered message | a held turn, `op stop`, `op resume --json` has `unanswered_ids`, the session is idle |
 | 7 stats reads the events | `op stats --json` |
-| 8 the idle and finished notices reach the chief | `watch.json` (tick and finished grace 1 s) and `op start --idle 2s`; one worker idles, one sends the chief `DONE`; the chief's transcript holds both notices; the idle worker runs `standin child`, `op logs --event session.run` shows the run, the test kills the child, and `op logs --event session.notice` holds the `wake` and the worker's `turns` rises |
+| 8 the idle and finished notices reach the chief | `watch.json` (tick and finished grace 1 s) and `op start --idle 2s`; one worker idles, one sends the chief `DONE`; the chief's transcript holds both notices; the idle worker runs `standin child`, `op logs --event session.run` and `run` on its `op ps --json` row show the run, the test kills the child, `op logs --event session.notice` holds the `wake`, the worker's `turns` rises and `run` leaves the row; a shell session runs `sleep 600` under `bash -c`: its row's `run` reads `sleep 600`, and has `ended_at` once the sleep is killed |
 
 Asserted: state changes, exit codes and rows; the notice lines are op's own text, not a model reply. Not asserted: any reply text. The test writes the
 node's `watch.json` (op1) and removes it on every path; no other test sets idle times, so the short tick only brings forward notices already due.
@@ -98,13 +98,13 @@ User story: a PM opens a topic with workers on two nodes, each worker's reply la
 | Step | What it does |
 |---|---|
 | 1 a topic with a PM and three workers | `op topic new`; as the lead, `op start` two workers on op1 and one on op2, bound to the topic |
-| 2 each worker's reply is recorded in the log | the PM sends and waits for each (the first worker's reply is longer than the 128 KiB cap); `op topic log <id>` holds a `reply/<guid>/<turn>` line for each worker, the op2 one included, with a UTC time and a text of 1 to 128 KiB |
+| 2 each worker's reply is recorded in the log | the PM sends and waits for each (the first worker's reply is longer than the 128 KiB cap); `op topic log <id>` holds a `reply/<guid>/<turn>` line for each worker, the op2 one included, with a UTC time and a text of 1 to 128 KiB, and `entries` `{first,last}` whose `transcript {before: last+1, limit}` on the worker's node returns exactly those entries |
 | 3 pair two workers; audit and members list them | `op pair add`, `op pair ls`; `op topic audit` names the worker; `op topic members` as a bound worker lists the other |
 | 4 the PM hears of an idle worker | op1's `watch.json` holds the six-key line (tick 1 s, idle notice 1 h, and the four removed keys, accepted and ignored); the lead's transcript holds `<node>/<worker> idle for` for the op2 worker (its own `--idle 2s`), which op1 learns only from op2's ps rows |
 | 5 done, then reopen | `op topic done`, `op topic reopen`; `topic show` says open |
 | 6 a PM-only topic idles and a PM send advances last_message_at | a fresh PM-only topic with `watch.json` (`tick: 1s`, `idle_notice: 2s`): the chief's transcript holds `notice: idle` naming `local/<lead> idle for`; a PM `op send chief` advances `last_message_at` |
 
-Asserted: log line identity (GUID, turn, UTC), the reply line of all three workers, the size cap, pairs, audit and members, the peer-row idle notice (with the removed `watch.json` keys present), the status after reopen, the PM's idle notice to root chief, and PM send advancing `last_message_at`. Not asserted: any reply text. Left out: the chief's fleet digest (the catch-up wake needs the chief's prompt cache to lapse, minutes, or a node crash). The test writes op1's `watch.json` and removes it on every path.
+Asserted: log line identity (GUID, turn, UTC), the reply line of all three workers, the size cap, each reply's `entries` and the transcript range they name, pairs, audit and members, the peer-row idle notice (with the removed `watch.json` keys present), the status after reopen, the PM's idle notice to root chief, and PM send advancing `last_message_at`. Not asserted: any reply text. Left out: the chief's fleet digest (the catch-up wake needs the chief's prompt cache to lapse, minutes, or a node crash). The test writes op1's `watch.json` and removes it on every path.
 
 Engine areas reached: the reply record (`recordReply`, `logReply`, the size cap), the topic log read, pairs, topic audit and members, reopen, PM idle monitoring and `stampTopic`, and the remote notice path (`dueRemoteNotices`, `sendDue`).
 
@@ -125,12 +125,12 @@ User story: I start a node with no config. It finds the chief, waits while the c
 | 4 the node keeps working | `op node down` on the chief; the node still lists the project |
 | 5 a node that was down during a change has it after it starts | `opc` restarts, `opn` goes down, `opc` adds a tool configuration, `opn` starts and syncs it |
 | 5b scoped projects reach only assigned nodes | `op project create --scope local --node <node> --dir ~/…`, `--scope global --nodes <node>`, and `--scope global` (unassigned) on the chief while the node is offline; after sync, the target node lists the local and assigned global projects (and secret) and omits the unassigned one, a second pinned node omits all three, chief and on-node launches expand `~` on the target node and deliver only the project secret (not the chief's `local` host secret), and `project set` / `project rm` propagate |
-| 6 chief sets the node's isolation | `op node set <node> --isolation container --offers container=docker` on the chief; `op node show --host <node>` says `container` after a pull, while the chief's own record stays `host` |
+| 6 chief sets the node's isolation | `op node set <node> --isolation container --offers container=driver:docker` on the chief; `op node show --host <node>` says `container` after a pull, while the chief's own record stays `host` |
 | 7 the `tag:op-chief` chief is believed | `opc` joined `--tag tag:op-chief` and `opn` joined `--tag tag:op`; a `hello` from `opc` to `opn` claiming `chief` and `chief_node` is answered with `caller.role` `chief` and `tag:op-chief` |
 
 Not covered: a local edit refused on a node that holds the chief copy, and the chief's calls served as the owner (needs a live chief session on a second node).
 
-Owns: `internal/chiefpin/`, `internal/fleet/`, `internal/cli/node/node_set.go`, `internal/cli/node/node_top.go`, `internal/hosts/hosts.go`, `internal/project/project.go`, `internal/cli/project/project.go`, `internal/cli/project/launch.go`, `internal/session/project_start.go`, `internal/template/template.go`, `internal/workers/workers.go`, `internal/software/software.go`.
+Owns: `internal/chiefpin/`, `internal/fleet/`, `internal/cli/node/node_set.go`, `internal/cli/node/node_top.go`, `internal/hosts/hosts.go`, `internal/project/project.go`, `internal/cli/project/project.go`, `internal/cli/project/launch.go`, `internal/session/project_start.go`, `internal/workers/workers.go`.
 
 ## 7. A container node or a chief-pinned host takes its credential from the chief (`TestJourneyCredentialSlots`)
 
@@ -156,10 +156,10 @@ User story: I add a build to the chief once. A node that pulls from the chief wa
 
 | Step | What it does |
 |---|---|
-| 1 opn is installed and pulls from the chief | `opc` is the chief (joined `--tag tag:op-chief`); `opn` is installed with `scripts/node-setup.sh` and joins the same loop network (`--tag tag:op`); its pull reaches `synced` |
+| 1 opn is installed and pulls from the chief | `opc` is the chief (joined `--tag tag:op-chief`); `opn` is installed with `scripts/node-setup.sh` and joins the same loop network (`--tag tag:op`); its pull reaches `synced` (a `container=driver:docker` node builds no image) |
 | 2 a turn is held on opn | a session on `opn` is busy on a held turn; the node's pid is noted |
 | 3 release add and sync | `op release add` of `op-next` named `op-<os>-<arch>` on the chief; `opc` (installed writable, idle) swaps to it itself: its `upgrade.json` shows `to` `next`, `upgraded`, and the chief session is resumed; then `op node sync opn`; `op node top --json` on `opn` shows `upgrade` `waiting` with the session in `busy`; the pid is unchanged |
-| 4 the turn ends and opn runs the new build | the hold ends; once the session is idle the `upgrade` job runs (`op node jobs run upgrade`); the chief's `op node ls --json` shows `facts.op_version` `next` |
+| 4 the turn ends and opn runs the new build | the hold ends; once the session is idle the `upgrade` job runs (`op node jobs run upgrade`); the chief's `op node ls --json` shows `facts.op_version` `next`; `opn` still follows the chief after the restart |
 | 5 the session resumes | the session is `exited` with reason `upgrade`; `op resume` brings it to `idle` |
 | 6 a node that was down installs the release when it starts | `op node down` on `opn`; `op release add` of the fixture `op` (version `dev`; `opc` swaps to it too); `opn` started from its installed `~/.op/bin/op`; the chief's `op node ls --json` shows `facts.op_version` `dev`; a stale `op-linux-<arch>` planted beside `opn`'s op now has the release row's SHA-256 (no push); `opn`'s `upgrade.json` holds `from` `next`, `to` `dev`, `upgraded` |
 | 7 a chief the node cannot hello still upgrades it | `op release add` of `op-zero` (stamped proto 99 / min 99); `opc` swaps to it; `op node jobs run sync` and `upgrade` on `opn` leave `opn`'s `upgrade.json` with `to` `zero`, `upgraded` (the build came through port 7182); both nodes then stop |

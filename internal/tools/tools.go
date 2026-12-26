@@ -13,6 +13,7 @@ var known = []Tool{
 	{Name: "codex", Adapter: "codex-app-server"},
 	{Name: "pi", Adapter: "pi-rpc"},
 	{Name: "agy", Adapter: "agy-stream-json"},
+	{Name: "agy-acp", Adapter: "agy-acp", AdapterOnly: true},
 	{Name: "terminal", Adapter: "terminal", AdapterOnly: true},
 }
 

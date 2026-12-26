@@ -54,10 +54,10 @@ func TestAgyUsage(t *testing.T) {
 			used        float64
 			resetsAt    int64
 		}{
-			{"gemini-weekly", "Gemini weekly", 0.06, 1796070978},
 			{"gemini-5h", "Gemini 5 hr", 0.24, 1795484178},
-			{"3p-weekly", "3p weekly", 0, 0},
+			{"gemini-weekly", "Gemini 7 day", 0.06, 1796070978},
 			{"3p-5h", "3p 5 hr", 0, 0},
+			{"3p-weekly", "3p 7 day", 0, 0},
 		}
 		found := false
 		for _, tool := range doc.Tools {
@@ -91,7 +91,7 @@ func TestAgyUsage(t *testing.T) {
 			t.Fatalf("agy missing from tools: %s", r.Stdout)
 		}
 		txt := node.MustOp(t, "usage")
-		wantLines := "agy  gemini-weekly  0% used  resets 2026-11-30T20:36:18Z\nagy  gemini-5h  0% used  resets 2026-11-24T01:36:18Z\nagy  3p-weekly  0% used\nagy  3p-5h  0% used"
+		wantLines := "agy  gemini-5h  0% used  resets 2026-11-24T01:36:18Z\nagy  gemini-weekly  0% used  resets 2026-11-30T20:36:18Z\nagy  3p-5h  0% used\nagy  3p-weekly  0% used"
 		var gotLines []string
 		for _, ln := range strings.Split(strings.TrimSpace(txt.Stdout), "\n") {
 			if strings.HasPrefix(ln, "agy ") {

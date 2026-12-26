@@ -140,7 +140,7 @@ func (c containerExec) Install(ctx context.Context, bin io.Reader, want string) 
 		return Installed{}, errors.New("install: no binary to copy")
 	}
 	if !c.rt.Capabilities().Exec {
-		return Installed{}, fmt.Errorf("cannot copy op into %s: its engine cannot run a command in a running VM; run op template build, then make the host again", c.name)
+		return Installed{}, fmt.Errorf("cannot copy op into %s: its engine cannot run a command in a running VM; rebuild its image, then make the host again", c.name)
 	}
 	plat, err := c.Platform(ctx)
 	if err != nil {

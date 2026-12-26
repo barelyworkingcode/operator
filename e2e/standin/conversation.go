@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,7 +9,7 @@ import (
 )
 
 // conversationPath is where the stand-in keeps a conversation, as the real
-// harness keeps one under the home folder: one line per message.
+// harness keeps one under the home folder: one Claude user line per message.
 func conversationPath(id string) string {
 	if codexMode {
 		return filepath.Join(codexThreadDir(), id)
@@ -79,24 +80,41 @@ func readLines(path string) []string {
 	return out
 }
 
-func readConversation(id string) []string { return readLines(conversationPath(id)) }
-
-// typedPath holds the lines typed in the terminal since the headless harness last ran. The real
-// tool shows them on resume; the stand-in writes them to the stream as user lines.
-func typedPath(id string) string { return conversationPath(id) + ".typed" }
-
-func rememberTyped(id, line string) { appendLine(typedPath(id), line) }
-
-// takeTyped returns the typed lines and forgets them.
-func takeTyped(id string) []string {
-	p := typedPath(id)
-	out := readLines(p)
-	_ = os.Remove(p)
+// readConversation is the user text of each message in the conversation, oldest first.
+func readConversation(id string) []string {
+	var out []string
+	for _, l := range readLines(conversationPath(id)) {
+		var e struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(l), &e) == nil && e.Type == "user" {
+			out = append(out, e.Message.Content)
+		}
+	}
 	return out
 }
 
-func remember(id, line string) { appendLine(conversationPath(id), line) }
+// remember appends a message to the conversation as the real tool keeps it: a Claude user line.
+func remember(id, text string) {
+	b, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}})
+	appendLine(conversationPath(id), string(b))
+}
 
 func recallReply(earlier []string) string {
 	return "recall: " + strings.Join(earlier, " | ")
+}
+
+// claudeTyped logs each line of standin-typed in the working folder to the conversation file as a turn typed
+// in the terminal: the user line and the assistant's reply "typed: <line>".
+func claudeTyped(id string) {
+	for _, l := range readLines("standin-typed") {
+		remember(id, l)
+		reply, _ := json.Marshal(map[string]any{"type": "assistant", "message": map[string]any{
+			"role": "assistant", "content": []any{map[string]any{"type": "text", "text": "typed: " + l}},
+		}})
+		appendLine(conversationPath(id), string(reply))
+	}
 }

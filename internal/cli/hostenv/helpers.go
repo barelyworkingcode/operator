@@ -15,10 +15,9 @@ const MountForm = "host:container:ro|rw"
 
 // AdapterHint is the flag a free tool name needs when it is recorded; claude, codex, pi and agy need none.
 func AdapterHint(tool string) string {
-	if tool == "terminal" {
-		return " --adapter terminal"
-	}
-	if _, ok := tools.Lookup(tool); ok {
+	if t, ok := tools.Lookup(tool); ok && t.AdapterOnly {
+		return " --adapter " + tool
+	} else if ok {
 		return ""
 	}
 	return " --adapter claude|codex|pi|agy|terminal"

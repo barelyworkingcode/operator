@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+*.xcodeproj/
+DerivedData/
+App/Generated/
+App/build/
+App/Frameworks/OperatorTSNet.xcframework/
+tsnet-bridge/build/

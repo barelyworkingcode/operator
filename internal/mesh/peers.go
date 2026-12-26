@@ -45,7 +45,8 @@ type PeerInfo struct {
 	NodeID        string `json:"node_id,omitempty"`
 	OwnerLoginSet *bool  `json:"owner_login_set,omitempty"`
 	// Containers are the tailnet names of the peer's container hosts, from its hello.
-	Containers []string `json:"containers,omitempty"`
+	Containers     []string          `json:"containers,omitempty"`
+	ContainerKinds map[string]string `json:"container_kinds,omitempty"`
 }
 
 type PeersResult struct {
@@ -201,7 +202,7 @@ func probePeers(ctx context.Context, tn peernet.Network, list []peernet.Peer) []
 			info.State, info.OpVersion, info.OS, info.Arch = "online", h.OpVersion, h.OS, h.Arch
 			info.Roles = slices.Clone(h.Roles)
 			info.NodeID = h.NodeID
-			info.Containers = slices.Clone(h.Containers)
+			info.Containers, info.ContainerKinds = slices.Clone(h.Containers), h.ContainerKinds
 			info.CallerRole, info.OwnerLoginSet = h.Caller.Role, h.OwnerLoginSet
 			if h.Name != "" {
 				info.Name = h.Name

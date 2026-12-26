@@ -2,7 +2,7 @@
 package topic
 
 // verb: topic new
-// owns: internal/cli/topic/topic.go, internal/session/topic_handlers.go, internal/session/topic_lead.go, internal/topic/record.go
+// owns: internal/cli/topic/topic.go, internal/session/topic_handlers.go, internal/session/topic_route.go, internal/session/topic_lead.go, internal/topic/record.go
 
 import (
 	"os"
@@ -24,6 +24,7 @@ type record struct {
 	Project    string `json:"project"`
 	ProjectDir string `json:"project_dir"`
 	Issue      int    `json:"issue"`
+	Workflow   string `json:"workflow"`
 
 	LeadTool   string `json:"lead_tool"`
 	LeadModel  string `json:"lead_model"`
@@ -219,7 +220,8 @@ func writeBrief(t *testing.T, body string) string {
 	return f
 }
 
-// TestTopicNewAgentBrief: the PM starts with the named agent and the file as its one first message; done and reopen keep the agent
+// TestTopicNewAgentBrief: the PM starts with the named agent and the file as its one first message, which replaces the workflow
+// line while the topic still records workflow and issue; done and reopen keep the agent
 // and do not send the brief again. --project records the project name and its resolved folder, kept through done and reopen.
 // evidence: the PM started on a bare "run X on #N" line and lost its role after a clear or resume; it did not know its project or folder.
 func TestTopicNewAgentBrief(t *testing.T) {
@@ -254,9 +256,12 @@ func TestTopicNewAgentBrief(t *testing.T) {
 	brief := writeBrief(t, token+"\n")
 	title := fx.Name(t, "topic")
 	var rec record
-	op1.MustOpJSON(t, &rec, "topic", "new", title, "--agent", agent, "--brief", brief, "--project", pname, "--json")
+	op1.MustOpJSON(t, &rec, "topic", "new", title, "--agent", agent, "--brief", brief, "--project", pname, "--workflow", "dev", "--issue", "42", "--json")
 	t.Cleanup(func() { op1.Op(t, "topic", "done", rec.ID) })
 	checkProject(rec, "new")
+	if got := show(t, op1, rec.ID); got.ID != pname+"-42" || got.Workflow != "dev" || got.Issue != 42 {
+		t.Fatalf("topic show: id=%q workflow=%q issue=%d, want %s-42 dev 42", got.ID, got.Workflow, got.Issue, pname)
+	}
 
 	if a, rev := agentOf(t, op1, rec.Lead); a != agent || rev != want.Revision {
 		t.Fatalf("ps agent %q revision %q, want %s %q", a, rev, agent, want.Revision)
@@ -280,6 +285,39 @@ func TestTopicNewAgentBrief(t *testing.T) {
 	}
 	if got := count(peeked(t, op1, lead), token); got != first {
 		t.Fatalf("the brief shows %d times after reopen, was %d", got, first)
+	}
+
+	// A brief that opens with @<project> binds the topic to the project and drops the token from the first message.
+	atTopic := func(t *testing.T, brief, want string) (record, fx.Row, []string) {
+		t.Helper()
+		var rec record
+		op1.MustOpJSON(t, &rec, "topic", "new", fx.Name(t, "topic"), "--brief", writeBrief(t, brief+"\n"), "--json")
+		t.Cleanup(func() { op1.Op(t, "topic", "done", rec.ID) })
+		var lines []string
+		fx.Eventually(t, 30*time.Second, func() bool { lines = peeked(t, op1, rec.Lead); return count(lines, want) > 0 })
+		return rec, op1.MustPsRow(t, rec.Lead, "local"), lines
+	}
+	direct := fx.Name(t, "direct")
+	d, row, lines := atTopic(t, "@"+pname+" "+direct, direct)
+	if d.Project != pname || row.Role != "worker" || row.Project != pname || row.LeadOf != "" || count(lines, "@"+pname) != 0 {
+		t.Fatalf("@%s: topic project %q, lead row %+v, want a worker of the project with the token dropped: %v", pname, d.Project, row, lines)
+	}
+	// The owner's send to the topic resumes its stopped worker and leaves it unbound; done stops it and reopen resumes it.
+	op1.MustOp(t, "stop", d.Lead)
+	op1.WaitState(t, d.Lead, "exited")
+	hi := fx.Name(t, "hi")
+	op1.MustOp(t, "send", "chief", "--topic", d.ID, hi)
+	fx.Eventually(t, 30*time.Second, func() bool { return count(peeked(t, op1, d.Lead), "echo: "+hi) > 0 })
+	if row := op1.MustPsRow(t, d.Lead, "local"); row.Topic != "" {
+		t.Fatalf("the owner's send bound the worker %s to topic %q", d.Lead, row.Topic)
+	}
+	op1.MustOp(t, "topic", "done", d.ID)
+	op1.WaitState(t, d.Lead, "exited")
+	op1.MustOp(t, "topic", "reopen", d.ID)
+	op1.WaitState(t, d.Lead, "idle")
+	unknown := "@" + fx.Name(t, "nope") + " hello"
+	if u, row, _ := atTopic(t, unknown, unknown); u.Project != "" || row.Role != "lead" {
+		t.Fatalf("%s: topic project %q, lead role %q, want an unbound PM", unknown, u.Project, row.Role)
 	}
 
 	t.Run("global_project_issue", func(t *testing.T) {
@@ -325,6 +363,9 @@ func TestTopicNewAgentBrief(t *testing.T) {
 		op1.MustOp(t, "topic", "done", wantID)
 		if reopened := newIssue(); reopened.ID != wantID || show(t, op1, wantID).Status != "open" {
 			t.Fatalf("reopen on reuse: id=%q, want %q open", reopened.ID, wantID)
+		}
+		if g, row, lines := atTopic(t, "@"+name+" fix #12", "fix #12"); g.Project != name || row.Role != "lead" || count(lines, "@"+name) != 0 {
+			t.Fatalf("@%s: topic project %q, lead role %q, want its PM with the token dropped: %v", name, g.Project, row.Role, lines)
 		}
 	})
 }

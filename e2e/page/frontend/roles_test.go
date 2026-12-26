@@ -158,12 +158,12 @@ func TestRoleTints(t *testing.T) {
 		}
 
 		openSettings(t, tab)
-		choose(t, tab, "backdrop", "matrix")
+		chooseImage(t, tab)
 		waitState(t, tab, "running")
 		choose(t, tab, "motion", "reduce")
 		waitState(t, tab, "paused")
 		choose(t, tab, "theme", "light")
-		check("Matrix, Glass on", "chief", false, 0.69)
+		check("Image, Glass on", "chief", false, 0.69)
 		shot("role-light")
 
 		choose(t, tab, "theme", "dark")
@@ -201,7 +201,7 @@ func TestRoleTints(t *testing.T) {
 		shot("role-contrast")
 		choose(t, tab, "theme", "light")
 
-		// Terminal style: panes and cards take glass under Matrix and Glass, High contrast hides the backdrop and keeps 2px borders.
+		// Terminal style: panes and cards take glass under Image and Glass, High contrast hides the backdrop and keeps 2px borders.
 		styled := func(what, r string) termLook {
 			t.Helper()
 			var l termLook
@@ -216,9 +216,9 @@ func TestRoleTints(t *testing.T) {
 			return l
 		}
 		choose(t, tab, "style", "terminal")
-		c := styled("Terminal, Matrix, Glass on", "chief")
+		c := styled("Terminal, Image, Glass on", "chief")
 		if c.Backdrop == "none" {
-			t.Fatalf("Terminal, Matrix, Glass on: backdrop display %q, want shown", c.Backdrop)
+			t.Fatalf("Terminal, Image, Glass on: backdrop display %q, want shown", c.Backdrop)
 		}
 		shot("term-light")
 		choose(t, tab, "theme", "dark")
@@ -247,7 +247,7 @@ func TestRoleTints(t *testing.T) {
 		if !v.IsTablet() {
 			show("worker")
 		}
-		if w := styled("Terminal, Matrix, Glass on", "worker"); w.Gutter <= 0 || w.AgentGlyph != `"●"` || w.OpGlyph != `"›"` {
+		if w := styled("Terminal, Image, Glass on", "worker"); w.Gutter <= 0 || w.AgentGlyph != `"●"` || w.OpGlyph != `"›"` {
 			t.Fatalf("Terminal, worker: message gutter %vpx, agent sender glyph %s, operator sender glyph %s; want >0, \"●\", \"›\"", w.Gutter, w.AgentGlyph, w.OpGlyph)
 		}
 		if !v.IsTablet() {
@@ -256,13 +256,13 @@ func TestRoleTints(t *testing.T) {
 		choose(t, tab, "style", "chat")
 
 		if v.IsTablet() {
-			check("Matrix, Glass on", "worker", false, 0.69)
+			check("Image, Glass on", "worker", false, 0.69)
 		} else {
 			show("worker")
-			check("Matrix, Glass on", "worker", false, 0.69)
+			check("Image, Glass on", "worker", false, 0.69)
 		}
 
-		// A terminal pane keeps its glyph and takes glass under Matrix and Glass.
+		// A terminal pane keeps its glyph and takes glass under Image and Glass.
 		tool := "rt-" + v.Name
 		keysToolMu.Lock()
 		op1.AddTool(t, "local", tool, "--adapter", "terminal", "--path", fx.Load(t).Standin, "--arg", "term")
@@ -289,7 +289,7 @@ func TestRoleTints(t *testing.T) {
 			tab.SetStorage(t, "op-page-prefs", prefs)
 			tab.Reload(t)
 			if !v.IsTablet() {
-				// The cards show before a pane is zoomed: they take glass with Matrix and Glass on.
+				// The cards show before a pane is zoomed: they take glass with Image and Glass on.
 				sel := `.card[data-sid="` + ids["term"] + `"]`
 				tab.WaitSel(t, sel)
 				var cd struct {
@@ -305,15 +305,15 @@ func TestRoleTints(t *testing.T) {
 			}
 			tab.WaitSel(t, `#ws .pane[data-sid="`+ids["term"]+`"][data-terminal="1"] .term[data-term="live"]`) // the background differs by state; compare at one
 		}
-		seed(`{"backdrop":"matrix"}`)
+		seed(`{"backdrop":"custom"}`)
 		chatTerm := termOf(t, tab, ids["term"])
-		seed(`{"style":"terminal","backdrop":"matrix"}`)
+		seed(`{"style":"terminal","backdrop":"custom"}`)
 		if l := termOf(t, tab, ids["term"]); l.Style != "terminal" || l.Alpha < 0.68 || l.Alpha > 0.70 || l.Filter != "blur(30px)" || l.TermBg != chatTerm.TermBg {
 			t.Fatalf("seeded Terminal: data-style %q, pane alpha %.2f, filter %q, xterm background %q in state %q (Chat %q in %q); want terminal, 0.69, blur(30px), equal", l.Style, l.Alpha, l.Filter, l.TermBg, l.TermState, chatTerm.TermBg, chatTerm.TermState)
 		}
 
 		// Power path: the prefs set through localStorage, then a reload, keep the tint, blur and glass surface alpha.
-		tab.SetStorage(t, "op-page-prefs", `{"style":"terminal","backdrop":"matrix","tint":0.7,"blur":10}`)
+		tab.SetStorage(t, "op-page-prefs", `{"style":"terminal","backdrop":"custom","tint":0.7,"blur":10}`)
 		show("worker")
 		check("seeded tint 0.7 blur 10", "worker", false, 0.65)
 		if l := read("worker"); l.Filter != "blur(10px)" {

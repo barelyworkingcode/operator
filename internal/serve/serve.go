@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,8 +53,9 @@ type Server struct {
 	hostKeySum string // hex SHA-256 of the host key a container node accepts; "" accepts none
 	name       func() string
 	ownerSet   func() *bool
-	containers func() []string
+	containers func() ([]string, map[string]string)
 	nodeRole   []func() []string
+	chief      func(name string, allowEnded bool) string
 
 	statsMu           sync.Mutex
 	conns             map[*connCount]struct{}
@@ -181,6 +183,48 @@ func (s *Server) SetContainer(hostKeySum string) {
 // SetRoles sets how hello resolves a named session; with none, every named session is a worker.
 func (s *Server) SetRoles(f RoleFunc) { s.roles = f }
 
+// SetChiefResolver sets how a session-targeting request's "name" of "chief" becomes a session name, before
+// authorization and dispatch, so both see the real session. allowEnded is true only for resume.
+func (s *Server) SetChiefResolver(fn func(name string, allowEnded bool) string) { s.chief = fn }
+
+// chiefTargeted is the methods whose "name" param names a session that the chief alias may stand for.
+var chiefTargeted = map[string]bool{
+	"peek": true, "watch": true, "stop": true, "resume": true, "kill": true, "cancel": true, "stats": true, "attach": true,
+	"slash": true, "logs": true, "assets": true, "asset": true, "questions": true, "answer": true, "transcript": true, "image": true,
+}
+
+// resolveChiefFrame rewrites the "name" param of a session-targeting request that names the chief alias to
+// the session the resolver gives; any other frame comes back unchanged.
+func (s *Server) resolveChiefFrame(f protocol.Frame) protocol.Frame {
+	if s.chief == nil || !chiefTargeted[f.Method] {
+		return f
+	}
+	var p map[string]json.RawMessage
+	if json.Unmarshal(f.Params, &p) != nil {
+		return f
+	}
+	var name string
+	if json.Unmarshal(p["name"], &name) != nil {
+		return f
+	}
+	resolved := s.chief(name, f.Method == "resume")
+	if resolved == name {
+		return f
+	}
+	for k := range p {
+		if strings.EqualFold(k, "name") {
+			delete(p, k)
+		}
+	}
+	p["name"], _ = json.Marshal(resolved)
+	params, err := json.Marshal(p)
+	if err != nil {
+		return f
+	}
+	f.Params = params
+	return f
+}
+
 // AddNodeRoles adds a source of the services this node runs; hello reports the union of every
 // source, sorted, and no roles when none gives any.
 func (s *Server) AddNodeRoles(f func() []string) { s.nodeRole = append(s.nodeRole, f) }
@@ -205,8 +249,8 @@ func (s *Server) SetOwnerLoginSet(f func() *bool) { s.ownerSet = f }
 // SetName sets how hello reports this node's tailnet name; "" reports none.
 func (s *Server) SetName(f func() string) { s.name = f }
 
-// SetContainers sets how hello reports the tailnet names of this node's container hosts.
-func (s *Server) SetContainers(f func() []string) { s.containers = f }
+// SetContainers sets how hello reports the tailnet names of this node's container hosts and their kinds.
+func (s *Server) SetContainers(f func() ([]string, map[string]string)) { s.containers = f }
 
 func New(logger telemetry.Logger, caller protocol.Caller) *Server {
 	ow := owner.New(owner.Options{Logger: logger})
@@ -349,6 +393,7 @@ func (s *session) request(f protocol.Frame) {
 		s.refuse(info, protocol.CodeHelloRequired, "send hello before any other request", "send a hello request first")
 		return
 	}
+	f = s.srv.resolveChiefFrame(f)
 	refused, asked := s.denied(info, f)
 	switch {
 	case refused:
@@ -382,7 +427,7 @@ func (s *session) request(f protocol.Frame) {
 	var held <-chan owner.AskOutcome
 	var ask owner.Ask
 	if asked {
-		if f.Method == "owner.allow" && s.srv.owner.TryUseReleaseGrant(s.ctx, s.caller, f.Params, f.Trace) {
+		if f.Method == "owner.allow" && (s.srv.owner.TryUseReleaseGrant(s.ctx, s.caller, f.Params, f.Trace) || s.srv.owner.TryChiefCleanMain(s.ctx, s.caller, f.Params, f.Trace)) {
 			asked = false
 		} else {
 			var err error
@@ -473,7 +518,7 @@ func (s *session) helloRequest(info reqInfo, f protocol.Frame) {
 		result.OwnerLoginSet = s.srv.ownerSet()
 	}
 	if s.srv.containers != nil {
-		result.Containers = s.srv.containers()
+		result.Containers, result.ContainerKinds = s.srv.containers()
 	}
 	b, err := json.Marshal(result)
 	if err != nil {

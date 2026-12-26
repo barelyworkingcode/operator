@@ -17,7 +17,9 @@ const (
 	reasonTake    = "take"
 	reasonRelease = "release"
 
-	viewerQueue = 64
+	// viewerQueue caps reads in flight; viewerBytes bounds the memory a stalled viewer holds.
+	viewerQueue = 4096
+	viewerBytes = 8 << 20
 	// The tool gives no signal that it has seen the narrower size, so the nudge waits this long before it restores the size.
 	nudgePause = 100 * time.Millisecond
 )
@@ -38,6 +40,7 @@ type Viewer struct {
 	size    term.Size
 	trace   string
 	out     chan []byte
+	queued  atomic.Int64 // bytes in out not yet taken
 	dropped chan struct{}
 
 	// A follower sets the pty size only while sized, and types only while input is on; an interactive viewer is always on.
@@ -380,14 +383,20 @@ func (s *Viewers) read() {
 	}
 }
 
-// fanOut never waits: a viewer whose queue is full is removed, so the tool is never held up by a slow one.
+// fanOut never waits: a viewer with 8 MiB unread, or a full queue, is removed, so the tool is never held up by a slow one.
 func (s *Viewers) fanOut(chunk []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.keepLocked(chunk)
 	for v := range s.set {
+		if v.queued.Load()+int64(len(chunk)) > viewerBytes {
+			close(v.dropped)
+			s.removeLocked(v, reasonDrop)
+			continue
+		}
 		select {
 		case v.out <- chunk:
+			v.queued.Add(int64(len(chunk)))
 		default:
 			close(v.dropped)
 			s.removeLocked(v, reasonDrop)

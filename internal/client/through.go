@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/transport"
@@ -104,12 +105,24 @@ func (c *forwardConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Close ends the stream and waits for the forwarding node to finish it.
+// closeWait bounds the wait of a full close for the peer to end its side: a dead peer never does.
+const closeWait = 5 * time.Second
+
+// Close ends the stream and waits for the forwarding node to finish it. Past closeWait it cancels the request, so
+// the node drops the peer too.
 func (c *forwardConn) Close() error {
 	var err error
 	c.once.Do(func() {
 		_ = c.st.End()
-		for range c.st.Frames() {
+		late := time.NewTimer(closeWait)
+		defer late.Stop()
+		for open := true; open; {
+			select {
+			case _, open = <-c.st.Frames():
+			case <-late.C:
+				_ = c.conn.out.Write(protocol.Frame{ID: c.st.id, Type: protocol.TypeCancel})
+				open = false
+			}
 		}
 		err = c.conn.Close()
 	})

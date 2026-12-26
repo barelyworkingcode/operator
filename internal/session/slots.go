@@ -318,6 +318,7 @@ type harnessRunning interface {
 	rester
 	commander
 	modelProber
+	sider
 }
 
 // slotProc is slotRunning over a harness process: it passes those interfaces on.
@@ -326,8 +327,9 @@ type slotProc struct {
 	h harnessRunning
 }
 
-func (s slotProc) Rested()                    { s.h.Rested() }
-func (s slotProc) FirstOutput() <-chan string { return s.h.FirstOutput() }
+func (s slotProc) Rested()                                             { s.h.Rested() }
+func (s slotProc) FirstOutput() <-chan string                          { return s.h.FirstOutput() }
+func (s slotProc) side(ctx context.Context, m Message) (string, error) { return s.h.side(ctx, m) }
 func (s slotProc) Command(ctx context.Context, text, trace string) (Receipt, error) {
 	return s.h.Command(ctx, text, trace)
 }

@@ -19,7 +19,7 @@ import (
 // codex and agy, headless or terminal, and pi in turn mode. adapterName is an
 // adapter's own name, as a tool record holds it.
 func AgentSupported(adapterName string, terminal bool) bool {
-	for _, tool := range []string{"claude", "codex", "pi", "agy"} {
+	for _, tool := range []string{"claude", "codex", "pi", "agy", "agy-acp"} {
 		if t, ok := tools.Lookup(tool); ok && t.Adapter == adapterName {
 			return true
 		}

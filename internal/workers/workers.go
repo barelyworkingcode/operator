@@ -9,10 +9,8 @@ import (
 	"path/filepath"
 
 	"barelyworkingcode/operator/internal/atomicfile"
-	"barelyworkingcode/operator/internal/chiefpin"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/project"
-	"barelyworkingcode/operator/internal/template"
 )
 
 type Mode string
@@ -43,10 +41,6 @@ func (m Mode) rank() int {
 
 // File is the setting file in the node's state folder.
 const File = "workers.json"
-
-type Setting struct {
-	Template string
-}
 
 // ErrNoRecord is Read's answer for a node whose row holds no isolation record.
 var ErrNoRecord = errors.New("this node has no isolation record; on the chief: op node set <name> --isolation host|container|vm --offers container=<engine>,vm=<engine>")
@@ -79,36 +73,8 @@ func Record(stateDir string) (*hosts.Isolation, error) {
 	return nil, ErrNoRecord
 }
 
-func ReadSetting(stateDir string) (Setting, error) {
-	setting, err := readSettings(stateDir)
-	if err != nil {
-		return Setting{}, err
-	}
-	path := filepath.Join(stateDir, File)
-	tmpl := setting.Template
-	if _, pinned, err := chiefpin.Pinned(stateDir); err != nil {
-		return Setting{}, err
-	} else if pinned {
-		b, err := chiefpin.Current(stateDir)
-		if err != nil {
-			return Setting{}, err
-		}
-		tmpl = ""
-		if b != nil {
-			tmpl = b.WorkerTemplate
-		}
-	}
-	if tmpl != "" {
-		if err := template.ValidName(tmpl); err != nil {
-			return Setting{}, fmt.Errorf("%s: template: %w", path, err)
-		}
-	}
-	return Setting{Template: tmpl}, nil
-}
-
 type settings struct {
-	WorkDir  string `json:"workdir"`
-	Template string `json:"template"`
+	WorkDir string `json:"workdir"`
 }
 
 // readSettings reads this node's own workers.json.
@@ -130,7 +96,7 @@ func readSettings(stateDir string) (settings, error) {
 	}
 	for key := range fields {
 		switch key {
-		case "workdir", "template", "mode", "offers", "keep_days", "keep": // mode, offers, keep and keep_days are legacy and ignored
+		case "workdir", "template", "mode", "offers", "keep_days", "keep": // template, mode, offers, keep and keep_days are legacy and ignored
 		default:
 			return settings{}, fmt.Errorf("%s has an unknown key %q", path, key)
 		}

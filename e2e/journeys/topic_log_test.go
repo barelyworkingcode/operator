@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,7 +54,12 @@ func TestJourneyTopicLog(t *testing.T) {
 		ID          string    `json:"id"`
 		Time        time.Time `json:"time"`
 		FromSession string    `json:"from_session"`
+		ToSession   string    `json:"to_session"`
 		Text        string    `json:"text"`
+		Entries     *struct {
+			First int `json:"first"`
+			Last  int `json:"last"`
+		} `json:"entries"`
 	}
 	readLog := func(t *testing.T) []logLine {
 		t.Helper()
@@ -118,6 +124,11 @@ func TestJourneyTopicLog(t *testing.T) {
 		})
 		for _, w := range workers {
 			l := replyOf(lines, w)
+			if !slices.ContainsFunc(lines, func(l logLine) bool {
+				return strings.HasSuffix(l.FromSession, "/"+topic.Lead) && strings.HasSuffix(l.ToSession, "/"+w.name)
+			}) {
+				t.Errorf("%s: the PM's message to it is not in the log", w.name)
+			}
 			if l.Time.IsZero() {
 				t.Errorf("%s: reply line has no time", w.name)
 			} else if _, off := l.Time.Zone(); off != 0 {
@@ -125,6 +136,23 @@ func TestJourneyTopicLog(t *testing.T) {
 			}
 			if len(l.Text) == 0 || len(l.Text) > 128<<10 {
 				t.Errorf("%s: reply text is %d bytes, want 1..131072", w.name, len(l.Text))
+			}
+		}
+		// A worker's reply names the transcript entries behind it, on the node that holds the worker.
+		for _, w := range workers {
+			e := replyOf(lines, w).Entries
+			if e == nil || e.First < 1 || e.Last < e.First {
+				t.Errorf("%s: reply entries %+v, want 1 <= first <= last", w.name, e)
+				continue
+			}
+			var tr struct {
+				Entries []struct {
+					N int `json:"n"`
+				} `json:"entries"`
+			}
+			w.node.PipeRPC(t, "transcript", map[string]any{"name": w.name, "before": e.Last + 1, "limit": e.Last - e.First + 1}, &tr)
+			if len(tr.Entries) != e.Last-e.First+1 || tr.Entries[0].N != e.First || tr.Entries[len(tr.Entries)-1].N != e.Last {
+				t.Errorf("%s: transcript for entries %+v returned %+v", w.name, e, tr.Entries)
 			}
 		}
 		var doc struct {

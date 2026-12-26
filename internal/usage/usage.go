@@ -72,13 +72,14 @@ func NewReader(sources []Source, every time.Duration, logf func(tool string, err
 }
 
 // Refresh reads one tool's source now, without waiting for the timer. It returns at once; the reading shows through Watch.
-// It does not wait for a read in flight, so an event never falls between a read and its result.
+// It does not wait for a read in flight, so an event never falls between a read and its result. The read is passive:
+// the source starts no process, and only a reading it gives without error is stored.
 func (r *Reader) Refresh(tool string) {
 	for _, s := range r.sources {
 		if s.Tool != tool {
 			continue
 		}
-		go r.readOne(context.Background(), s)
+		go r.readOne(context.WithValue(context.Background(), passiveKey{}, true), s)
 	}
 }
 
@@ -167,6 +168,8 @@ func (r *Reader) readAll(ctx context.Context) {
 	wg.Wait()
 }
 
+type passiveKey struct{}
+
 func (r *Reader) readOne(parent context.Context, s Source) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
@@ -177,7 +180,7 @@ func (r *Reader) readOne(parent context.Context, s Source) {
 	wins, at, err := s.Read(ctx)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if n < r.stored[s.Tool] {
+	if n < r.stored[s.Tool] || err != nil && parent.Value(passiveKey{}) != nil {
 		return
 	}
 	r.stored[s.Tool] = n

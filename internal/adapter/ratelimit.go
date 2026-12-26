@@ -30,6 +30,8 @@ type LimitWindow struct {
 	Label    string  // what a person reads: "5 hr"
 	Used     float64 // percent
 	ResetsAt int64   // unix seconds; 0 when the tool gives none
+	Mins     int     // window length in minutes; 0 when unknown
+	Pool     string  // quota pool within the provider: "Gemini Models"; empty when it has one
 }
 
 // Observed is what the node's sessions of one adapter reported (Record.RateLimit): the latest window of each name, in no
@@ -37,6 +39,8 @@ type LimitWindow struct {
 type Observed struct {
 	Windows []RateLimit
 	At      time.Time
+	Stale   bool `json:"-"` // At is older than one read interval
+	Passive bool `json:"-"` // an event asked for this read: start no process
 }
 
 // RateLimitReader is an adapter whose tool can report its quota windows.

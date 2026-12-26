@@ -96,6 +96,7 @@ type Waiting struct {
 	Until time.Time `json:"until"`
 	What  string    `json:"what"`
 	Turns int       `json:"turns"`
+	Since time.Time `json:"since,omitzero"` // when it was declared
 }
 
 // Noticed holds, per notice, the idle start of the stretch it was sent for.

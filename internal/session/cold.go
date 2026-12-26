@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"barelyworkingcode/operator/internal/chiefdir"
@@ -92,6 +93,46 @@ func coldScope(rec *Record, logger telemetry.Logger) bool {
 	return ok
 }
 
+const reasonHibernated = "hibernated"
+
+// hibernateHook is the Manager's check and stop of a lead whose cache window has passed. It is nil until
+// a node registers the topic methods.
+var hibernateHook atomic.Pointer[func(rec *Record)]
+
+// hibernateScope is true for a topic's lead on a tool that reports a cache tier.
+func hibernateScope(rec *Record) bool {
+	meta := rec.Meta()
+	return meta.Role == SessionRoleChief && meta.LeadOf != "" && !isTerminalSession(rec) && reportsCache(meta.Adapter)
+}
+
+// restDue is the time the resting session is cleared, or hibernated for a lead, which rests only idle and at any size.
+func (p *proc) restDue(st Status) (time.Time, bool) {
+	if hibernateScope(p.rec) {
+		if st.State != Idle {
+			return time.Time{}, false
+		}
+		return coldDueIgnoringSize(st)
+	}
+	if st.State != Idle && st.State != NeedsYou {
+		return time.Time{}, false
+	}
+	return coldDueAt(st)
+}
+
+// hibernateDueLocked is the lead's due rule; the Manager checks the topic. The caller holds p.mu.
+func (p *proc) hibernateDueLocked(now time.Time) bool {
+	if p.held || p.released || p.stopReason != "" {
+		return false
+	}
+	select {
+	case <-p.exited:
+		return false
+	default:
+	}
+	due, ok := p.restDue(p.rec.Status())
+	return ok && !now.Before(due)
+}
+
 // coldDueLocked is the due rule. The caller holds p.mu.
 func (p *proc) coldDueLocked(now time.Time) bool {
 	st := p.rec.Status()
@@ -129,9 +170,8 @@ func rested(run Running) {
 // syncCold keeps one timer at the due time while the session rests, and none otherwise.
 // Every rest goes through it. The caller holds p.mu.
 func (p *proc) syncCold() {
-	st := p.rec.Status()
-	due, ok := coldDueAt(st)
-	if !ok || (st.State != Idle && st.State != NeedsYou) || p.held || p.released || p.stopReason != "" {
+	due, ok := p.restDue(p.rec.Status())
+	if !ok || p.held || p.released || p.stopReason != "" {
 		p.stopCold()
 		return
 	}
@@ -139,7 +179,7 @@ func (p *proc) syncCold() {
 		return
 	}
 	p.stopCold()
-	if !coldScope(p.rec, p.logger) {
+	if !hibernateScope(p.rec) && !coldScope(p.rec, p.logger) {
 		return
 	}
 	gen := p.coldGen
@@ -158,6 +198,26 @@ func (p *proc) stopCold() {
 }
 
 func (p *proc) coldFired(gen int) {
+	if hibernateScope(p.rec) {
+		// The stop ends this proc, so the Manager does it and no proc lock is held.
+		p.mu.Lock()
+		due := gen == p.coldGen && p.hibernateDueLocked(time.Now())
+		p.mu.Unlock()
+		if h := hibernateHook.Load(); due && h != nil {
+			(*h)(p.rec)
+		}
+		return
+	}
+	if p.a.Caps().ClearByRestart {
+		// The node restarts the harness, which ends this proc, so the Manager does it and no proc lock is held.
+		p.mu.Lock()
+		due := gen == p.coldGen && p.coldDueLocked(time.Now())
+		p.mu.Unlock()
+		if h := p.rec.coldClear.Load(); due && h != nil {
+			h.fn(p.rec)
+		}
+		return
+	}
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
 	_, _ = p.coldClear(context.Background(), gen)
@@ -175,6 +235,9 @@ func (p *proc) finishClear() {
 // writes next reaches the new conversation and the result cannot be taken for that write's turn.
 // The caller holds sendMu. gen is the generation of the timer that fired, or -1 for a gate.
 func (p *proc) coldClear(ctx context.Context, gen int) (bool, error) {
+	if p.a.Caps().ClearByRestart {
+		return false, nil // only the timer clears it, through the Manager
+	}
 	p.mu.Lock()
 	now := time.Now()
 	if (gen >= 0 && gen != p.coldGen) || !p.coldDueLocked(now) {

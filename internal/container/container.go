@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"barelyworkingcode/operator/internal/driver"
 )
 
 var (
@@ -22,6 +24,8 @@ var (
 	ErrNotInstalled = errors.New("container runtime not installed")
 	// ErrUnknownRuntime is a runtime name op does not drive.
 	ErrUnknownRuntime = errors.New("unknown container runtime")
+	// ErrRetiredRuntime is the name of an engine op once compiled in; it also matches ErrUnknownRuntime.
+	ErrRetiredRuntime = errors.New("engine was removed from op")
 	// ErrImageMissing is Create on an image the engine does not hold. No adapter fetches one.
 	ErrImageMissing = errors.New("image not built")
 )
@@ -49,25 +53,13 @@ func ImageMissing(ref string) error {
 	return kindError{msg: fmt.Sprintf("image %s is not built", ref), kinds: []error{ErrImageMissing}}
 }
 
-// The engines op drives.
-const (
-	Docker  = "docker"
-	Apple   = "apple"
-	CloudHV = "cloudhv"
-	Krun    = "krun"
-)
+// Retired reports whether name is an engine op no longer compiles in. A hosts.json row may still name one.
+func Retired(name string) bool { return name == "docker" || name == "cloudhv" }
 
-// Known lists the engines op can drive, in the order it names them.
-func Known() []string { return []string{Docker, Apple, Krun, CloudHV} }
-
-// Valid reports whether name is a runtime op can drive.
+// Valid reports whether name is a runtime op can drive: driver:<name>.
 func Valid(name string) bool {
-	for _, k := range Known() {
-		if k == name {
-			return true
-		}
-	}
-	return false
+	_, ok := driver.ParseEngine(name)
+	return ok
 }
 
 // Isolation is how an engine separates a container from the host.
@@ -99,6 +91,8 @@ type Capabilities struct {
 	// BindOwnership: the guest user and ownership of a bind mount are honoured.
 	BindOwnership bool
 	Storage       Storage
+	// DriverManagedImage is true when the runtime manages its own base images and op skips Containerfile generation.
+	DriverManagedImage bool
 }
 
 // Storage is where an engine keeps a worker's cache and history.
@@ -114,9 +108,8 @@ const (
 type Net string
 
 const (
-	NetOutbound     Net = ""              // the engine's default: outbound traffic allowed
-	NetNone         Net = "none"          // no network
-	NetLoopbackPort Net = "loopback-port" // one port published on 127.0.0.1 (CreateSpec.NetPort)
+	NetOutbound Net = ""     // the engine's default: outbound traffic allowed
+	NetNone     Net = "none" // no network
 )
 
 // NotInstalled is the error for a missing runtime binary. It matches ErrNotInstalled and ErrUnavailable.
@@ -203,7 +196,6 @@ type CreateSpec struct {
 	Cmd        []string // follows the image; with Init, replaces the image's own command
 	Net        Net      // "" is NetOutbound
 	TZ         string   // the zone name the container sets as $TZ; "" sets none. Never a secret.
-	NetPort    int      // the port NetLoopbackPort publishes on 127.0.0.1
 	HostKeySum string   // hex SHA-256 of the container's host key, set as OP_HOST_KEY_SHA256; "" sets none. Never a secret.
 }
 
@@ -235,6 +227,27 @@ type BuildSpec struct {
 	Labels                map[string]string
 	Output                io.Writer
 	NoCache               bool // build every layer again
+}
+
+// EnvBuildSpec describes a declarative project environment image built by an external driver.
+type EnvBuildSpec struct {
+	Name       string            // project key
+	Ref        string            // target image ref, e.g. "op-env-<name>:<hash>"
+	Hash       string            // 12-hex spec hash
+	OS         string            // target guest OS: "linux" or "darwin"
+	Arch       string            // target guest arch: "amd64" or "arm64"
+	OpBin      string            // host path to the op binary to bake into the image
+	BaseLinux  string            // Linux base image ref
+	BaseMacOS  string            // macOS base VM image name
+	Tools      map[string]string // mise tool -> version map
+	SetupLinux []string          // Linux setup commands
+	SetupMacOS []string          // macOS setup commands
+}
+
+// EnvBuilder is implemented by runtimes whose driver supports the build verb (info.build == true).
+type EnvBuilder interface {
+	SupportsBuild() bool
+	BuildEnv(ctx context.Context, spec EnvBuildSpec) (image string, err error)
 }
 
 type Container struct {
@@ -520,5 +533,13 @@ func DialWithRetry(ctx context.Context, wait, minStep, maxStep time.Duration, di
 		case <-time.After(pause):
 		}
 		pause = min(2*pause, maxStep)
+	}
+}
+
+// RetiredEngine is the error for the name of a retired engine. It matches ErrRetiredRuntime and ErrUnknownRuntime.
+func RetiredEngine(name string) error {
+	return kindError{
+		msg:   fmt.Sprintf("engine %q was removed from op; use driver:%s", name, name),
+		kinds: []error{ErrRetiredRuntime, ErrUnknownRuntime},
 	}
 }

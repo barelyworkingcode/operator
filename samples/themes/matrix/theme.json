@@ -1,0 +1,4 @@
+{"id":"matrix","name":"Matrix","author":"op","version":"1.0.0","description":"Falling green glyph rain on a terminal palette","base":"dark",
+ "tokens":{"--bg":"#0b1410","--surface":"#0f1c16","--sunk":"#0a120e","--line":"#1f3a2c","--fg":"#cfeedd","--muted":"#7fa690","--accent":"#28d264","--on-accent":"#04120a",
+  "--mono":"ui-monospace, Menlo, Consolas, monospace","--pane-radius":"2px"},
+ "backdrop":"backdrop.html"}

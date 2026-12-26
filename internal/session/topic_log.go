@@ -50,10 +50,20 @@ var stateHook atomic.Pointer[func(r *Record, ev Event, prev, next Status)]
 func (m *Manager) registerTopicLog(srv *serve.Server) {
 	srv.Handle("topic.log", m.topicLog)
 	srv.Handle("topic.record", m.topicRecord)
+	srv.Handle("topic.summary", m.topicSummary)
 	h := func(r *Record, ev Event, prev, next Status) {
 		if ev.Kind == EventTurn {
+			if r.Meta().LeadOf != "" {
+				m.logTurn(r, ev.Turn) // a lead logs every turn: one that ends with input queued never rests
+			}
 			m.logReply(r, ev.Turn)
 			return
+		}
+		if r.Meta().LeadOf != "" && (next.State == Idle || next.State == NeedsYou) {
+			markLeadCursor(r)
+		}
+		if prev.State == Starting && prev.Reason == "start" {
+			replyLast.LoadOrStore(r.Dir(), 0)
 		}
 		if next.State == Busy && prev.State != Busy && !isChiefRecord(r) {
 			replyTopics.Store(r.Dir(), r.Meta().Topic)
@@ -61,6 +71,8 @@ func (m *Manager) registerTopicLog(srv *serve.Server) {
 		m.logState(r, prev, next)
 	}
 	stateHook.Store(&h)
+	hib := m.hibernate
+	hibernateHook.Store(&hib)
 	m.followReplies()
 }
 
@@ -142,11 +154,23 @@ func (m *Manager) logMessage(rec *Record, msg Message, c protocol.Caller, to str
 // afterDeliver runs once a send has been taken: the message goes in its topic's log, a worker with no topic
 // joins the topic an operator or chief message carries, and a chief notes the input for its turn.
 func (m *Manager) afterDeliver(rec *Record, msg Message, c protocol.Caller, to string) {
+	m.logQueued(rec, msg, c, to)
+	m.afterTaken(rec, msg, c)
+}
+
+// logQueued logs a message once it is queued, before the harness gets it, so a lead's reply never comes before it in the log.
+func (m *Manager) logQueued(rec *Record, msg Message, c protocol.Caller, to string) {
+	if _, on := m.topics(); on {
+		m.logMessage(rec, msg, c, to)
+	}
+}
+
+// afterTaken is afterDeliver without the log row, for a message logQueued logged.
+func (m *Manager) afterTaken(rec *Record, msg Message, c protocol.Caller) {
 	s, on := m.topics()
 	if !on {
 		return
 	}
-	m.logMessage(rec, msg, c, to)
 	if c.Role != protocol.RoleWorker { // a worker's message never binds its target into the sender's topic
 		m.joinTopic(rec, msg.Topic)
 	}
@@ -159,7 +183,7 @@ func (m *Manager) afterDeliver(rec *Record, msg Message, c protocol.Caller, to s
 
 // joinTopic binds a worker with no topic to the topic a message to it carries.
 func (m *Manager) joinTopic(rec *Record, id string) {
-	if id == "" || isChiefRecord(rec) || rec.Meta().Topic != "" {
+	if id == "" || isChiefRecord(rec) || rec.Meta().Topic != "" || m.workerLeads(rec, id) {
 		return
 	}
 	if err := m.bind(rec, id); err != nil {
@@ -169,11 +193,13 @@ func (m *Manager) joinTopic(rec *Record, id string) {
 
 // chiefTurn is what the node knows of one chief's turn in progress.
 type chiefTurn struct {
-	mu     sync.Mutex
-	turn   topic.Turn
-	noted  bool
-	cursor int64 // byte offset of the journal already handled
-	known  bool  // cursor is set
+	mu      sync.Mutex
+	turn    topic.Turn
+	noted   bool
+	cursor  int64  // byte offset of the journal already handled
+	known   bool   // cursor is set
+	replied int    // the last turn of a lead whose reply was logged
+	post    string // a post's text on its way to its lead, which is not the owner's input
 }
 
 var chiefTurns sync.Map // record folder -> *chiefTurn
@@ -207,7 +233,9 @@ func (m *Manager) logState(r *Record, prev, next Status) {
 	}
 	switch {
 	case prev.State == Busy && (next.State == Idle || next.State == NeedsYou) && isChiefRecord(r):
-		m.logTurn(r)
+		if r.Meta().LeadOf == "" {
+			m.logTurn(r, next.Turns)
+		}
 	case r.Meta().Topic == "":
 	case next.Reason == "resume" && next.State == Starting:
 		m.logEvent(r, "resume", "resume")
@@ -225,13 +253,18 @@ func (m *Manager) logEvent(r *Record, event, reason string) {
 
 // logTurn writes one line for each tool call the chief made in the turn that is ending, into the topic every
 // input of the turn shares, else General. It runs before the session settles, so a wait that returns finds
-// the lines on disk. A turn no send reached (typed in the terminal) logs nothing yet; its calls are logged with
-// the next turn that a send reached.
-func (m *Manager) logTurn(r *Record) {
+// the lines on disk. A root chief's turn no send reached (typed in the terminal) logs nothing yet; its calls are
+// logged with the next turn that a send reached. A lead logs every turn, its calls in its own topic when no send
+// reached it, then its reply.
+func (m *Manager) logTurn(r *Record, turn int) {
 	ct := chiefTurnOf(r)
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
-	if !ct.noted || !ct.known {
+	lead, owner := r.Meta().LeadOf, false
+	if lead != "" {
+		defer func() { m.logLeadReply(r, ct, turn, owner) }()
+	}
+	if !ct.known || (!ct.noted && lead == "") {
 		return
 	}
 	a, err := adapterOf(r)
@@ -260,6 +293,12 @@ func (m *Manager) logTurn(r *Record) {
 	}
 	entries := entriesOf(a, lines, m.nodeName(), r.Dir())
 	id := ct.turn.Topic()
+	if lead != "" {
+		owner = ownerInput(entries, &ct.post)
+		if id == "" {
+			id = lead
+		}
+	}
 	session := m.nodeName() + "/" + r.Name()
 	for _, e := range entries {
 		if e.Kind != "tool" || e.Parent != "" {
@@ -285,6 +324,76 @@ func (m *Manager) logTurn(r *Record) {
 	ct.cursor = end
 	ct.turn.Reset()
 	ct.noted = false
+}
+
+// markLeadCursor starts a resting lead's journal cursor, so its next turn reads only its own lines. The record's
+// lock is held, so it reads the file, never the record.
+func markLeadCursor(r *Record) {
+	ct := chiefTurnOf(r)
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if ct.known {
+		return
+	}
+	if fi, err := os.Stat(filepath.Join(r.Dir(), outFile)); err == nil {
+		ct.cursor, ct.known = fi.Size(), true
+	}
+}
+
+// ownerInput is true when the turn took a local operator message, a send or an answer: a user entry whose wrapper
+// the node wrote for the operator; no other sender gets it. The post on its way to a new lead is the post's, not the owner's input.
+func ownerInput(entries []TranscriptEntry, post *string) bool {
+	owner := false
+	for _, e := range entries {
+		if e.Kind != "user" || e.Role != protocol.RoleOperator {
+			continue
+		}
+		if *post != "" && strings.TrimSpace(e.Text) == strings.TrimSpace(*post) {
+			*post = ""
+			continue
+		}
+		owner = true
+	}
+	return owner
+}
+
+// notePost marks the post text about to reach a lead, so its turn is not taken for the owner's.
+func notePost(rec *Record, text string) {
+	ct := chiefTurnOf(rec)
+	ct.mu.Lock()
+	ct.post = text
+	ct.mu.Unlock()
+}
+
+// logLeadReply logs a lead's reply to the owner after the turn's tool rows, and bumps the topic when an owner
+// message reached the turn. A root chief's turn logs no reply, and a turn is logged once. The caller holds ct.mu.
+func (m *Manager) logLeadReply(r *Record, ct *chiefTurn, turn int, owner bool) {
+	meta := r.Meta()
+	reply, _ := r.lastReplyHeld()
+	if meta.LeadOf == "" || reply == "" || turn <= ct.replied {
+		return
+	}
+	ct.replied = turn
+	m.appendLog(meta.LeadOf, topic.Line{Kind: "message", Time: time.Now().UTC(), ID: fmt.Sprintf("reply/%s/%d", meta.GUID, turn),
+		From: m.nodeName() + "/" + r.Name(), FromSession: r.Name(), To: "operator", ToSession: "operator", Text: cutText(reply, MaxReplyBytes)}, r.Name())
+	if owner {
+		m.bumpTopic(meta.LeadOf, r.Name())
+	}
+}
+
+// bumpTopic moves an open topic of this node to the top of the posts.
+func (m *Manager) bumpTopic(id, session string) {
+	s, on := m.topics()
+	if !on {
+		return
+	}
+	if _, err := s.Update(id, func(t *topic.Record) {
+		if t.Status == topic.StatusOpen {
+			t.BumpedAt = time.Now().UTC()
+		}
+	}); err != nil && !errors.Is(err, topic.ErrNotFound) {
+		m.log(session, "topic.bump", "error", "cannot bump topic "+id, "", err)
+	}
 }
 
 // capBytes cuts s to at most max bytes on a rune boundary.
@@ -342,9 +451,10 @@ func (m *Manager) topicRecord(_ context.Context, req serve.Request) (any, error)
 	if err != nil {
 		return nil, topicFailed(err)
 	}
-	var id string // List is oldest first, so the last match is the newest
+	own := m.leadTopicOf(c) // a lead records in its own topic only
+	var id string           // List is oldest first, so the last match is the newest
 	for _, t := range recs {
-		if t.Status != topic.StatusOpen {
+		if t.Status != topic.StatusOpen || (own != "" && t.ID != own) {
 			continue
 		}
 		for _, part := range t.Participants {
@@ -369,12 +479,13 @@ func (m *Manager) topicRecord(_ context.Context, req serve.Request) (any, error)
 // TopicReplyRecord identifies one ordinary completed worker turn. Topic names the topic the sending node
 // bound the worker to; empty on older peers and on the local path.
 type TopicReplyRecord struct {
-	Session string    `json:"session"`
-	GUID    string    `json:"guid"`
-	Turn    int       `json:"turn"`
-	Time    time.Time `json:"time"`
-	Text    string    `json:"text"`
-	Topic   string    `json:"topic,omitempty"`
+	Session string         `json:"session"`
+	GUID    string         `json:"guid"`
+	Turn    int            `json:"turn"`
+	Time    time.Time      `json:"time"`
+	Text    string         `json:"text"`
+	Topic   string         `json:"topic,omitempty"`
+	Entries *topic.Entries `json:"entries,omitempty"`
 }
 
 type topicReplyRecorder interface {
@@ -470,6 +581,10 @@ var replyPending = pendingQueue[pendingTopicReply]{
 // This lock orders reply identity checks and their durable writes, and pending-file replacements.
 // Transport never holds it or a record lock.
 var replyTopics sync.Map
+
+// replyLast is the transcript entry count at each session's last logged reply, for sessions started since this
+// node started.
+var replyLast sync.Map
 var topicReplyMu sync.Mutex
 var replyGUID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
@@ -560,6 +675,9 @@ func (m *Manager) recordReply(c protocol.Caller, p TopicReplyRecord, bound strin
 		return TopicRecordResult{}, replyForbidden()
 	}
 	ln := topic.Line{Kind: "message", ID: id, Time: p.Time, From: worker, FromSession: worker, To: "operator", ToSession: "operator", Text: p.Text}
+	if e := p.Entries; e != nil && 1 <= e.First && e.First <= e.Last {
+		ln.Entries = e
+	}
 	if _, err := topic.OpenLog(m.stateDir()).Append(target, ln); err != nil {
 		return TopicRecordResult{}, topicFailed(err)
 	}
@@ -595,7 +713,7 @@ func (m *Manager) logReply(r *Record, turn int) {
 	if text == "" {
 		return
 	}
-	p := TopicReplyRecord{Session: r.Name(), GUID: meta.GUID, Turn: turn, Time: time.Now().UTC(), Text: cutText(text, MaxReplyBytes)}
+	p := TopicReplyRecord{Session: r.Name(), GUID: meta.GUID, Turn: turn, Time: time.Now().UTC(), Text: cutText(text, MaxReplyBytes), Entries: m.turnEntries(r)}
 	if meta.TopicReplyNode == "" {
 		_, err = m.recordReply(protocol.Caller{Role: protocol.RoleChief, Internal: true}, p, bound)
 	} else {
@@ -605,6 +723,31 @@ func (m *Manager) logReply(r *Record, turn int) {
 	if err != nil {
 		m.log(r.Name(), "topic.reply", "error", "cannot persist completed reply", "", err)
 	}
+}
+
+// turnEntries is the range of r's transcript since its last logged reply, or nil when this node does not
+// know where that reply ended.
+func (m *Manager) turnEntries(r *Record) *topic.Entries {
+	x := &r.transcript
+	x.mu.Lock()
+	err := x.catchUp(r, m.nodeName())
+	last := 0
+	if x.b != nil {
+		last = len(x.b.all)
+	}
+	x.mu.Unlock()
+	if err != nil || last == 0 {
+		return nil
+	}
+	prev, ok := replyLast.Swap(r.Dir(), last)
+	if !ok {
+		return nil
+	}
+	first := prev.(int) + 1
+	if first > last {
+		first = 1
+	}
+	return &topic.Entries{First: first, Last: last}
 }
 
 func (m *Manager) retryReplies(ctx context.Context) {

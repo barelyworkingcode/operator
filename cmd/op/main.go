@@ -31,15 +31,12 @@ import (
 const nudgeWait = 15 * time.Second
 
 func main() {
-	if code, ok := vmInit(os.Args[1:]); ok {
-		os.Exit(code)
-	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
 	stateDir, _ := state.Dir()
-	resolve := runtimes.New()
+	resolve := runtimes.NewIn(stateDir)
 	self := executablePath()
 	local := secret.NewFileStore(stateDir)
 	var deps base.Deps

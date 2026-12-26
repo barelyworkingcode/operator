@@ -300,6 +300,7 @@ func (u *upgrader) handover(ctx context.Context, sw swap, ln net.Listener, endCo
 	if err := writeResumeMarker(u.stateDir, sw.id); err != nil {
 		u.logText("error", "leave the marker that makes the new node resume the chiefs", err)
 	}
+	quiesce(ctx, u.services)
 	stopBackstop := armBackstop(prepareLimit, u.giveUp)
 	stopped := u.endSessions(ctx, reason, closeWait)
 	suspended := u.suspend(ctx)

@@ -18,7 +18,9 @@ func ReachNode(ctx context.Context, deps base.Deps, h hosts.Host, trace string) 
 	case err != nil:
 		return nil, err
 	case miss != nil:
-		return nil, base.Failed("run: op node ls", "cannot reach %s on the tailnet: %s", h.Name, miss.Reason)
+		e := base.Failed("run: op node ls", "cannot reach %s on the tailnet: %s", h.Name, miss.Reason)
+		e.Silent = miss.Silent
+		return nil, e
 	}
 	return conn, nil
 }

@@ -126,6 +126,11 @@ type proc struct {
 	calls       []adapter.ToolCall // tool calls the harness started and has not ended, oldest first
 	cancel      *cancelState       // the cancel waiting for the turn to end; nil when none
 	turnText    bool               // the open turn has streamed assistant text
+	turnJoined  int32              // without ReplaysInput: messages written to the harness during the open turn; each may run as a later turn
+	untaken     []untakenMsg       // with ReplaysInput: messages written to the harness that it has not replayed yet, oldest first
+	takenOpen   bool               // with ReplaysInput: the harness replayed a message whose turn has not ended yet
+	noticeTurn  string             // the text of the notice that started the open turn; empty when another message started or joined it
+	resend      string             // a preempted notice to send again when the session next rests
 	streamed    []string           // assistant text since the last turn end, cut at MaxReplyBytes+1
 	streamedLen int
 	stallTimer  *time.Timer

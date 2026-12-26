@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/session"
@@ -36,6 +37,7 @@ func Verb(deps base.Deps) base.Verb {
 			if err != nil {
 				return base.Result{}, err
 			}
+			t = sessions.AnsweredTarget(t, res.Name)
 			target := t.String()
 			doc := struct {
 				session.ResumeResult
@@ -84,6 +86,16 @@ func ResumeSession(deps base.Deps, t link.SessionTarget, trace string) (session.
 		return session.ResumeResult{}, err
 	}
 	conn, err := link.ConnectHostVia(link.WithStart(ctx), deps, t.Host, trace, !holds && !worker)
+	if err != nil && !known && link.OnChiefNode(deps, trace) {
+		// A stopped worker of another node is no online peer: its node starts it.
+		up, upErr := host.UpOnNodes(deps, trace, t.Host)
+		if upErr != nil {
+			return session.ResumeResult{}, upErr
+		}
+		if up {
+			conn, err = link.ConnectPeerWait(ctx, deps, t.Host, trace)
+		}
+	}
 	if err != nil {
 		return session.ResumeResult{}, err
 	}
@@ -93,13 +105,14 @@ func ResumeSession(deps base.Deps, t link.SessionTarget, trace string) (session.
 	if err := conn.Call(ctx, "ps", session.PsParams{}, &rows); err != nil {
 		return session.ResumeResult{}, link.NodeCallError(t.Host, err)
 	}
+	name := resumedName(t.Name, rows.Sessions)
 	for _, row := range rows.Sessions {
-		if placeProject == "" && row.Name == t.Name && row.Role == session.SessionRoleWorker && !row.Terminal {
+		if placeProject == "" && row.Name == name && row.Role == session.SessionRoleWorker && !row.Terminal {
 			if err := sessions.CheckProjectHost(deps.StateDir, place, row.Project, row.Dir); err != nil {
 				return session.ResumeResult{}, err
 			}
 		}
-		if row.Name == t.Name && row.Config != "" {
+		if row.Name == name && row.Config != "" {
 			if conn.Hello.Caller.Remote() {
 				_, values, err := sessions.ConfigValues(ctx, conn, deps.Secrets, t.Host, row.Tool, row.Config)
 				if err != nil {
@@ -131,6 +144,33 @@ func ResumeSession(deps base.Deps, t link.SessionTarget, trace string) (session.
 		return session.ResumeResult{}, link.NodeCallError(t.Host, err)
 	}
 	return res, nil
+}
+
+// resumedName is the session a resume of name reaches, as the node resolves the chief alias: a session named
+// chief, else the live root chief, else the root chief that ended last.
+func resumedName(name string, rows []session.PsRow) string {
+	if name != session.ChiefAlias {
+		return name
+	}
+	var last *session.PsRow
+	for i, row := range rows {
+		if row.Name == name {
+			return name
+		}
+		if row.Role != session.SessionRoleChief || row.LeadOf != "" {
+			continue
+		}
+		if !row.State.Ended() {
+			return name
+		}
+		if last == nil || row.Since.After(last.Since) || row.Since.Equal(last.Since) && row.Name < last.Name {
+			last = &rows[i]
+		}
+	}
+	if last == nil {
+		return name
+	}
+	return last.Name
 }
 
 func resumeText(target string, res session.ResumeResult) string {
@@ -235,6 +275,9 @@ func (w workerOutcome) text(host string) string {
 	return ""
 }
 
+// retireBound caps the wait for a peer's worker.retire, which queues behind any launch holding the peer's launch lock.
+const retireBound = 30 * time.Second
+
 // retireEmptyWorker removes the container of a worker that the kill left with no session,
 // either locally or by asking the peer host recorded in peerworkers.
 // It never fails the kill on retirement errors: a worker that cannot go is kept and the reason is reported.
@@ -269,7 +312,13 @@ func retireEmptyWorker(ctx context.Context, deps base.Deps, conn *client.Conn, t
 		return nil
 	}
 	var res host.RetireResult
-	err = link.CallNode(deps, peerRec.Node, trace, "worker.retire", host.RetireParams{Host: t.Host}, &res)
+	rctx, cancel := context.WithTimeout(ctx, retireBound)
+	defer cancel()
+	err = link.CallNodeContext(rctx, deps, peerRec.Node, trace, "worker.retire", host.RetireParams{Host: t.Host}, &res)
+	if err != nil && rctx.Err() == context.DeadlineExceeded {
+		out.kept = fmt.Sprintf("%s did not retire it within %s", peerRec.Node, retireBound)
+		return nil
+	}
 	if err != nil {
 		var perr *protocol.Error
 		if !errors.As(err, &perr) || perr.Code != protocol.CodeUnknownMethod {

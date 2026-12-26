@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,6 +26,7 @@ import (
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/node"
+	"barelyworkingcode/operator/internal/projecthost"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/sweep"
 	"barelyworkingcode/operator/internal/workers"
@@ -147,6 +149,9 @@ func listHosts(deps base.Deps, trace string) (Doc, error) {
 		if h.Kind != hosts.KindContainer {
 			continue
 		}
+		if container.Retired(h.Container.RuntimeName()) {
+			continue // a legacy row is listed as unknown: its engine is gone
+		}
 		rt, err := hostenv.HostRuntime(deps, h)
 		if err != nil {
 			return Doc{}, err
@@ -187,14 +192,8 @@ func listHosts(deps base.Deps, trace string) (Doc, error) {
 	}
 
 	var slots *protocol.Slots
-	if limits, err := node.ReadLimits(deps.StateDir); err == nil && limits.MaxWorkers > 0 {
-		if conn, err := link.ConnectLocal(ctx, deps, trace); err == nil {
-			var st node.StatsResult
-			if conn.Hello.Caller.Role != protocol.RoleWorker && conn.Call(ctx, "node.stats", node.StatsParams{}, &st) == nil {
-				slots = st.Slots
-			}
-			conn.Close()
-		}
+	if s, ok, err := projecthost.Slots(ctx, deps.StateDir, deps.Runtimes); err == nil && ok {
+		slots = &s
 	}
 	for _, h := range file.Hosts {
 		if h.Kind == hosts.KindLocal {
@@ -209,9 +208,10 @@ func listHosts(deps base.Deps, trace string) (Doc, error) {
 		if rt, ok := byName[row.Runtime]; ok {
 			row.Isolation = hostenv.IsolationName(rt)
 		}
-		row.NodeKind = isolationKind(row.Isolation == "vm")
 		if row.Project == "" {
-			row.NodeKind += "-node"
+			row.NodeKind = isolationKind(row.Isolation == "vm") + "-node"
+		} else if row.NodeKind = file.RuntimeKind(h); row.NodeKind == "" {
+			row.NodeKind = workerKind(row.Isolation == "vm")
 		}
 		if a := answers[row.Runtime]; a.status.Available {
 			c, ok := a.found[h.Name]
@@ -270,10 +270,18 @@ func isolationKind(vm bool) string {
 	return "ctr"
 }
 
+// workerKind is a worker's kind when its node names none: vm, else container.
+func workerKind(vm bool) string {
+	if vm {
+		return "vm"
+	}
+	return "container"
+}
+
 func localNodeKind(deps base.Deps, runsContainers bool, mode workers.Mode, rt container.Runtime) string {
 	switch {
 	case os.Getenv("OP_CONTAINER") == "1":
-		return isolationKind(os.Getenv(node.ChannelVsockPortEnv) != "") + "-node"
+		return "ctr-node"
 	case runsContainers && mode == workers.VM:
 		return "vm-host"
 	case runsContainers:
@@ -349,8 +357,9 @@ func AddPeers(ctx context.Context, deps base.Deps, trace string, configured []ho
 	if localIdx >= 0 {
 		doc.Hosts[localIdx].Mesh = lsSelfMesh{Name: cfg.Name, Device: res.Self.Device, Login: res.Self.Login}
 	}
-	containers := map[string]string{}
+	containers, kinds := map[string]string{}, map[string]string{}
 	for _, p := range res.Peers {
+		maps.Copy(kinds, p.ContainerKinds)
 		var engine string
 		if f := facts[nodeOf(p)]; f != nil {
 			engine = f.Engine
@@ -361,7 +370,7 @@ func AddPeers(ctx context.Context, deps base.Deps, trace string, configured []ho
 	}
 	for _, p := range mesh.VisiblePeers(res.Peers, func(n string) bool { return hosts.KnowsPeer(configured, n) }, time.Now()) {
 		parentEngine, remoteContainer := containers[p.Name]
-		kind := peerNodeKind(deps, p, facts[nodeOf(p)], parentEngine, remoteContainer)
+		kind := peerNodeKind(deps, p, facts[nodeOf(p)], parentEngine, kinds[p.Name], remoteContainer)
 		m := lsPeerMesh{Device: p.Device, State: p.State, LastSeen: p.LastSeen, Roles: p.Roles, Tags: p.Tags}
 		if i := slices.IndexFunc(doc.Hosts, func(h Host) bool { return nodeHostMatchesPeer(h, p) }); i >= 0 {
 			h := &doc.Hosts[i]
@@ -395,13 +404,15 @@ func AddPeers(ctx context.Context, deps base.Deps, trace string, configured []ho
 	return nil
 }
 
-func peerNodeKind(deps base.Deps, p mesh.PeerInfo, facts *protocol.NodeFacts, parentEngine string, remoteContainer bool) string {
+func peerNodeKind(deps base.Deps, p mesh.PeerInfo, facts *protocol.NodeFacts, parentEngine, parentKind string, remoteContainer bool) string {
 	var engine, suffix string
 	switch {
 	case slices.Contains(p.Roles, protocol.NodeRoleChief):
 		return "chief"
 	case p.State != "online":
 		return "node"
+	case slices.Contains(p.Tags, "tag:op-worker") && parentKind != "":
+		return parentKind
 	case slices.Contains(p.Tags, "tag:op-worker"):
 		engine = parentEngine
 	case remoteContainer:
@@ -415,6 +426,9 @@ func peerNodeKind(deps base.Deps, p mesh.PeerInfo, facts *protocol.NodeFacts, pa
 	}
 	if engine != "" {
 		if rt, err := hostenv.ResolveRuntime(deps, engine); err == nil {
+			if suffix == "" {
+				return workerKind(hostenv.IsolationName(rt) == "vm")
+			}
 			return isolationKind(hostenv.IsolationName(rt) == "vm") + suffix
 		}
 	}

@@ -72,21 +72,6 @@ func TestJourneySelfUpgrade(t *testing.T) {
 		}
 		return "", ""
 	}
-	tmplShow := func(name string) (rev string, built bool) {
-		c := exec.Command(filepath.Join(opn.Home, ".op", "bin", "op"), "template", "show", name, "--json")
-		c.Env = append(os.Environ(), "HOME="+opn.Home, "OP_CREDENTIAL=", "OP_SESSION=")
-		out, err := c.Output()
-		var d struct {
-			Revision string `json:"revision"`
-			Built    bool   `json:"built"`
-		}
-		if err != nil || json.Unmarshal(out, &d) != nil {
-			return "", false
-		}
-		return d.Revision, d.Built
-	}
-	tmplName := fx.Name(t, "optest-"+f.Run+"-su")
-	var beforeRev string
 
 	t.Run("1 opn is installed and pulls from the chief", func(t *testing.T) {
 		net := filepath.Join(fx.Root(), "net-"+fx.Name(t, "su"))
@@ -94,24 +79,16 @@ func TestJourneySelfUpgrade(t *testing.T) {
 		install(t, opc)
 		opc.MustOp(t, "node", "join", "--loop", net, "--name", opc.Name, "--tag", "tag:op-chief")
 		opc.StartChief(t)
-		top.Cleanup(func() { opc.Op(top, "template", "destroy", tmplName) })
-		opc.MustOp(t, "template", "create", tmplName)
 		install(t, opn)
 		opn.MustOp(t, "node", "join", "--loop", net, "--name", opn.Name, "--tag", "tag:op")
 		opc.MustOp(t, "node", "add", opn.Name)
-		opc.MustOp(t, "node", "set", opn.Name, "--isolation", "host", "--offers", "container=docker")
+		opc.MustOp(t, "node", "set", opn.Name, "--isolation", "host", "--offers", "container=driver:docker")
 		fx.Eventually(t, 30*time.Second, func() bool {
 			r := opn.Op(t, "node", "top", "--json")
 			return r.Exit == 0 && strings.Contains(r.Stdout, `"synced_at":"2`)
 		})
 		if v, fv := remoteVersion(); v == "next" || fv == "next" {
 			t.Fatalf("opn already runs %q (facts %q)", v, fv)
-		}
-		fx.Eventually(t, 30*time.Second, func() bool { return opn.Op(t, "template", "show", tmplName).Exit == 0 })
-		opn.MustOp(t, "template", "build", tmplName)
-		var built bool
-		if beforeRev, built = tmplShow(tmplName); beforeRev == "" || !built {
-			t.Fatalf("template %s before upgrade: rev=%q built=%v", tmplName, beforeRev, built)
 		}
 	})
 
@@ -170,10 +147,6 @@ func TestJourneySelfUpgrade(t *testing.T) {
 			return loop > 1 && strings.TrimSpace(string(c)) == "sh"
 		})
 		login(t, opn)
-		fx.Eventually(t, 60*time.Second, func() bool {
-			rev, built := tmplShow(tmplName)
-			return built && rev != "" && rev != beforeRev
-		})
 	})
 
 	t.Run("5 the session resumes", func(t *testing.T) {

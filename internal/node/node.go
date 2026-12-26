@@ -258,6 +258,25 @@ type Suspender interface {
 	Resume(ctx context.Context) error
 }
 
+// Quiescer is a service that holds a call open for the length of some work, such as a scheduled run. Quiesce ends that
+// work while the node still answers, so shutdown and handover need not wait on the call.
+type Quiescer interface {
+	Quiesce(ctx context.Context)
+}
+
+// quiesceWait is how long the services have to quiesce.
+const quiesceWait = 10 * time.Second
+
+func quiesce(ctx context.Context, services []Service) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quiesceWait)
+	defer cancel()
+	for _, s := range services {
+		if q, ok := s.(Quiescer); ok {
+			q.Quiesce(ctx)
+		}
+	}
+}
+
 // ReasonCloser is a service that ends its sessions with a reason of the caller's choice.
 type ReasonCloser interface {
 	CloseFor(ctx context.Context, reason string) error
@@ -273,18 +292,7 @@ func Run(ctx context.Context, ln net.Listener, opts Options) error {
 	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
 
-	// Before anything else: the ready line is printed just before Run, so the channel must be up within microseconds of it.
-	stopChannel, err := startChannel(ctx, opts.StateDir)
-	if err != nil {
-		return err
-	}
-	defer stopChannel()
 	limitMemory()
-	stopLauncher, err := startVMLauncher(ctx, opts.StateDir)
-	if err != nil {
-		return err
-	}
-	defer stopLauncher()
 
 	r := &nodeRun{
 		opts:           opts,
@@ -356,6 +364,8 @@ func (r *nodeRun) registerHandlers() {
 	srv.Handle("node.set", nodeSetHandler(opts.StateDir))
 	srv.HandleBytes("node.restart", up.restart)
 	srv.HandleBytes("shell", shellHandler(opts.Logger, srv.Container))
+	srv.HandleBytes("file.read", fileReadHandler(opts.Logger))
+	srv.HandleBytes("file.write", fileWriteHandler(opts.Logger))
 	wg := workerGit{container: srv.Container, work: workerWork}
 	srv.Handle("worker.clone", wg.clone)
 	srv.Handle("worker.status", wg.status)
@@ -510,6 +520,7 @@ func (r *nodeRun) serveUntilReleased(ctx context.Context, ln net.Listener) (net.
 
 // shutDown removes the node's files, closes the services, then the connections and the listener.
 func (r *nodeRun) shutDown(ctx context.Context, ln net.Listener, closeErr error) error {
+	quiesce(ctx, r.opts.Services)
 	if ln != nil {
 		r.stopAccept()
 		if sock, err := SocketPath(r.opts.StateDir); err == nil {

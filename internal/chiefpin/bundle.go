@@ -17,22 +17,27 @@ type Secret struct {
 	Value string `json:"value"`
 }
 
+// Driver is an external driver script the chief sends to a node whose offers reference it.
+type Driver struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Body   []byte `json:"body"`
+}
+
 // Bundle is the chief's configuration as a pinned node holds it, in memory only. The values stay raw so
 // each store package decodes its own part and no import cycle forms. A bundle with an empty Rev is the
 // empty copy of a node that has not synced yet.
 type Bundle struct {
-	Rev            string          `json:"rev"`
-	Chief          string          `json:"chief"`
-	Tools          json.RawMessage `json:"tools"`
-	HostSecrets    json.RawMessage `json:"host_secrets"`
-	Hosts          json.RawMessage `json:"hosts"`
-	Projects       json.RawMessage `json:"projects"`
-	Templates      json.RawMessage `json:"templates"`
-	Software       json.RawMessage `json:"software"`
-	WorkerTemplate string          `json:"worker_template,omitempty"`
+	Rev         string          `json:"rev"`
+	Chief       string          `json:"chief"`
+	Tools       json.RawMessage `json:"tools"`
+	HostSecrets json.RawMessage `json:"host_secrets"`
+	Hosts       json.RawMessage `json:"hosts"`
+	Projects    json.RawMessage `json:"projects"`
 	// Isolation is the caller's row of the chief's hosts.json: its minimum isolation and engines. Absent: no record.
 	Isolation json.RawMessage `json:"isolation,omitempty"`
 	Secrets   []Secret        `json:"secrets,omitempty"`
+	Drivers   []Driver        `json:"drivers,omitempty"`
 	// MCPs are the chief's MCP entries this node runs; MCPGrants names the MCPs each of its projects may use.
 	MCPs      json.RawMessage     `json:"mcps,omitempty"`
 	MCPGrants map[string][]string `json:"mcp_grants,omitempty"`

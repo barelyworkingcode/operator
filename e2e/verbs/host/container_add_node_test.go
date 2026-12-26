@@ -88,7 +88,7 @@ func TestNodeAddOK(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if r := ctl.Op(t, "node", "set", name, "--isolation", "host", "--offers", "container=docker"); r.Exit != 0 {
+		if r := ctl.Op(t, "node", "set", name, "--isolation", "host", "--offers", "container=driver:docker"); r.Exit != 0 {
 			t.Errorf("node set %s: exit %d: %s%s", name, r.Exit, r.Stdout, r.Stderr)
 		}
 	}()

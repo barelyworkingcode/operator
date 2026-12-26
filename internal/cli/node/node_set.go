@@ -21,8 +21,8 @@ func nodeSetVerb(deps base.Deps) base.Verb {
 	flags := append(slices.Clone(host.NodeSetFlags), base.Flag{Name: "--host", Value: "node", Summary: "target a peer node on the tailnet (with max-workers or work-dir)"})
 	return base.Verb{
 		Name: "set", Summary: "set a node's minimum isolation and engines (on the chief), its worker limit, or bind secrets to a node host",
-		Usage: "op node set <name|local> --isolation <host|container|vm> [--offers container=<engine>,vm=<engine>|none] [--nested <on|off>] [--json] | op node set max-workers <1..64|off> [--host <node>] [--json] | op node set work-dir <path> [--host <node>] [--json] | op node set mem-log <on|off> [--json] | op node set <name> [--secret <secret>[=env:<VAR>]]... [--no-secret <secret>]... [--tailnet-name <name>] [--json]",
-		Args:  []base.Arg{{Name: "name-or-setting", Summary: "max-workers, work-dir, mem-log, or a node host's name (local too, with --isolation, --offers or --nested)", Required: true}, {Name: "value", Summary: "the worker limit or the work dir"}},
+		Usage: "op node set <name|local> --isolation <host|container|vm> [--offers container=<engine>,vm=<engine>|none] [--json] | op node set max-workers <1..64|off> [--host <node>] [--json] | op node set work-dir <path> [--host <node>] [--json] | op node set mem-log <on|off> [--json] | op node set <name> [--secret <secret>[=env:<VAR>]]... [--no-secret <secret>]... [--tailnet-name <name>] [--json]",
+		Args:  []base.Arg{{Name: "name-or-setting", Summary: "max-workers, work-dir, mem-log, or a node host's name (local too, with --isolation or --offers)", Required: true}, {Name: "value", Summary: "the worker limit or the work dir"}},
 		Flags: flags,
 		Handler: func(c base.Call) (base.Result, error) {
 			switch c.Args[0] {
@@ -192,7 +192,7 @@ func nodeShowVerb(deps base.Deps) base.Verb {
 			text += "\nmax-workers: " + maxWorkersText(limits.MaxWorkers) + "\nmem-log: " + onOff(memLog) + "\nwork-dir: " + workDir
 			chief, pinned, err := chiefpin.Pinned(deps.StateDir)
 			if err != nil {
-				return base.Result{}, base.Failed("fix hosts.json, projects.json or templates/ in the state folder", "%v", err)
+				return base.Result{}, base.Failed("fix hosts.json or projects.json in the state folder", "%v", err)
 			}
 			doc := struct {
 				Isolation  *hosts.Isolation `json:"isolation"`

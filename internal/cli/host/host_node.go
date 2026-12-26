@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"barelyworkingcode/operator/internal/container"
+	"barelyworkingcode/operator/internal/driver"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/workers"
@@ -37,7 +38,7 @@ func hostAddNode(deps base.Deps, c base.Call) (base.Result, error) {
 	if err := hosts.ValidName(name); err != nil {
 		return base.Result{}, base.Usage("run: op help container add", "%v", err)
 	}
-	for _, f := range []string{"--template", "--ephemeral"} {
+	for _, f := range []string{"--image", "--cpus", "--memory", "--ephemeral"} {
 		if _, ok := c.Flags[f]; ok {
 			return base.Result{}, base.Usage("run: op help container add", "%s applies to the kind container", f)
 		}
@@ -157,7 +158,7 @@ func NodeSet(deps base.Deps) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
 		_, iso := c.Flags["--isolation"]
 		_, offers := c.Flags["--offers"]
-		if _, nested := c.Flags["--nested"]; iso || offers || nested {
+		if iso || offers {
 			return setIsolation(deps, c)
 		}
 		if _, err := nodeRow(deps, c.Args[0], "set"); err != nil {
@@ -193,7 +194,6 @@ func nodeRow(deps base.Deps, name, verb string) (hosts.Host, error) {
 var NodeIsolationFlags = []base.Flag{
 	{Name: "--isolation", Value: "host|container|vm", Summary: "the node's minimum isolation: every start runs at least at this level"},
 	{Name: "--offers", Value: "container=<engine>,vm=<engine>|none", Summary: "the engine for each level the node offers; none offers no containers"},
-	{Name: "--nested", Value: "on|off", Summary: "enable nested virtualization for cloudhv VMs (default off)"},
 }
 
 // setIsolation records the minimum and the engines of a node host or local, on the chief. The words are
@@ -210,10 +210,10 @@ func setIsolation(deps base.Deps, c base.Call) (base.Result, error) {
 		return base.Result{}, hostenv.HostNotFound(name)
 	}
 	if h.Kind != hosts.KindLocal && h.Kind != hosts.KindNode {
-		return base.Result{}, base.Usage("run: op container show "+name, "host %q is not a node: --isolation, --offers and --nested do not apply", name)
+		return base.Result{}, base.Usage("run: op container show "+name, "host %q is not a node: --isolation and --offers do not apply", name)
 	}
 	if _, tn := c.Flags["--tailnet-name"]; tn || len(c.Lists["--secret"])+len(c.Lists["--no-secret"]) > 0 {
-		return base.Result{}, base.Usage("run: op help node set", "--secret, --no-secret and --tailnet-name cannot be combined with --isolation, --offers or --nested")
+		return base.Result{}, base.Usage("run: op help node set", "--secret, --no-secret and --tailnet-name cannot be combined with --isolation or --offers")
 	}
 	iso := hosts.Isolation{Offers: map[string]string{}}
 	if h.Isolation != nil {
@@ -234,17 +234,17 @@ func setIsolation(deps base.Deps, c base.Call) (base.Result, error) {
 			}
 		}
 	}
-	if v, ok := c.Flags["--nested"]; ok {
-		if v != "on" && v != "off" {
-			return base.Result{}, base.Usage("run: op help node set", "--nested must be on or off")
-		}
-		iso.Nested = v == "on"
-	}
-	usage := "run: op node set " + name + " --isolation <mode> --offers container=docker,vm=cloudhv"
+	usage := "run: op node set " + name + " --isolation <mode> --offers container=driver:docker"
 	if err := iso.Validate(name); err != nil {
 		return base.Result{}, base.Usage(usage, "%v", err)
 	}
 	for level, engine := range iso.Offers {
+		if drv, ok := driver.ParseEngine(engine); ok {
+			if _, _, err := driver.Open(deps.StateDir).Read(drv); err != nil {
+				return base.Result{}, base.Usage(usage, "%v", err)
+			}
+			continue
+		}
 		rt, err := deps.Runtimes(engine)
 		if err != nil {
 			return base.Result{}, base.Usage(usage, "%v", err)
@@ -280,8 +280,5 @@ func IsolationText(iso hosts.Isolation) string {
 		parts = []string{"none"}
 	}
 	out := "isolation: " + iso.Minimum + "\noffers: " + strings.Join(parts, ", ") + "\n"
-	if iso.Nested {
-		out += "nested: on\n"
-	}
 	return out
 }

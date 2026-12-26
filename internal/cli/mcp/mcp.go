@@ -1,7 +1,8 @@
-// Package mcp is op mcp add|ls|rm: the chief's registry of MCP servers, each run by the node it names.
+// Package mcp is op mcp add|ls|rm|call|use: the chief's registry of MCP servers, each run by the node it names.
 package mcp
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -32,7 +33,7 @@ func Verb(deps base.Deps) base.Verb {
 	return base.Verb{
 		Name:    "mcp",
 		Summary: "register the MCP servers the chief keeps and its nodes run",
-		Usage:   "op mcp <add|ls|rm> ...",
+		Usage:   "op mcp <add|ls|rm|call|use> ...",
 		Subs: []base.Verb{
 			{
 				Name:    "add",
@@ -62,6 +63,28 @@ func Verb(deps base.Deps) base.Verb {
 				Usage:   "op mcp bridge <name>",
 				Args:    []base.Arg{nameArg},
 				Handler: bridge(deps),
+			},
+			{
+				Name:    "call",
+				Summary: "call one tool of a registered MCP server and print its result",
+				Usage:   "op mcp call <mcp> <tool> [<arguments>] [--json]",
+				Args: []base.Arg{
+					{Name: "mcp", Summary: "the MCP's name", Required: true},
+					{Name: "tool", Summary: "the tool to call", Required: true},
+					{Name: "arguments", Summary: "the tool's arguments: one JSON object"},
+				},
+				Handler: call(deps),
+			},
+			{
+				Name:    "use",
+				Summary: "list or call the tools your project is granted on an MCP",
+				Usage:   "op mcp use <mcp> [<tool> [<arguments>]] [--json]",
+				Args: []base.Arg{
+					{Name: "mcp", Summary: "the MCP's name", Required: true},
+					{Name: "tool", Summary: "the tool to call; without it, list the granted tools"},
+					{Name: "arguments", Summary: "the tool's arguments: one JSON object"},
+				},
+				Handler: use(deps),
 			},
 			{
 				Name:    "rm",
@@ -176,4 +199,52 @@ func rm(deps base.Deps) func(base.Call) (base.Result, error) {
 		}
 		return base.Result{Text: "removed " + name + "\n", Data: removed{Node: hosts.Local, Removed: name}}, nil
 	}
+}
+
+type called struct {
+	Node   string          `json:"node"`
+	MCP    string          `json:"mcp"`
+	Tool   string          `json:"tool"`
+	Result json.RawMessage `json:"result"`
+}
+
+func call(deps base.Deps) func(base.Call) (base.Result, error) {
+	return func(c base.Call) (base.Result, error) {
+		p := mcp.CallAsParams{MCP: c.Args[0], Tool: c.Args[1]}
+		if len(c.Args) > 2 {
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(c.Args[2]), &obj); err != nil || obj == nil {
+				return base.Result{}, base.Usage("run: op help mcp call", "arguments must be a JSON object")
+			}
+			p.Arguments = json.RawMessage(c.Args[2])
+		}
+		var res json.RawMessage
+		if err := link.CallNode(deps, hosts.Local, c.Trace, "mcp.call", p, &res); err != nil {
+			return base.Result{}, err
+		}
+		return callResult(res, called{Node: hosts.Local, MCP: p.MCP, Tool: p.Tool, Result: res}), nil
+	}
+}
+
+// callResult prints the text items of a tools/call result and exits 1 when the result is an error.
+func callResult(res json.RawMessage, data any) base.Result {
+	var out struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	_ = json.Unmarshal(res, &out)
+	var b strings.Builder
+	for _, item := range out.Content {
+		if item.Type == "text" {
+			b.WriteString(item.Text + "\n")
+		}
+	}
+	r := base.Result{Text: b.String(), Data: data}
+	if out.IsError {
+		r.Exit = 1
+	}
+	return r
 }

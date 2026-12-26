@@ -89,7 +89,9 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 			cmd.Env = append(cmd.Env, e)
 		}
 	}
-	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
+	// A missing object of a partial clone makes git fetch it, with the ssh command its .git/config names. A mounted
+	// worker may have written that file.
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
 	// A transport child can hold the output pipes open after the Git process is killed.
 	cmd.WaitDelay = time.Second
 	var out, errb bytes.Buffer

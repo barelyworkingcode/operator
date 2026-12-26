@@ -191,7 +191,7 @@ function fillTile(t,src){
     const k=src.dataset.kind, g=statusNums();
     h = k==="nodes"
       ? `<span class="dots"><span class="light lg needs-you"></span><span class="light lg stalled"></span></span><span class="tname">Overview</span><span class="tsub">${g?`${g.c["needs-you"]} need you · ${g.c.stalled} stalled`:"waiting for the node"}</span>`
-      : `<span class="tname">${k==="nochief"?"Chief":k==="mockup"?esc(label({kind:"mockup",mid:src.dataset.id.slice(9)})):"…"}</span><span class="tsub">${NODES.filter(n=>n.online).length} online</span>`;
+      : `<span class="tname">${k==="nochief"?"Chief":k==="mockup"?esc(label({kind:"mockup",mid:src.dataset.id.slice(9)})):k==="file"?esc(label({kind:"file",fid:src.dataset.id.slice(7)})):"…"}</span><span class="tsub">${NODES.filter(n=>n.online).length} online</span>`;
     sig=h;
   }
   // the age span is ticked in place by the clock, so a session tile compares its data, not its text
@@ -246,13 +246,15 @@ function patchStatus(b){
   vals.forEach(([l,n],i)=>setText(box.children[i].firstChild,String(n)));
   patchNeedsYou(b,box);
 }
-// one Clear ended button per copy: built once, then its label and disabled state are set in place
+// one ended strip per copy, last in the list: built once, then its count and the Clear button's disabled state are set in place
 function clearEndedBtn(n){
-  const cb=el("button","btn",""); cb.dataset.act="clear-ended"; cb.addEventListener("click",clearEnded);
-  return setClearEnded(cb,n);
+  const d=el("div","endstrip"), cb=el("button","","Clear");
+  cb.type="button"; cb.dataset.act="clear-ended"; cb.addEventListener("click",clearEnded);
+  d.append(el("span"),cb);
+  return setClearEnded(d,n);
 }
-function setClearEnded(cb,n){ setText(cb,"Clear ended ("+n+")"); if(cb.disabled!==clearing) cb.disabled=clearing; return cb; }
-function syncClearEnded(w,n){ const cb=[...w.children].find(c=>c._k==="clear"); if(cb) setClearEnded(cb,n); }
+function setClearEnded(d,n){ setText(d.firstChild,n+" ended · "); const cb=d.lastChild; if(cb.disabled!==clearing) cb.disabled=clearing; return d; }
+function syncClearEnded(w,n){ const d=[...w.children].find(c=>c._k==="clear"); if(d) setClearEnded(d,n); }
 function treeCaret(cls,label,open,key){
   const b=el("button",cls); b.type="button"; b.dataset.act="tree-toggle";
   b.setAttribute("aria-expanded",String(open));
@@ -260,17 +262,25 @@ function treeCaret(cls,label,open,key){
   b.addEventListener("click",()=>treeToggle(key));
   return b;
 }
-// nest is {nested, mark, kids, folded}: nested under its host, the top-level mark of an orphan, and the fold caret of a host with nested nodes
+// nest is {nested, mark, kids, folded}: nested under its host, the top-level mark of an orphan, and the box count of a host with nested nodes.
+// morph pairs the row's children by index, so a button can become the other kind of button: the row's one listener reads the tapped button's own attributes.
 function nodeRow(n,down,nest){
   nest=nest||{};
   const tag = [nest.mark, n.duplicate ? "conflict" : !n.online ? "offline"+(n.last_seen?" · "+agoShort(n.last_seen):"") : down ? "unreachable" : ""].filter(Boolean).join(" · ");
   const row=el("div","nrow"+(nest.nested?" nested":"")+(down?" unreach":""),`<span class="light ${n.online&&!down?"idle":"exited"}"></span><span class="nn">${esc(n.name)}</span><span class="nk">${esc(kindOf(n))}</span>${tag?`<span class="off">${esc(tag)}</span>`:""}`);
   if(n.duplicate) row.title="Two nodes answer to this name: "+(n.devices||[]).join(", ");
+  row.addEventListener("click",e=>{
+    const b=e.target.closest("button"); if(!b || b.disabled) return;
+    if(b.dataset.act==="tree-toggle") treeToggle("flip:node-"+n.name); else if(b.classList.contains("newsess")) openPicker(n.name);
+  });
+  if(nest.kids){
+    const bx=el("button","boxes",nest.kids+(nest.kids===1?" box ":" boxes ")+(nest.folded?"▸":"▾")); bx.type="button"; bx.dataset.act="tree-toggle";
+    bx.setAttribute("aria-expanded",String(!nest.folded)); bx.setAttribute("aria-label",(nest.folded?"Expand ":"Fold ")+n.name);
+    row.append(bx);
+  }
   const plus=el("button","newsess","+"); plus.type="button"; plus.setAttribute("aria-label","New session on "+n.name); plus.title="New session";
   plus.disabled=!n.online||down;
-  plus.addEventListener("click",()=>openPicker(n.name));
   row.append(plus);
-  if(nest.kids) row.prepend(treeCaret("tcaret",n.name,!nest.folded,"flip:node-"+n.name));
   return row;
 }
 function sessRow(s,chief){
@@ -287,7 +297,12 @@ function patchNodes(b){
   if(!st){ st=el("div","ovsec"); st.dataset.part="status"; st.appendChild(el("div","slabel","Status")); b.prepend(st); }
   patchStatus(st);
   let nl=b.querySelector(":scope > .slabel.ovdiv");
-  if(!nl){ nl=el("div","slabel ovdiv","Nodes"); st.after(nl); }
+  if(!nl){
+    nl=el("div","slabel ovdiv","<span>Nodes</span>");
+    const nb=el("button","newbtn","+ New"); nb.type="button"; nb.dataset.act="new-session"; nb.setAttribute("aria-label","New session");
+    nb.addEventListener("click",()=>openPicker(lastNode()));
+    nl.append(nb); st.after(nl);
+  }
   let w=b.querySelector(":scope > .nodes");
   if(!w){ w=el("div","nodes"); w.dataset.part="nodes"; nl.after(w); }
   patchTreeHead(b,w);
@@ -297,7 +312,6 @@ function patchNodes(b){
   const want=[], chief=chiefId();
   if(!NODES.length) want.push({key:"loading",sig:"",make:()=>el("div","empty-note","Loading nodes…")});
   const ended=Object.values(S).filter(clearable);
-  if(ended.length) want.push({key:"clear",sig:"",make:()=>clearEndedBtn(ended.length)});
   const completed=Object.values(S).filter(isEnded);
   const completedIds=new Set(completed.map(s=>s.id));
   const sessWant=n=>Object.values(S).filter(s=>s.node===n.name && !completedIds.has(s.id)).sort((a,b)=>(b.id===chief)-(a.id===chief)||ORDER[a.state]-ORDER[b.state]).forEach(s=>{
@@ -327,6 +341,7 @@ function patchNodes(b){
     });
   }
   const rf=refusedPart(); if(rf) want.push({key:"refused",sig:rf.outerHTML,make:()=>rf});
+  if(ended.length) want.push({key:"clear",sig:"",make:()=>clearEndedBtn(ended.length)});
   syncKeyed(w,want);
   syncClearEnded(w,ended.length);
   patchNeedsSection(b,topicTree());
@@ -375,7 +390,7 @@ function termGuard(s){
 function chatCtx(s){
   termGuard(s);
   const down=isDown(s.node), ended=isEnded(s), gone=!!s.gone;
-  return {down,ended,gone,narrow:isNarrow(),asTerm:!s.terminal && termViewOn(s,down,ended,gone)};
+  return {down,ended,gone,attached:s.state==="attached" && !s.terminal,narrow:isNarrow(),asTerm:!s.terminal && termViewOn(s,down,ended,gone)};
 }
 function chatView(s,x){ return s.terminal && !x.gone ? "tool" : x.asTerm ? "term" : x.gone ? "gone" : "chat"; }
 // the keyed parts of the bar; on a phone the toggle is a row of the ⋯ menu and the action sits in the head
@@ -418,14 +433,15 @@ function chatBody(b,s,x){
     syncKeyed(c,noteWant(s),P.comp);
   }
   OpThreads.sync(c,s,x);
+  sumSync(P,s);
   b.appendChild(c);
 }
 // The log's keyed parts: an entry is m:<n>, a fold run r:<first n>:<trailing-busy>, a pending message p:<key>.
 // An entry's sig holds what its drawing reads besides its own record, so a rename or a new question redraws that entry alone.
 function entrySig(m,s,fs){
   const kids=m.kind==="tool" && m.id ? ((foldKids.get(s.id)||new Map()).get(m.id)||[]).filter(k=>k.kind==="tool").length : 0;
-  const refs=m.kind==="user" || m.kind==="assistant" ? [REFS.rev,issueRepo(m,s)].join(":") : "";
-  return [s.name,foldKind(m,s),fs,kids,m.assets ? JSON.stringify(m.assets) : "",m.result||"",m.resultFailed?1:0,refs].join("|");
+  const refs=m.kind==="user" || m.kind==="assistant" ? [REFS.rev,issueTpl(m,s)].join(":") : "";
+  return [s.name,foldKind(m,s),fs,kids,m.assets ? JSON.stringify(m.assets) : "",m.result||"",m.resultFailed?1:0,refs,JSON.stringify(entrySender(m,s))].join("|");
 }
 function earlierButton(cls,st,fn){
   const more=el("button",cls,st==="loading"||st==="queued" ? "Loading…" : st==="failed" ? "Show earlier failed: tap to retry" : "Show earlier");
@@ -440,15 +456,16 @@ function logWant(s,x){
       const st=t.early||"";
       w.push({key:"earlier",patch:true,sig:st,make:()=>earlierButton("earlier",st,()=>showEarlier(sid))});
     }
-    branchWant(foldItems(t.entries,s,{folded:!!t.folded,trailing:!t.streaming}),s,fs,q0,0,"").forEach(item=>w.push(item));
-    if(t.streaming) w.push({key:"stream",sig:s.name+"|"+t.streaming,make:()=>streamingEntry(t.streaming,s),update:el=>patchStreamingEntry(el,t.streaming,s)});
+    const items=branchWant(foldItems(t.entries,s,{folded:!!t.folded,trailing:!t.streaming}),s,fs,q0,0,"");
+    (s.lead_of ? pulseInterleave(s,t,items) : items).forEach(item=>w.push(item));
+    if(t.streaming) w.push({key:"stream",sig:[s.name,pulseIsTopic(s),t.streaming].join("|"),make:()=>streamingEntry(t.streaming,s),update:el=>patchStreamingEntry(el,t.streaming,s)});
     if(t.err && !t.entries.length) w.push({key:"err",sig:t.err,make:()=>el("div","tool",esc("conversation unavailable: "+t.err))});
   } else if(!x.gone && !x.down && !s.stub) w.push({key:"loading",sig:"1",make:()=>el("div","tool","loading…")});
-  (PEND[sid]||[]).forEach(p=>w.push({key:"p:"+p.key,sig:[p.state,p.why,p.reason,p.mid,p.text,p.images.length].join("|"),make:()=>pendingEntry(p,s)}));
+  (PEND[sid]||[]).forEach(p=>w.push({key:"p:"+p.key,sig:[p.state,p.why,p.reason,p.mid,p.text,p.images.length,pulseIsTopic(s)].join("|"),make:()=>pendingEntry(p,s)}));
   if(s.state==="busy" && !x.down) w.push({key:"working",sig:"1",make:()=>el("div","tool","working…")});
   return w;
 }
-// The pinned question bar sits above the log, outside its scroll: the oldest question open, the rest one line each.
+// The pending-question card sits above the composer, outside the log scroll: the oldest question open, the rest one line each.
 // qopen[pane id] is the "<session id>:<question id>" the owner opened; a closed one hands the bar back to the oldest.
 const qopen={};
 function qsOf(s){ return s.questions || (s.latest_question ? [s.latest_question] : []); }
@@ -471,13 +488,13 @@ function qbarWant(s,x){
   const sig=JSON.stringify([items.map(i=>[i.key,i.from,i.q.question,i.q.recommendation,!!asking[i.key]]),open]);
   return {sig,make:()=>questionBar(s.id,items,open)};
 }
-// patchQbar keeps the pane's bar after its sbar (or view row); it is not a keyed child, so the keyed note lines leave it alone.
+// patchQbar keeps the pane's card directly above its composer (or after the log when there is none); it is not a keyed child, so the keyed note lines leave it alone.
 function patchQbar(P,s,x){
   const w=qbarWant(s,x), cur=P.qbar;
   if(!w){ if(cur){ cur.remove(); P.qbar=null; } return; }
   if(cur && cur._sig===w.sig) return;
   const n=w.make(); n._sig=w.sig;
-  if(cur) cur.replaceWith(n); else P.bar.after(n);
+  if(cur) cur.replaceWith(n); else if(P.comp) P.comp.before(n); else P.log.after(n);
   P.qbar=n;
 }
 function questionBar(pid,items,open){
@@ -559,17 +576,21 @@ function reconcileLog(o,s,x){
   if(pin) pinned[id]=true; else anchor[id]=readAnchor(log);
   jumpSync(o.el);
 }
+// an ended chat session takes a message, which resumes it; an ended terminal cannot resume
+function composeOff(s,x){ return x.down||(x.ended && !!s.terminal)||x.attached; }
+function composePh(s,x){ return x.down ? "unreachable" : x.ended && s.terminal ? "This session has ended" : x.attached ? "Terminal session active — switch to Terminal view" : x.ended ? "Reply to continue..." : "Message "+s.name; }
 function buildCompose(s,x){
-  const sid=s.id, live=()=>sessOf(sid), off=x.down||x.ended;
+  const sid=s.id, live=()=>sessOf(sid), off=composeOff(s,x);
   const comp=el("form","compose grouped"); comp.dataset.sid=sid; comp.dataset.off=(off||busyAct[sid])?"1":"0";
   const ta=el("textarea"); ta.rows=1; ta.name="message"; ta.disabled=off;
-  ta.placeholder = x.down ? "unreachable" : x.ended ? "Resume the session to send" : "Message "+s.name;
+  ta.placeholder = composePh(s,x);
   ta.value = drafts[sid]||"";
   const send=el("button","btn primary iconbtn"); send.type="submit"; send.title="Send"; send.setAttribute("aria-label","Send"); send.innerHTML=SEND_ICON;
   const er=el("div","imgerr"); er.setAttribute("role","alert");
   const ib=el("button","btn imgbtn iconbtn"); ib.type="button"; ib.title="Image"; ib.setAttribute("aria-label","Image"); ib.innerHTML=PLUS_ICON; ib.disabled=off;
   const fi=document.createElement("input"); fi.type="file"; fi.className="imgfile"; fi.hidden=true; fi.multiple=true; fi.accept=IMG_ACCEPT; fi.disabled=off;
   const crow=el("div","crow"); crow.append(ib,send);
+  crow.addEventListener("mousedown",ev=>ev.preventDefault());
   comp.append(boxGrip(ta),er,ta,crow,fi);
   boxApply(ta,boxStored());
   requestAnimationFrame(()=>{ if(ta.isConnected) boxApply(ta,boxStored()); });
@@ -580,7 +601,7 @@ function buildCompose(s,x){
     if(ta.value && isNarrow()) ta.style.setProperty("--ta-h",Math.min(120,ta.scrollHeight+2)+"px");
   };
   grow();
-  ta.addEventListener("input",()=>{ drafts[sid]=ta.value; grow(); fillCompose(comp,sid); });
+  ta.addEventListener("input",()=>{ drafts[sid]=ta.value; draftSave(sid); grow(); fillCompose(comp,sid); });
   slashHintMount(comp,ta,sid);
   ta.addEventListener("paste",ev=>onPaste(live(),ev));
   ib.addEventListener("click",()=>fi.click());
@@ -602,15 +623,63 @@ function buildCompose(s,x){
     if(busyAct[sid]) return;
     delete imgErr[sid];
     ta.value=""; grow(); fillCompose(comp,sid);
+    if(isNarrow()) ta.blur();
     startSend(s,text,list);
     OpThreads.sent(s,text);
+    sumSent(sid);
   });
   return comp;
 }
+// The iOS host's Send, Attach and mic buttons act on a session's message box (not a question's answer form) that shows and is enabled:
+// the one being typed in, else the last one typed in, else the zoomed pane's, else the first. Each does what that box's own button
+// would, and nothing while it is disabled.
+const MSG_FORM="form.compose[data-sid]";
+let lastCompose=null;
+ws.addEventListener("focusin",ev=>{ const c=ev.target.closest && ev.target.closest(MSG_FORM); if(c) lastCompose=c; });
+const usableCompose=c=>!!c && ws.contains(c) && !document.documentElement.hasAttribute("data-mode") && c.getClientRects().length>0 &&
+  !c.querySelector("textarea[name=message]").disabled;
+function hostComposer(){
+  const a=document.activeElement, z=zoom.startsWith("p:") ? paneEl(zoom) : null;
+  return [a && a.closest && a.closest(MSG_FORM), lastCompose, z && z.querySelector(MSG_FORM), ...ws.querySelectorAll(MSG_FORM)].find(usableCompose) || null;
+}
+// With its rail up, the iOS host draws Attach, Send and the mic from the box in use: whether one shows, has text or images,
+// offers dictation, the mic's state, and whether a pane is zoomed (for Back).
+if(window.opHost && window.opHost.platform==="ios" && window.webkit && webkit.messageHandlers.opHost){
+  let posted="", raf=0;
+  const post=()=>{ raf=0;
+    if(!document.documentElement.hasAttribute("data-rail")) return;
+    const c=hostComposer(), mic=c && c.querySelector(".micbtn");
+    const m={type:"composer",visible:!!c,
+      hasText:!!c && (!!c.querySelector("textarea[name=message]").value.trim() || !!(imgs[c.dataset.sid]||[]).length),
+      micAvailable:!!mic, micState:(mic && mic.dataset.state) || "idle",
+      zoomed:!document.documentElement.hasAttribute("data-mode") && zoom!=="root",
+      mode:MODE, sheet:!!document.querySelector('section.panel, dialog[open], [aria-modal="true"]')};
+    // a host without the pulse flag drops a composer post whose mode it does not know
+    if(MODE==="pulse" && window.opHost.pulse!==true) delete m.mode;
+    const sig=JSON.stringify(m);
+    if(sig!==posted){ posted=sig; webkit.messageHandlers.opHost.postMessage(m); }
+  };
+  const later=()=>{ if(!raf) raf=requestAnimationFrame(post); };
+  new MutationObserver(later)
+    .observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:["disabled","hidden","open","data-rail","data-mode","data-state"]});
+  ws.addEventListener("input",later);
+}
+document.addEventListener("op-host-compose",ev=>{
+  if(MODE_SET.has(ev.detail)) return setMode(ev.detail);
+  if(ev.detail==="back") return zoomOut();
+  const sel=ev.detail==="send" ? ":scope > .crow > button[type=submit]" : ev.detail==="attach" ? ".imgbtn" : ev.detail==="dictate" ? ".micbtn" : "";
+  const comp=hostComposer();
+  if(!sel || !comp) return;
+  const b=comp.querySelector(sel);
+  if(!b || b.disabled) return;
+  if(ev.detail==="send") comp.requestSubmit(); else b.click();
+});
 // patchCompose sets disabled, placeholder and data-off and nothing else: the box keeps focus, caret, selection and text.
+// A lead of an open topic on this node takes the owner's message through the topic's chief, which wakes it when it has ended.
+function leadWakes(s){ return !!s && !!s.lead_of && s.node===LOCAL && TOP.ls.some(t=>t.id===s.lead_of && t.status==="open"); }
 function patchCompose(comp,s,x){
-  const off=x.down||x.ended, ta=comp.querySelector("textarea[name=message]");
-  const ph = x.down ? "unreachable" : x.ended ? "Resume the session to send" : "Message "+s.name;
+  const off=composeOff(s,x), ta=comp.querySelector("textarea[name=message]");
+  const ph = composePh(s,x);
   const dof=(off||busyAct[s.id])?"1":"0";
   const was=[ta.disabled,ta.placeholder,comp.dataset.off].join("|");
   if(ta.disabled!==off) ta.disabled=off;
@@ -645,6 +714,7 @@ function patchChat(o,s,x,mode){
   }
   patchQbar(P,s,x);
   OpThreads.sync(P.c,s,x);
+  sumSync(P,s);
   if(P.comp){ patchCompose(P.comp,s,x); syncKeyed(P.c,noteWant(s),P.comp); }
   // a ui write touches the log only for the answer box; a data write reconciles it
   if(mode!=="ui") reconcileLog(o,s,x);
@@ -709,7 +779,7 @@ function foldKind(m,s){
     if(ECHO_TAGS.some(x=>t.startsWith(x))) return "echo";
     if(t.startsWith("<task-notification")) return "notice";
   }
-  if(m.role==="monitor") return "inbound";
+  if(m.role==="monitor" || m.role==="external") return "inbound";
   if(m.role==="chief" || m.role==="worker" || m.role==="unverified"){
     const q=s.latest_question && s.latest_question.question;
     return q && m.text.includes(q) ? "" : "inbound";
@@ -723,7 +793,7 @@ function foldedEntry(m,s,kind){
   const bare=kind==="reminder"||kind==="echo" ? String(m.text||"").replace(/<\/?[a-z-]+>/g," ") : String(m.text||"");
   const sm=kind==="notice" ? /<summary>([\s\S]*?)<\/summary>/.exec(bare) : null;
   const first=(sm ? sm[1].trim() : bare.split("\n").map(x=>x.trim()).find(x=>x && !x.startsWith("<op-data-") && !x.startsWith("<task-notification")))||"";
-  const who=kind==="inbound" ? (m.from||m.role)+" · " : kind==="summary" ? "summary · " : kind==="reminder" ? "reminder · " : kind==="notice" ? "" : "terminal · ";
+  const who=kind==="inbound" ? (m.role==="external" ? (m.from ? "external · "+m.from : "external") : (m.from||m.role))+" · " : kind==="summary" ? "summary · " : kind==="reminder" ? "reminder · " : kind==="notice" ? "" : "terminal · ";
   b.textContent=who+first;
   b.title=first;
   const body=el("div","feedbody");
@@ -731,9 +801,17 @@ function foldedEntry(m,s,kind){
   w.append(b,body);
   return w;
 }
-function entry(m,s){
-  const k=foldKind(m,s);
-  return k ? foldedEntry(m,s,k) : entryFull(m,s);
+// entrySender is who posted the message m of a topic window; null for a row that gets no avatar
+function entrySender(m,s){
+  if((m.kind!=="user" && m.kind!=="assistant") || m.parent || !pulseIsTopic(s)) return null;
+  if(m.kind==="assistant") return pulseSender(s.id);
+  const k=foldKind(m,s), from=m.from||"", bare=!from || from==="op" || from==="terminal" || m.role==="external";
+  if(k && k!=="inbound") return null;
+  return pulseSender(bare ? from : from.includes("/") ? pulseSid(from) : s.node+"/"+from,m.role);
+}
+function entry(m,s,plain){
+  const k=foldKind(m,s), sender=plain ? null : entrySender(m,s), d=k ? foldedEntry(m,s,k) : entryFull(m,s);
+  return sender ? pulseAvatar(d,sender) : d;
 }
 const rawOpen = new Set();   // "<session>:<n>" for a wrapped turn whose tags the person opened
 // the send time: HH:MM today, date and HH:MM on an earlier day; the title holds the full local date and time
@@ -756,7 +834,7 @@ function entryFull(m,s,raw){
   const d=el("div","msg "+(m.kind==="user"?"op":"agent"));
   stampRole(d,msgRole(m,s));
   let who;
-  if(m.kind==="user") who = m.role==="chief" ? "chief of staff" : m.role==="worker" ? (m.from||"agent") : m.role==="unverified" ? "unverified" : m.role==="monitor" ? "op" : "you";
+  if(m.kind==="user") who = m.role==="chief" ? "chief of staff" : m.role==="worker" ? (m.from||"agent") : m.role==="external" ? (m.from ? "external · "+m.from : "external") : m.role==="unverified" ? "unverified" : m.role==="monitor" ? "op" : "you";
   else who = s.name;
   if(m.kind==="user"){
     const whole=raw && m.raw;
@@ -764,26 +842,38 @@ function entryFull(m,s,raw){
     if(m.raw && !raw){
       const key=s.id+":"+m.n, tb=el("button","rawtoggle","&lt;/&gt;"); tb.type="button"; tb.title="Show the whole block, tags included";
       const txt=d.lastChild;
-      wireDisclosure(tb,rawOpen,key,on=>{ txt.textContent=on?m.raw:m.text; linkRefs(txt,issueRepo(m,s)); });
+      wireDisclosure(tb,rawOpen,key,on=>{ txt.textContent=on?m.raw:m.text; linkRefs(txt,issueTpl(m,s)); });
       d.firstChild.appendChild(tb);
-    } else linkRefs(d.lastChild,issueRepo(m,s));
+    } else linkRefs(d.lastChild,issueTpl(m,s));
   } else {
     const wh=el("div","who",esc(who)+msgTime(m.at));
     d.appendChild(wh);
     d.appendChild(agentText(m,s,wh));
     opVoice.mountSpeaker(d,m.text);
   }
+  if(m.kind==="user" && m.quote && m.quote.post) d.appendChild(msgQuote(m.quote));
   if(m.kind==="user" && Array.isArray(m.images) && m.images.length) d.appendChild(entryImages(m.images,s));
   return withAssets(d);
+}
+// msgQuote is the passage a new post quoted, as plain text, and a link back to its source post
+function msgQuote(q){
+  const box=el("div","msgquote"), bq=el("blockquote"), link=el("button","quotelink");
+  bq.textContent=String(q.text||"");
+  link.type="button"; link.textContent="Quoted from "+(topicTitle(q.post)||q.post);
+  link.addEventListener("click",()=>pulseOpenPost(q.post));
+  box.append(bq,link);
+  return box;
 }
 function streamingEntry(text,s){
   const d=el("div","msg agent streaming");
   stampRole(d,msgRole({kind:"assistant"},s));
   d.appendChild(el("div","who",esc(s.name)));
   d.appendChild(OpMarkdown.render(text).root);
-  return d;
+  return pulseIsTopic(s) ? pulseAvatar(d,pulseSender(s.id)) : d;
 }
 function patchStreamingEntry(d,text,s){
+  const av=d.querySelector(":scope > .avatar");
+  if(!av && pulseIsTopic(s)) pulseAvatar(d,pulseSender(s.id)); else if(av && !pulseIsTopic(s)) av.remove();
   setText(d.querySelector(":scope > .who"),s.name);
   d.lastElementChild.replaceWith(OpMarkdown.render(text).root);
 }
@@ -801,7 +891,7 @@ function topicHead(s,bar,P){
   let h=P.head;
   if(!rec){ if(h) h.remove(); return null; }
   topBackstop();
-  const repo=REFS.repos[rec.project]||"", sig=[rec.title,rec.issue,rec.project,rec.status,rec.workflow,repo].join("|");
+  const tpl=REFS.urls[rec.project]||"", sig=[rec.title,rec.issue,rec.project,rec.status,rec.workflow,tpl].join("|");
   if(h && h.dataset.sig===sig) return h;
   if(!h){ h=el("details","topichead"); bar.after(h); }
   h.dataset.sig=sig;
@@ -809,7 +899,7 @@ function topicHead(s,bar,P){
   if(rec.issue){
     const a=el("a","issueref");
     a.textContent=(rec.project||"")+"#"+rec.issue;
-    if(repo){ a.href="https://github.com/"+repo+"/issues/"+rec.issue; a.target="_blank"; a.rel="noopener"; }
+    if(tpl){ a.href=issueHref(tpl,rec.issue); a.target="_blank"; a.rel="noopener"; }
     t.appendChild(a);
   }
   const title=rec.title||rec.id, ref=(rec.project||"")+"#"+rec.issue, rest=title.slice(ref.length);
@@ -821,26 +911,40 @@ function topicHead(s,bar,P){
   h.replaceChildren(f,t,chips);
   return h;
 }
-function issueRepo(m,s){
+function issueTpl(m,s){
   const chief=s.id===chiefId();
   const topic=chief ? topModel(s).keys.get(m.n) : s.topic||s.lead_of;
-  const project=(!chief && s.project) || TOP.ls.find(t=>t.id===topic)?.project;
-  return project ? REFS.repos[project]||"" : REFS.chief;
+  return !chief && s.project ? REFS.urls[s.project]||"" : topicTpl(topic);
 }
-function linkRefs(root,ctx){
+// topicTpl is the issue template of the topic's project, the chief's for a topic without one
+function topicTpl(id){
+  const project=TOP.ls.find(t=>t.id===id)?.project;
+  return project ? REFS.urls[project]||"" : REFS.chief;
+}
+const REF_BLOCK = "p,div,li,ul,ol,dl,dt,dd,table,tr,td,th,h1,h2,h3,h4,h5,h6,blockquote,pre,details,summary";
+function linkRefs(root,tpl){
+  const ado=tpl.includes("/_workitems/");
   const token=/(^|[^A-Za-z0-9_./#-])([A-Za-z0-9][A-Za-z0-9-]{0,40})?#([1-9][0-9]{0,6})(?![A-Za-z0-9_])/g;
-  const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT), nodes=[];
+  const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT|NodeFilter.SHOW_ELEMENT), nodes=[];
+  let block=null, line="";  // the text before n in its block, across inline elements, since the last line break
   for(let n=walker.nextNode();n;n=walker.nextNode()){
-    if(!n.parentElement.closest("a,code,pre,.mdsrc")) nodes.push(n);
+    if(n.nodeType===1){ if(n.matches("br,hr")) line=""; continue; }
+    const b=n.parentElement.closest(REF_BLOCK);
+    if(b!==block){ block=b; line=""; }
+    if(!n.parentElement.closest("a,code,pre,.mdsrc")) nodes.push([n,line]);
+    line+=n.data;
   }
-  for(const n of nodes){
+  for(const [n,line] of nodes){
     const text=n.data, parts=document.createDocumentFragment();
     let end=0;
     for(const m of text.matchAll(token)){
-      const key=m[2]&&m[2].toLowerCase(), repo=key ? (Object.hasOwn(REFS.repos,key) && REFS.repos[key]) : ctx;
-      if(!repo) continue;
-      const start=m.index+m[1].length, a=el("a","issueref");
-      a.href="https://github.com/"+repo+"/issues/"+m[3];
+      const key=m[2]&&m[2].toLowerCase(), known=key && Object.hasOwn(REFS.urls,key), start=m.index+m[1].length;
+      const to=known ? REFS.urls[key] : !key || (ado && key==="ab") ? tpl : "";
+      if(!to) continue;
+      const before=text.slice(0,start);
+      if(/https?:\/\/\S*$/i.test(before) || (ado && !key && /\b(pr|pull request)\s+$/i.test(line+before))) continue;
+      const a=el("a","issueref");
+      a.href=issueHref(to,m[3]);
       a.target="_blank"; a.rel="noopener noreferrer";
       a.textContent=m[0].slice(m[1].length);
       parts.append(text.slice(end,start),a);
@@ -854,7 +958,7 @@ const srcOn = new Set();  // "<pane id>/<entry n>" while its Source view is on
 function agentText(m,s,who){
   const r = OpMarkdown.render(m.text);
   const root = r.root, key = s.id+"/"+m.n;
-  if(r.mode==="html") linkRefs(root,issueRepo(m,s));
+  if(r.mode==="html") linkRefs(root,issueTpl(m,s));
   const formatted = Array.from(root.childNodes);
   const show = on=>{
     if(on){ const pre=el("pre","mdsrc"); pre.textContent=m.text; root.replaceChildren(pre); }
@@ -901,7 +1005,7 @@ function subagentTypeOf(m,s){
 }
 function subagentDesc(m){
   const full=firstLine(m.text||"").trim();
-  const stripped=full.replace(/^(?:Agent|Task):\s*/,"");
+  const pre=(m.tool||"")+":", stripped=m.tool && full.startsWith(pre) ? full.slice(pre.length).trim() : full;
   return {text:stripped||m.tool||"subagent",title:full||stripped};
 }
 function cutSubProse(text,max){
@@ -940,7 +1044,7 @@ function branchWant(items,s,fs,q0,depth,subType){
   const w=[];
   items.forEach(it=>{
     if(it.sub){
-      const m=it.sub, key="sub:"+(m.id||m.n);
+      const m=it.sub, key="sub:"+m.n;
       w.push({
         key,
         sig:subagentSig(m,s,fs,q0,depth,it.kids),
@@ -949,9 +1053,10 @@ function branchWant(items,s,fs,q0,depth,subType){
       });
     } else if(it.run){
       const busy=it.trailing && s.state==="busy";
+      const calls=it.run.filter(m=>m.kind==="tool"), last=calls[calls.length-1];
       w.push({
         key:"r:"+it.run[0].n,
-        sig:[s.name,busy?1:0,fs,q0&&q0.question,it.run.map(m=>entrySig(m,s,fs)).join(",")].join("|"),
+        sig:[s.name,busy?1:0,fs,q0&&q0.question,last&&last.n,last&&last.text,it.run.map(m=>entrySig(m,s,fs)).join(",")].join("|"),
         make:()=>foldNode(it,s),
         update:el=>patchFoldNode(el,it,s),
       });
@@ -993,7 +1098,7 @@ function subagentSig(m,s,fs,q0,depth,kids){
       bodyPart="k:"+kl.length+":"+(kl.length?kl[kl.length-1].n:0)+":"+childSubs;
     }
   }
-  return [m.n,m.id||"",m.subagent||"",m.text||"",m.result||"",m.resultFailed?1:0,sumPart,open?1:0,full?1:0,raw?1:0,s.state==="busy"?1:0,depth,fs,q0&&q0.question,bodyPart,REFS.rev,issueRepo(m,s)].join("|");
+  return [m.n,m.id||"",m.subagent||"",m.text||"",m.result||"",m.resultFailed?1:0,sumPart,open?1:0,full?1:0,raw?1:0,s.state==="busy"?1:0,depth,fs,q0&&q0.question,bodyPart,REFS.rev,issueTpl(m,s)].join("|");
 }
 function subagentNode(m,s,depth,kids){
   const root=el("div","subagent");
@@ -1127,18 +1232,22 @@ function patchFoldNode(w,it,s){
   const f=w._fold; f.it=it; f.s=s;
   const calls=it.run.filter(m=>m.kind==="tool"), names=[];
   calls.forEach(m=>{ const n=m.tool||"tool"; if(!names.includes(n)) names.push(n); });
-  setText(f.row,calls.length+" tool calls · "+names.join(", "));
+  const active=!!it.trailing && sessOf(s.id).state==="busy";
+  const last=calls[calls.length-1];
+  const latest=last ? firstLine(last.text||last.tool||"tool").trim().replace(/…$/,"") : "tool";
+  const label=active ? calls.length+" tool calls · running "+latest+"…" : calls.length+" tool calls · "+names.join(", ");
+  setText(f.row,label);
+  f.row.title=label;
+  w.dataset.active=active?"1":"0";
   const on=foldOpen.has(f.key);
   f.row.setAttribute("aria-expanded",on?"true":"false");
   const fs=[...foldStart()].sort().join();
-  // while the session works, the newest call stays in view under its folded row
-  const shown=on ? it.run : it.trailing && sessOf(s.id).state==="busy" ? calls.slice(-1) : [];
+  const shown=on ? it.run : [];
   syncKeyed(f.list,shown.map(m=>({
     key:"m:"+m.n,
     sig:entrySig(m,s,fs),
     make:()=>{ const d=m.kind==="tool" ? callLine(m,s) : entry(m,s); d._m=m; return d; },
   })));
-  f.list.dataset.newest=!on && shown.length ? "1" : "0";
 }
 // a loaded skill's text: one folded row with the skill's name; a tap shows the full text, as sent
 const skillOpen = new Set();   // "<session>:<n>" while a skill row is expanded
@@ -1179,7 +1288,7 @@ function showCall(box,m,s,key){
   box.textContent="loading…";
   call(s.node,"transcript",{name:s.name,call:m.n}).then(res=>{
     const e=((res&&res.entries)||[]).find(x=>x.n===m.n);
-    if(!e || e.input===undefined) return {note:"Details need a newer op on "+s.node+"."};
+    if(!e || e.input===undefined) return {note:"Details unavailable for this tool call."};
     if(!e.pending) callCache.set(key,e);
     return e;
   },err=>({note:"Details unavailable: "+((err&&err.message)||"request failed")})).then(r2=>callDetail(box,r2));
@@ -1257,6 +1366,7 @@ const slotsSeen=new WeakSet(), slotRO=new ResizeObserver(()=>scheduleFrames());
 // no slot on screen is hidden and left alone, so it does not reload.
 function syncFrames(){
   framesRaf && cancelAnimationFrame(framesRaf); framesRaf=0;
+  OpTerminal.syncSlots(framesHeld>0);
   if(!MOCKUPS.length && !FRAMES.size) return;
   const ids=new Set(MOCKUPS.map(m=>m.id));
   FRAMES.forEach((f,id)=>{ if(!ids.has(id)){ f.remove(); FRAMES.delete(id); } });
@@ -1390,23 +1500,24 @@ function makePoller(init,{can,sig,load,onDone,pollWhen,retryUnready}){
   return st;
 }
 const TOP = makePoller({ls:[], logs:{}, rev:0, subs:new Set()}, {
-  can: ()=>!!chiefId() || Object.values(S).some(s=>!s.project && (s.topic||s.lead_of)),
+  can: ()=>!!chiefId() || MODE==="pulse" || Object.values(S).some(s=>!s.project && (s.topic||s.lead_of)),
   sig: topSig,
   load: async st=>{
     const r=await call(LOCAL,"topic.ls",{});
     st.ls=r && Array.isArray(r.topics) ? r.topics : [];
     const keys=[...st.ls.map(x=>x.id),"general"];
-    if(chiefId()) for(const k of keys){ try{ await topLog(k); }catch(e){ /* a topic with no log yet reads as empty */ } }
+    if(chiefId() || MODE==="pulse" || wanted().some(id=>S[id] && S[id].lead_of)) for(const k of keys){ try{ await topLog(k); }catch(e){ /* a topic with no log yet reads as empty */ } }
   },
-  onDone: st=>{ st.rev++; wanted().forEach(id=>publish("tx:"+id)); },
-  pollWhen: ()=>!!document.querySelector('.chat[data-topics="1"], .nodes[data-tree="topic"], .topichead'),
+  onDone: st=>{ st.rev++; wanted().forEach(id=>publish("tx:"+id)); publish("topics"); },
+  pollWhen: ()=>!!document.querySelector('.chat[data-topics="1"], .nodes[data-tree="topic"], .topichead, .sumbar, #modeview[data-mode="pulse"]'),
 });
 const topRefresh=()=>TOP.refresh(), topBackstop=()=>TOP.backstop();
 function hasChief(){ const id=chiefId(); return !!id && !!S[id]; }
 function topicTitle(key){ const r=TOP.ls.find(x=>x.id===key); return r ? (r.title||r.id) : ""; }
-// what the page re-reads topic.ls on: any row's topic, and the chief's last message
+// what the page re-reads topic.ls on: any row's topic, each lead's state and last message, and the chief's last message
 function topSig(){
-  const cid=chiefId(), rows=Object.values(S).filter(s=>s.topic||s.lead_of).map(s=>[s.id,s.topic||s.lead_of,s.project].join("="));
+  const cid=chiefId(), rows=Object.values(S).filter(s=>s.topic||s.lead_of)
+    .map(s=>[s.id,s.topic||s.lead_of,s.project,s.lead_of ? s.state+"@"+(s.last_message_at||"") : ""].join("="));
   return rows.join(",")+"|"+(cid||"")+"|"+((cid && S[cid] && S[cid].last_message_at)||"");
 }
 function topWatch(){
@@ -1458,4 +1569,61 @@ function topModel(s){
   const m={keys,inb,lastN:es.length?es[es.length-1].n:0,ready:TOP.ready || (!!t && Array.isArray(t.entries) && !(t.err && !es.length))};
   st.model=m; st.mk=mk;
   return m;
+}
+
+// ---------- file: the file pane ----------
+// Content comes from /files/<token>/<name>, which the node serves as inert text, an image or a PDF; text is drawn with textContent only.
+const FILE_SRC=new Set();          // file ids whose Markdown shows as source
+const FILE_TEXT_CAP=2<<20, FILE_BIN_SNIFF=8192;
+const FILE_IMG=/\.(png|jpe?g|gif|webp|avif|ico|bmp|svg)$/i;
+function fileSize(n){ return n<1024 ? n+" B" : n<1048576 ? (n/1024).toFixed(1)+" KiB" : (n/1048576).toFixed(1)+" MiB"; }
+function fileBody(b,f,fid){
+  const done=()=>{ const q=paneEl("p:file:"+fid); if(q) q.dataset.state="loaded"; };
+  if(!f){ b.appendChild(el("div","empty-note","This file has closed.")); return; }
+  if(/\.pdf$/i.test(f.name)){
+    const fr=el("iframe","file-pdf"); fr.setAttribute("referrerpolicy","no-referrer"); fr.setAttribute("allow","");
+    fr.addEventListener("load",done); fr.src=f.url; b.appendChild(fr); return;
+  }
+  if(FILE_IMG.test(f.name)){
+    const im=el("img","file-img"); im.alt=f.name; im.addEventListener("load",done); im.addEventListener("error",done);
+    im.src=f.url; b.appendChild(im); return;
+  }
+  const note=el("div","empty-note","Loading…"); b.appendChild(note);
+  fetch(f.url,{credentials:"same-origin",cache:"no-store"}).then(async r=>{
+    if(!r.ok) throw new Error(r.status===401 ? "This file link has ended. Tap ⟳ to reload." : "Cannot read the file ("+r.status+").");
+    return r.text();
+  }).then(text=>{
+    const cur=fileOf(fid); if(!cur || cur.url!==f.url) return;
+    b.replaceChildren();
+    if(text.slice(0,FILE_BIN_SNIFF).includes("\u0000")){ b.appendChild(el("div","empty-note","Binary file · "+fileSize(f.size))); return; }
+    if(/\.(md|markdown)$/i.test(f.name) && !FILE_SRC.has(fid) && window.OpMarkdown){
+      const wrap=el("div","file-md msg"); wrap.appendChild(OpMarkdown.render(text,{maxChars:512*1024,maxNodes:20000}).root); b.appendChild(wrap); return;
+    }
+    b.appendChild(fileLines(text,f));
+  }).catch(e=>{
+    b.replaceChildren(el("div","empty-note")); b.firstChild.textContent=(e&&e.message)||"Cannot read the file.";
+  }).finally(done);
+}
+// line-numbered text: the gutter is a separate column that cannot be selected
+function fileLines(text,f){
+  const cut=text.length>FILE_TEXT_CAP, shown=cut?text.slice(0,FILE_TEXT_CAP):text;
+  const lines=shown.split("\n"); if(lines.length>1 && lines[lines.length-1]==="") lines.pop();
+  const w=el("div","file-code");
+  if(cut) w.appendChild(el("div","file-cut","Showing the first 2 MiB of "+fileSize(f.size)+"."));
+  const g=el("div","file-gutter"), c=el("pre","file-text");
+  g.setAttribute("aria-hidden","true");
+  g.textContent=lines.map((_,i)=>i+1).join("\n");
+  c.textContent=lines.join("\n");
+  const row=el("div","file-rows"); row.append(g,c); w.appendChild(row);
+  return w;
+}
+function fileCard(f){
+  const c=el("div","card file"); c.dataset.fid=f.id;
+  c.addEventListener("click",ev=>{ if(!ev.target.closest("button") || ev.target.closest(".chead")) zoomTo("p:file:"+f.id,c); });
+  fillFileCard(c,f);
+  return c;
+}
+function fillFileCard(c,f){
+  const sig=f.name+"\n"+f.host+"\n"+f.path; if(c._sig===sig) return; c._sig=sig;
+  c.innerHTML=`<button class="chead"><span class="ct">${esc(f.name)}</span><span class="cs">${esc(f.host===LOCAL?"File":f.host)}</span></button>`;
 }

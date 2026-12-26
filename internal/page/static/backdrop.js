@@ -5,86 +5,66 @@
   const root = document.documentElement;
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   const scheme = window.matchMedia("(prefers-color-scheme: dark)");
-  const glyphs = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZアイウエオカキクケコ";
   let image = null, element = null;
-  let canvas = null, ctx = null, frame = null, columns = [], width = 0, height = 0, last = 0;
+  const probe = document.createElement("canvas");
+  probe.width = probe.height = 1;
+  const swatch = probe.getContext("2d", {willReadFrequently: true});
 
-  function stop() {
-    if (frame !== null) cancelAnimationFrame(frame);
-    frame = null;
-    last = 0;
+  // accent is the page's accent as #rrggbb, whatever form the theme wrote it in.
+  function accent() {
+    if (!swatch) return "#000000";
+    const hex = n => Number(n).toString(16).padStart(2, "0");
+    swatch.fillStyle = "#000000";
+    swatch.fillStyle = getComputedStyle(root).getPropertyValue("--accent").trim();
+    const v = swatch.fillStyle, rgb = /^rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(v);
+    if (rgb) return "#" + rgb.slice(1, 4).map(hex).join("");
+    if (/^#[0-9a-f]{6}$/.test(v)) return v;
+    // a colour the canvas keeps in its own space (oklch, color(display-p3 ...)): read the pixel it paints
+    swatch.clearRect(0, 0, 1, 1);
+    swatch.fillRect(0, 0, 1, 1);
+    const d = swatch.getImageData(0, 0, 1, 1).data;
+    return "#" + [d[0], d[1], d[2]].map(hex).join("");
   }
 
-  function size() {
-    width = window.innerWidth;
-    height = window.innerHeight;
-    const scale = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(width * scale);
-    canvas.height = Math.round(height * scale);
-    canvas.style.width = width + "px";
-    canvas.style.height = height + "px";
-    ctx.setTransform(scale, 0, 0, scale, 0, 0);
-    columns = Array.from({length: Math.ceil(width / 18)}, () => Math.random() * height);
+  function post() {
+    if (!element || element.dataset.kind !== "pack" || !element.contentWindow) return;
+    element.contentWindow.postMessage({op: "theme", dark: root.hasAttribute("data-dark"), accent: accent(), state: element.dataset.state}, "*");
   }
 
-  function draw() {
-    if (document.hidden) return;
-    ctx.fillStyle = getComputedStyle(root).getPropertyValue("--bg").trim();
-    ctx.fillRect(0, 0, width, height);
-    ctx.font = "16px monospace";
-    columns.forEach((y, i) => {
-      for (let tail = 16; tail >= 0; tail--) {
-        ctx.fillStyle = "rgba(40,210,100," + (1 - tail / 17) + ")";
-        ctx.fillText(glyphs[Math.floor(Math.random() * glyphs.length)], i * 18, y - tail * 18);
-      }
-      columns[i] = y > height + 288 ? 0 : y + 18;
-    });
-  }
-
-  function tick(now) {
-    frame = null;
-    if (document.hidden) { sync(); return; }
-    if (!last || now - last >= 80) { draw(); last = now; }
-    frame = requestAnimationFrame(tick);
-  }
-
-  function sync(redraw) {
+  function sync() {
     const p = prefs.get();
-    const kind = p.backdrop;
-    if (element && (element.dataset.kind !== kind || (kind === "custom" && !image))) {
-      stop();
+    const pack = window.opThemes ? window.opThemes.current() : null;
+    const source = pack && pack.backdrop ? pack.backdrop : "";
+    const kind = p.backdrop === "pack" ? (source ? "pack" : "none") : p.backdrop;
+    if (element && (element.dataset.kind !== kind || (kind === "custom" && !image) || (kind === "pack" && element.getAttribute("src") !== source))) {
       element.remove();
-      element = canvas = ctx = null;
+      element = null;
     }
+    if (kind === "pack") root.setAttribute("data-pack-backdrop", ""); else root.removeAttribute("data-pack-backdrop");
     if (kind === "none" || (kind === "custom" && !image)) return;
-    let created = false;
     if (!element) {
-      element = document.createElement(kind === "matrix" ? "canvas" : "div");
+      element = document.createElement(kind === "pack" ? "iframe" : "div");
       element.id = "backdrop";
       element.dataset.kind = kind;
       element.setAttribute("aria-hidden", "true");
-      document.body.insertBefore(element, document.body.firstChild);
-      if (kind === "matrix") {
-        canvas = element;
-        ctx = canvas.getContext("2d");
-        size();
+      if (kind === "pack") {
+        element.setAttribute("sandbox", "allow-scripts");
+        element.setAttribute("tabindex", "-1");
+        element.addEventListener("load", post);
+        element.setAttribute("src", source);
       }
-      created = true;
+      document.body.insertBefore(element, document.body.firstChild);
     }
     if (kind === "custom") element.style.backgroundImage = 'url("' + image + '")';
     const state = p.theme === "contrast" ? "off" : document.hidden || prefs.reduceMotion() ? "paused" : "running";
-    const previous = element.dataset.state;
     element.dataset.state = state;
     element.hidden = state === "off";
-    if (kind !== "matrix") return;
-    if (state !== "running") {
-      stop();
-      if (state === "paused" && !document.hidden && (created || previous !== state || redraw)) draw();
-    } else if (frame === null) {
-      draw();
-      frame = requestAnimationFrame(tick);
-    }
+    post();
   }
+
+  window.addEventListener("message", ev => {
+    if (element && element.dataset.kind === "pack" && ev.source === element.contentWindow && ev.data && ev.data.op === "ready") element.dataset.ready = "";
+  });
 
   function changed() { document.dispatchEvent(new Event("op-prefs")); }
 
@@ -161,14 +141,9 @@
     changed();
   }).catch(() => {});
 
-  document.addEventListener("op-prefs", () => sync(true));
-  document.addEventListener("visibilitychange", () => sync());
-  motion.addEventListener("change", () => sync());
-  scheme.addEventListener("change", () => sync(true));
-  window.addEventListener("resize", () => {
-    if (!canvas) return;
-    size();
-    sync(true);
-  });
+  document.addEventListener("op-prefs", sync);
+  document.addEventListener("visibilitychange", sync);
+  motion.addEventListener("change", sync);
+  scheme.addEventListener("change", sync);
   sync();
 })();

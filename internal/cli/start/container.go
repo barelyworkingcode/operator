@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"barelyworkingcode/operator/internal/adapter"
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/host"
 	"barelyworkingcode/operator/internal/cli/hostenv"
@@ -19,11 +21,12 @@ import (
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/cli/projectrun"
 	"barelyworkingcode/operator/internal/cli/sessions"
-	tmplcli "barelyworkingcode/operator/internal/cli/template"
 	"barelyworkingcode/operator/internal/cli/vault"
 	"barelyworkingcode/operator/internal/client"
 	"barelyworkingcode/operator/internal/container"
+	"barelyworkingcode/operator/internal/driver"
 	"barelyworkingcode/operator/internal/hosts"
+	"barelyworkingcode/operator/internal/mcp"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/node"
 	"barelyworkingcode/operator/internal/project"
@@ -31,7 +34,6 @@ import (
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/session"
 	"barelyworkingcode/operator/internal/telemetry"
-	"barelyworkingcode/operator/internal/template"
 	"barelyworkingcode/operator/internal/tools"
 	"barelyworkingcode/operator/internal/workers"
 )
@@ -53,12 +55,14 @@ func containerMode(deps base.Deps, trace, dir, project string) (workers.Mode, st
 
 // workerStart is one start in a container: what it made, so a failure removes exactly that.
 type workerStart struct {
-	deps  base.Deps
-	trace string
-	ctx   context.Context
-	rt    container.Runtime
-	host  string
-	made  projectrun.Made
+	deps    base.Deps
+	trace   string
+	ctx     context.Context
+	rt      container.Runtime
+	host    string
+	refresh string // the start command that replaces this worker: op start local <tool> (--project|--dir) ... --refresh
+	made    projectrun.Made
+	started bool // reuse started the stopped container, so its node bound op.sock before any agent ran
 }
 
 // workerConfig picks the configuration from this machine's own record of the tool.
@@ -100,10 +104,6 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 	if err := link.CallNode(deps, hosts.Local, c.Trace, "project.ls", session.ProjectLsParams{}, &ls); err != nil {
 		return SessionStarted{}, err
 	}
-	setting, err := workers.ReadSetting(deps.StateDir)
-	if err != nil {
-		return SessionStarted{}, base.Failed("fix or delete ~/.op/workers.json", "%v", err)
-	}
 	remoteGit := plan.git != nil
 	dir := plan.params.Dir
 	explicitProject := cmp.Or(namedProject, plan.projectName, plan.params.WorkerProject)
@@ -117,15 +117,16 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 	unmatched := matchedProject == "" && plan.params.Workers == "" && !plan.managedCheckout && !remoteGit
 
 	var (
-		templateName = plan.params.WorkerTemplate
-		key          string
-		secrets      []session.Secret
-		branch       string
-		commit       string
-		origin       string
-		gitName      string
-		gitEmail     string
+		key      string
+		secrets  []session.Secret
+		branch   string
+		commit   string
+		origin   string
+		gitName  string
+		gitEmail string
+		mounted  string // the project's own folder, bound at /work; "" = the worker clones a mirror
 	)
+	ll := &launchLock{dir: deps.StateDir}
 	if unmatched {
 		// No project matched: empty /work, no host mount, no mirror, no cache, no secrets.
 		if dir != "" {
@@ -133,9 +134,6 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 		}
 		dir = ""
 		key = project.Default
-		if templateName == "" {
-			templateName = projecthost.WorkerTemplateFor(nil, "", "", setting)
-		}
 	} else {
 		if remoteGit {
 			dir = ""
@@ -144,20 +142,23 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 			if err != nil {
 				return SessionStarted{}, err
 			}
-		}
-		if templateName == "" {
-			projects := ls.Projects
-			if plan.params.Workers != "" {
-				projects = nil
+			if p, ok := (project.File{Projects: ls.Projects}).Find(matchedProject); ok && p.Mount {
+				if err := checkMountDir(p, dir); err != nil {
+					return SessionStarted{}, err
+				}
+				mounted = dir
 			}
-			templateName = projecthost.WorkerTemplateFor(projects, explicitProject, dir, setting)
 		}
 		if remoteGit {
 			key = cmp.Or(namedProject, plan.git.Project)
 		} else {
 			key = namedProject
 			if key == "" || (!plan.managedCheckout && plan.projectName == "") {
-				key = projecthost.WorkerKey(ls.Projects, dir)
+				projects := ls.Projects
+				if p, ok := (project.File{Projects: projects}).Find(matchedProject); ok {
+					projects = append([]project.Project{p}, projects...) // two projects can share a folder: the named one wins
+				}
+				key = projecthost.WorkerKey(projects, dir)
 			}
 		}
 		secretProject := key
@@ -188,6 +189,11 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 			}
 		}
 		if !remoteGit {
+			if err := clearMounts(ctx, deps, ll, plan, key, dir, mounted); err != nil {
+				return SessionStarted{}, err
+			}
+		}
+		if !remoteGit && mounted == "" {
 			branch, commit, origin, err = projecthost.Checkout(ctx, dir)
 			if errors.Is(err, projecthost.ErrNotGit) {
 				return SessionStarted{}, base.Usage("run git init in the folder, or pass a folder that is in a git repository",
@@ -220,28 +226,38 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 		}
 		return SessionStarted{}, noRuntime(rt, err, hostHint)
 	}
-	// The image is built under a lock of its own, so a start of another template never waits for it.
-	// A topic that already has its container reuses it and needs no image; create builds one if the row is gone by the time the lock is held.
+	_, isDriver := driver.ParseEngine(rt.Name())
+	// The image is built under a lock of its own, so a start of another env never waits for it.
+	// Driver-managed runtimes with build:true invoke "<driver> build" under a per-hash lock; an existing pinned container reuses it and needs no image.
 	var img workerImage
-	if !topicRowExists(deps, key, plan.topic) {
-		img, err = prepareWorkerImageLocked(ctx, deps, rt, templateName, plan.params.WorkerTemplateDef)
-		if err != nil {
-			return SessionStarted{}, err
+	var envSpec *project.Env
+	if eb, ok := rt.(container.EnvBuilder); ok && eb.SupportsBuild() {
+		projects := ls.Projects
+		if plan.params.Workers != "" {
+			projects = nil
+		}
+		envSpec = workerEnv(projects, explicitProject, dir, plan.params.Env)
+		if plan.params.Refresh || !pinnedRowExists(deps, key, plan.topic, isDriver) {
+			if img, err = prepareEnvImage(ctx, deps, rt, eb, key, *envSpec); err != nil {
+				return SessionStarted{}, err
+			}
 		}
 	}
-	ll := &launchLock{dir: deps.StateDir}
 	if err := ll.acquire(ctx); err != nil {
 		return SessionStarted{}, base.Failed("check that "+deps.StateDir+" is writable, then run the command again", "cannot take the launch lock: %v", err)
 	}
 	defer ll.release()
+	if err := clearMounts(ctx, deps, ll, plan, key, dir, mounted); err != nil { // again: a worker may have been made since
+		return SessionStarted{}, err
+	}
 	var mirror string
-	if !unmatched && !remoteGit {
+	if !unmatched && !remoteGit && mounted == "" {
 		mirror, err = projecthost.SyncMirror(ctx, deps.StateDir, key, dir)
 		if err != nil {
 			return SessionStarted{}, base.Failed("check that the folder is a healthy git repository with a commit", "%v", err)
 		}
 	}
-	w := &workerStart{deps: deps, trace: c.Trace, ctx: ctx, rt: rt}
+	w := &workerStart{deps: deps, trace: c.Trace, ctx: ctx, rt: rt, refresh: refreshCommand(plan.params.Tool.Name, key, plan.params.Dir, plan.topic, unmatched)}
 	sent := false
 	defer func() {
 		if err != nil && !sent {
@@ -266,24 +282,34 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 	}
 	var reused hosts.Host
 	var isReuse bool
-	if plan.topic != "" {
+	if plan.topic != "" || isDriver {
 		file, err := hostenv.HostLoad(deps)
 		if err != nil {
 			return SessionStarted{}, err
 		}
-		reused, isReuse = findTopicHost(file, key, plan.topic)
+		reused, isReuse = findPinnedHost(file, key, plan.topic, isDriver)
+	}
+	if isReuse && plan.params.Refresh {
+		if err := host.DestroyPinnedWorker(ctx, deps, reused); err != nil {
+			return SessionStarted{}, err
+		}
+		reused, isReuse = hosts.Host{}, false
 	}
 	var (
-		tmplName string
-		row      hosts.Host
-		conn     *client.Conn
-		release  func()
+		row     hosts.Host
+		conn    *client.Conn
+		release func()
 	)
 	if isReuse {
-		row, tmplName = reused, reused.Container.Template
+		row = reused
 		w.host = row.Name
 		conn, release, err = w.reuse(row)
 		if errors.Is(err, errTopicHostGone) {
+			if id := row.Container.DeviceID; id != "" {
+				if derr := vault.HostDeleteDevice(ctx, deps, row.Name, id); derr != nil {
+					return SessionStarted{}, derr
+				}
+			}
 			if rerr := hosts.Remove(deps.StateDir, row.Name); rerr != nil && !errors.Is(rerr, hosts.ErrNotFound) {
 				return SessionStarted{}, base.Failed("run: op container rm "+row.Name+" --destroy --yes", "cannot drop the stale host row %q: %v", row.Name, rerr)
 			}
@@ -291,10 +317,10 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 		}
 	}
 	if !isReuse {
-		if err := checkWorkerSlots(ctx, deps, c.Trace); err != nil {
+		if err := checkWorkerSlots(ctx, deps, c.Trace, ""); err != nil {
 			return SessionStarted{}, err
 		}
-		conn, release, row, tmplName, err = w.create(plan, key, dir, mirror, templateName, img, rt)
+		conn, release, row, err = w.create(plan, key, dir, mirror, mounted, img, envSpec, rt)
 	}
 	if err != nil {
 		return SessionStarted{}, err
@@ -302,12 +328,12 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 	name := row.Name
 	defer release()
 	defer conn.Close()
-	// A topic's first start keeps the lock through the clone and the join: its next start finds a cloned, joined container.
-	holdThroughStart := !isReuse && plan.topic != ""
+	// A pinned worker's first start keeps the lock through clone and join so a concurrent start reuses it.
+	holdThroughStart := !isReuse && (plan.topic != "" || isDriver)
 	if !holdThroughStart {
 		ll.release()
 	}
-	rec, err := w.probeTool(conn, plan, tmplName)
+	rec, err := w.probeTool(conn, plan)
 	if err != nil {
 		return SessionStarted{}, err
 	}
@@ -343,6 +369,12 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 	}
 	plan.host = name
 	plan.record = rec
+	var launchMCP *mcp.LaunchInfo
+	if plan.params.MCPProject != "" && plan.params.MCPProject == row.Container.Project {
+		var args []string
+		launchMCP, args = w.deliverMCP(row, conn, rec.Adapter, joined, ll)
+		plan.record.Args = append(slices.Clone(rec.Args), args...)
+	}
 	if cfg.Name != "" {
 		plan.record.Configs, plan.record.Default = []hosts.ToolConfig{cfg}, cfg.Name // in memory only: hosts.json keeps the probed record
 	}
@@ -360,8 +392,7 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 		plan.params.BoundProject = ""
 	}
 	plan.params.Workers = ""
-	plan.params.WorkerTemplate = ""
-	plan.params.WorkerTemplateDef = nil
+	plan.params.Env = nil
 	plan.params.Dir = projecthost.Work
 	if remoteGit {
 		g := *plan.git
@@ -391,6 +422,7 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 	}
 	if err == nil {
 		started.Host = name
+		started.MCP = launchMCP
 		brief := sessions.BriefOf(row, hosts.Local)
 		started.Container = &session.WorkerContainer{
 			Name: brief.Name, Image: row.Container.Image, Runtime: brief.Runtime, Mounts: brief.Mounts,
@@ -406,7 +438,7 @@ func startInContainer(ctx context.Context, deps base.Deps, c base.Call, plan Sta
 	return started, err
 }
 
-func checkWorkerSlots(ctx context.Context, deps base.Deps, trace string) error {
+func checkWorkerSlots(ctx context.Context, deps base.Deps, trace, excludeName string) error {
 	limits, err := node.ReadLimits(deps.StateDir)
 	if err != nil {
 		return base.Failed(node.LimitsHint, "%v", err)
@@ -419,15 +451,31 @@ func checkWorkerSlots(ctx context.Context, deps base.Deps, trace string) error {
 		return err
 	}
 	defer conn.Close()
-	var st node.StatsResult
-	if err := conn.Call(ctx, "node.stats", node.StatsParams{}, &st); err != nil {
-		return link.NodeCallError(hosts.Local, err)
-	}
-	if st.Slots == nil {
-		return link.MapNodeError(node.WorkerSlotCountError(errors.New("node.stats did not report slots")), "")
-	}
-	if st.Slots.Used >= st.Slots.Limit {
-		return link.MapNodeError(node.WorkerLimitError(st.Name, *st.Slots), "")
+	for attempt := 0; attempt < 2; attempt++ {
+		var st node.StatsResult
+		if err := conn.Call(ctx, "node.stats", node.StatsParams{}, &st); err != nil {
+			return link.NodeCallError(hosts.Local, err)
+		}
+		if st.Slots == nil {
+			return link.MapNodeError(node.WorkerSlotCountError(errors.New("node.stats did not report slots")), "")
+		}
+		if st.Slots.Used < st.Slots.Limit {
+			return nil
+		}
+		var busy []string
+		if attempt == 0 {
+			stopped, live, serr := host.StopIdlePinnedWorker(ctx, deps, excludeName)
+			if serr == nil && stopped != "" {
+				fmt.Fprintf(os.Stderr, "stopped idle pinned worker %s to free a worker slot\n", stopped)
+				continue
+			}
+			busy = live
+		}
+		limitErr := node.WorkerLimitError(st.Name, *st.Slots)
+		if len(busy) > 0 {
+			limitErr.Message += "; running with live sessions: " + strings.Join(busy, ", ")
+		}
+		return link.MapNodeError(limitErr, "")
 	}
 	return nil
 }
@@ -470,6 +518,41 @@ func resolveWorkerDir(deps base.Deps, dir string) (string, error) {
 	return resolved, nil
 }
 
+// checkMountDir refuses to mount a folder that is not p's own, or one reached through a symlink.
+func checkMountDir(p project.Project, resolved string) error {
+	home, _ := os.UserHomeDir()
+	own, err := project.ExpandDir(home, p.Dir)
+	if err != nil || filepath.Clean(own) != resolved {
+		return base.Usage("run: op project set "+p.Name+" --dir <the real path>, or start in the project's own folder",
+			"project %q mounts its folder %s, and this start resolves to %s", p.Name, p.Dir, resolved)
+	}
+	return nil
+}
+
+// clearMounts refuses a start whose kept worker has another /work, and one that would run host git in a folder some
+// worker still mounts. A refresh destroys the kept worker here when it holds a mount, before that git.
+func clearMounts(ctx context.Context, deps base.Deps, ll *launchLock, plan StartPlan, key, dir, mounted string) error {
+	file, err := hostenv.HostLoad(deps)
+	if err != nil {
+		return err
+	}
+	pinned, kept := findPinnedHost(file, key, plan.topic, true)
+	if kept && !plan.params.Refresh && projecthost.WorkMount(pinned) != mounted {
+		return base.Failed("run: "+refreshCommand(plan.params.Tool.Name, key, plan.params.Dir, plan.topic, false),
+			"worker %s was made with another /work", pinned.Name)
+	}
+	if mounted != "" {
+		return nil
+	}
+	if h, ok := projecthost.MountedBy(file, dir, pinned.Name); ok {
+		return base.Failed("run: op container rm "+h.Name+" --destroy --yes", "worker %s still mounts %s, and op runs no git in a folder a worker can write", h.Name, projecthost.WorkMount(h))
+	}
+	if kept && projecthost.WorkMount(pinned) != "" {
+		return ll.locked(ctx, func() error { return host.DestroyPinnedWorker(ctx, deps, pinned) })
+	}
+	return nil
+}
+
 func noRuntime(rt container.Runtime, err error, hostHint string) *base.Error {
 	return runtimeUnavailable(rt.Name(), hostenv.UnavailableHint(rt, err)+"; or "+hostHint)
 }
@@ -499,33 +582,6 @@ func tailnetReady(deps base.Deps, key string) bool {
 	}
 	stored, err := vault.SecretStored(deps, vault.OAuthSecret)
 	return err == nil && stored
-}
-
-// prepareWorkerImage builds the image of the worker template when absent. A def the sender carried
-// is used as given; without one the template is loaded from this node.
-func prepareWorkerImage(ctx context.Context, deps base.Deps, rt container.Runtime, name string, def *template.Template) (t template.Template, rev, image string, err error) {
-	if def != nil {
-		t = *def
-	} else {
-		t, err = template.Load(deps.StateDir, name)
-	}
-	if errors.Is(err, template.ErrNotFound) {
-		return t, "", "", &base.Error{Message: err.Error(), Hint: "run: op template show " + name, Code: base.CodeNotFound}
-	}
-	if err != nil {
-		return t, "", "", base.Failed("run: op template show "+name, "template %q cannot be loaded: %v", name, err)
-	}
-	if missing := template.MissingBuiltin(t); len(missing) > 0 {
-		fmt.Fprintf(os.Stderr, "worker template lacks built-in software: %s; run: op template add %s %s, then op template build %s\n",
-			strings.Join(missing, ", "), name, strings.Join(missing, " "), name)
-	}
-	img, err := tmplcli.EnsureBuilt(ctx, deps, rt, t, "start", func(err error) error {
-		return base.Failed("run: op template show "+name, "%v", err)
-	})
-	if err != nil {
-		return t, "", "", err
-	}
-	return t, img.Rev, img.Image, nil
 }
 
 // prepareCache makes the project's cache where the engine keeps storage: a labelled volume, a 0700 folder
@@ -632,7 +688,8 @@ func (w *workerStart) run(spec container.CreateSpec, row hosts.Host) (*client.Co
 		}
 		last = err
 		if state, serr := hostenv.HostState(w.ctx, w.rt, w.host); serr == nil && state == "running" {
-			return nil, nil, err // the container lives and its node refuses: a fresh one will not differ
+			// the container lives and its node refuses: a fresh one will not differ
+			return nil, nil, base.Failed(w.recoverHint(), "worker container %s started but its node refused the connection: %v", w.host, err)
 		}
 	}
 	reason := "its node ended before it answered"
@@ -649,12 +706,12 @@ func (w *workerStart) run(spec container.CreateSpec, row hosts.Host) (*client.Co
 
 // probeTool looks for the tool in the image as the image user. The record it returns has the tool's default
 // arguments and no configuration: the host's own arguments and configuration are not the worker's.
-func (w *workerStart) probeTool(conn *client.Conn, plan StartPlan, templateName string) (hosts.Tool, error) {
+func (w *workerStart) probeTool(conn *client.Conn, plan StartPlan) (hosts.Tool, error) {
 	name := plan.params.Tool.Name
 	if plan.record.Adapter == "terminal" && name == "shell" {
 		return hosts.Tool{Name: "shell", Adapter: "terminal"}, nil // the container's node resolves its login shell
 	}
-	rec, err := projectrun.ProbeTool(w.ctx, conn, w.host, templateName, name, "", fmt.Sprintf("tool %s is not in template %s", name, templateName))
+	rec, err := projectrun.ProbeTool(w.ctx, conn, w.host, name, "", fmt.Sprintf("tool %s is not in the worker image", name))
 	if err != nil {
 		return hosts.Tool{}, err
 	}
@@ -683,31 +740,37 @@ func (w *workerStart) guestFailed(err error, format string) error {
 	if errors.As(err, &perr) {
 		reason = perr.Message
 		if perr.Code == protocol.CodeUnknownMethod {
-			hint = "rebuild its image: op template build <template>"
+			hint = w.recoverHint()
 		}
 	}
 	return base.Failed(hint, format, w.host, reason)
 }
 
 // create makes the container, history and host row of a first start in a topic or of any start outside one.
-func (w *workerStart) create(plan StartPlan, key, dir, mirror, templateName string, img workerImage, rt container.Runtime) (*client.Conn, func(), hosts.Host, string, error) {
+func (w *workerStart) create(plan StartPlan, key, dir, mirror, mounted string, img workerImage, envSpec *project.Env, rt container.Runtime) (*client.Conn, func(), hosts.Host, error) {
 	ctx, deps := w.ctx, w.deps
-	if img.image == "" {
+	if eb, ok := rt.(container.EnvBuilder); ok && eb.SupportsBuild() && envSpec != nil && img.image == "" {
 		var err error
-		if img, err = prepareWorkerImageLocked(ctx, deps, rt, templateName, plan.params.WorkerTemplateDef); err != nil {
-			return nil, nil, hosts.Host{}, "", err
+		if img, err = prepareEnvImage(ctx, deps, rt, eb, key, *envSpec); err != nil {
+			return nil, nil, hosts.Host{}, err
 		}
 	}
-	tmpl, rev, image := img.tmpl, img.rev, img.image
+	if img.image == "" {
+		img.image = rt.Name()
+		if plan.params.Env != nil {
+			eff := plan.params.Env.WithDefaults()
+			img.cpus, img.memory = eff.CPUs, eff.Memory
+		}
+	}
 	nodeLabels, err := hostenv.NodeLabels(deps)
 	if err != nil {
-		return nil, nil, hosts.Host{}, "", err
+		return nil, nil, hosts.Host{}, err
 	}
 	var cache string
 	if key != project.Default {
 		cache, err = prepareCache(ctx, deps, rt, key)
 		if err != nil {
-			return nil, nil, hosts.Host{}, "", err
+			return nil, nil, hosts.Host{}, err
 		}
 	}
 	sweep, sweepErr := host.RetireIdleProjectWorkers(ctx, deps, key)
@@ -726,36 +789,52 @@ func (w *workerStart) create(plan StartPlan, key, dir, mirror, templateName stri
 	}
 	name, err := workerHostName(ctx, deps, rt, key)
 	if err != nil {
-		return nil, nil, hosts.Host{}, "", err
+		return nil, nil, hosts.Host{}, err
 	}
 	w.host = name
 	var nodeName string
 	if plan.topic != "" {
 		var st node.StatsResult
 		if err := link.CallNode(deps, hosts.Local, w.trace, "node.stats", node.StatsParams{}, &st); err != nil {
-			return nil, nil, hosts.Host{}, "", err
+			return nil, nil, hosts.Host{}, err
 		}
 		nodeName = st.Name
 	}
 	row, spec := projecthost.WorkerSpec(projecthost.WorkerOptions{
-		Key: key, Host: name, Template: tmpl, Image: image, Rev: rev, Runtime: rt.Name(),
-		Mirror: mirror, Cache: cache, Home: workerHome, Dir: dir,
+		Key: key, Host: name, CPUs: img.cpus, Memory: img.memory, Image: img.image, Runtime: rt.Name(),
+		Mirror: mirror, Mount: mounted, Cache: cache, Home: workerHome, Dir: dir,
 		Topic: plan.topic, Node: nodeName, NodeID: nodeLabels[container.NodeIDLabel],
 	})
+	if img.image != rt.Name() {
+		spec.Labels[container.TemplateLabel] = img.image // up.template carries the built ref to the driver
+	}
 	row.Container.Starting = true // the idle sweep of another start leaves it until its session is accepted
 	if err := hosts.Add(deps.StateDir, row); err != nil {
-		return nil, nil, hosts.Host{}, "", base.Failed("check that "+deps.StateDir+" is writable, then run the command again", "cannot record host %q: %v", name, err)
+		return nil, nil, hosts.Host{}, base.Failed("check that "+deps.StateDir+" is writable, then run the command again", "cannot record host %q: %v", name, err)
 	}
 	w.made.Row = true
 	conn, release, err := w.run(spec, row)
-	return conn, release, row, tmpl.Name, err
+	return conn, release, row, err
 }
 
-// findTopicHost is the worker row of the project's container that serves the topic.
-func findTopicHost(file hosts.File, key, topic string) (hosts.Host, bool) {
+// findPinnedHost finds the worker row pinned to (key, topic), or to key alone when pinByProject is true
+// (used by driver:* engines to reuse one warm VM per project).
+func findPinnedHost(file hosts.File, key, topic string, pinByProject bool) (hosts.Host, bool) {
 	for _, h := range file.Hosts {
-		if c := h.Container; h.Kind == hosts.KindContainer && c != nil && c.Worker && c.Topic == topic && c.Project == key {
-			return h, true
+		c := h.Container
+		if h.Kind != hosts.KindContainer || c == nil || !c.Worker || c.Project != key {
+			continue
+		}
+		if topic != "" {
+			if c.Topic == topic {
+				return h, true
+			}
+			continue
+		}
+		if pinByProject && c.Topic == "" {
+			if _, isDriver := driver.ParseEngine(c.RuntimeName()); isDriver {
+				return h, true
+			}
 		}
 	}
 	return hosts.Host{}, false
@@ -764,30 +843,35 @@ func findTopicHost(file hosts.File, key, topic string) (hosts.Host, bool) {
 // errTopicHostGone is reuse's answer when the remembered container no longer exists: start makes a new one.
 var errTopicHostGone = errors.New("topic container is gone")
 
-// reuse connects to the container of a topic's earlier start, starting it when stopped. It makes and
-// removes nothing: a container that is gone or is not the topic's is an error, never a new one under its name.
+// reuse connects to a pinned container/VM from an earlier start, starting it when stopped. It makes and
+// removes nothing: a container that is gone or whose labels do not match is an error, never a new one under its name.
 func (w *workerStart) reuse(row hosts.Host) (*client.Conn, func(), error) {
 	hint := "run: op container rm " + row.Name + " --destroy --yes"
 	info, err := w.rt.Inspect(w.ctx, row.Name)
 	if errors.Is(err, container.ErrNotFound) {
-		return nil, nil, fmt.Errorf("%w: the container of host %q for topic %s", errTopicHostGone, row.Name, row.Container.Topic)
+		return nil, nil, fmt.Errorf("%w: the container of host %q", errTopicHostGone, row.Name)
 	}
 	if err != nil {
 		return nil, nil, hostenv.HostRuntimeError(w.rt, err)
 	}
-	if info.Labels[container.TopicLabel] != row.Container.Topic {
-		return nil, nil, base.Failed(hint, "container %q is not the container of topic %s", row.Name, row.Container.Topic)
+	if row.Container.Topic != "" {
+		if info.Labels[container.TopicLabel] != row.Container.Topic {
+			return nil, nil, base.Failed(hint, "container %q is not the container of topic %s", row.Name, row.Container.Topic)
+		}
+	} else if info.Labels[container.ProjectLabel] != row.Container.Project {
+		return nil, nil, base.Failed(hint, "container %q is not the container of project %s", row.Name, row.Container.Project)
 	}
 	ctx := w.ctx
 	if info.State == "stopped" {
-		if err := checkWorkerSlots(ctx, w.deps, w.trace); err != nil {
+		if err := checkWorkerSlots(ctx, w.deps, w.trace, row.Name); err != nil {
 			return nil, nil, err
 		}
 		ctx = link.WithStart(ctx)
+		w.started = true
 	}
 	conn, err := link.ConnectHostVia(ctx, w.deps, row.Name, w.trace, false)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, w.pinnedConnectError(err)
 	}
 	return conn, func() {}, nil
 }
@@ -829,34 +913,54 @@ func (l *launchLock) locked(ctx context.Context, fn func() error) error {
 	return fn()
 }
 
-// workerImage is a worker template with the image built from it.
-type workerImage struct {
-	tmpl       template.Template
-	rev, image string
-}
-
-// prepareWorkerImageLocked builds the template's image under the template's own build lock: two starts
-// of one cold template build once, and a start of another template does not wait.
-func prepareWorkerImageLocked(ctx context.Context, deps base.Deps, rt container.Runtime, name string, def *template.Template) (workerImage, error) {
-	unlock, err := projecthost.Lock(ctx, filepath.Join(deps.StateDir, "templates", name+".build"))
-	if err != nil {
-		return workerImage{}, base.Failed("check that "+deps.StateDir+" is writable, then run the command again", "cannot take the build lock of template %s: %v", name, err)
+// workerEnv returns the worker env the start RPC or the matched project sets, else the default env.
+func workerEnv(projects []project.Project, name, resolvedDir string, override *project.Env) *project.Env {
+	if override != nil {
+		e := override.WithDefaults()
+		return &e
 	}
-	defer unlock()
-	tmpl, rev, image, err := prepareWorkerImage(ctx, deps, rt, name, def)
-	return workerImage{tmpl, rev, image}, err
+	file := project.File{Projects: projects}
+	if name != "" {
+		if p, ok := file.Find(name); ok && p.Env != nil {
+			e := p.Env.WithDefaults()
+			return &e
+		}
+	}
+	if resolvedDir != "" {
+		home, _ := os.UserHomeDir()
+		if p, ok := file.ForDir(home, resolvedDir); ok && p.Env != nil {
+			e := p.Env.WithDefaults()
+			return &e
+		}
+	}
+	e := project.DefaultEnv()
+	return &e
 }
 
 // joinTailnet joins the worker's container to the tailnet like hostjoin.HostJoinTailnet, but takes the
 // launch lock only for the write of the device id, never for the join.
 func (w *workerStart) joinTailnet(row hosts.Host, conn *client.Conn, key string, ll *launchLock) (hostjoin.HostTailnet, error) {
-	ephemeral := key != "" || row.Container.Lifetime == hosts.Ephemeral
+	supplied := key != ""
+	ephemeral := supplied || row.Container.Lifetime == hosts.Ephemeral
+	recorded := !w.started && (row.Container.DeviceID != "" || row.Container.PeerID != "")
+	if recorded {
+		key = ""
+	}
 	want := hostjoin.JoinWant{
 		Name: row.Name, Tag: vault.WorkerTag, Ephemeral: ephemeral, Key: key,
-		Retry: "op container down " + row.Name + ", then op container up " + row.Name,
+		Retry:    "op container down " + row.Name + ", then op container up " + row.Name,
+		Recorded: recorded, Trace: w.trace,
 	}
 	tn, err := hostjoin.JoinNode(w.ctx, w.deps, row.Name, want, conn)
-	if key != "" {
+	if tn.DeviceID != "" && row.Container.PeerID != tn.DeviceID {
+		id := tn.DeviceID
+		if perr := ll.locked(w.ctx, func() error {
+			return hosts.Update(w.deps.StateDir, row.Name, func(c *hosts.Container) { c.PeerID = id })
+		}); perr != nil {
+			fmt.Fprintf(os.Stderr, "warning: the device id of worker %s was not recorded, so it can call no service: %v\n", row.Name, perr)
+		}
+	}
+	if supplied {
 		tn.DeviceID = ""
 	}
 	if tn.DeviceID != "" && row.Container.DeviceID != tn.DeviceID {
@@ -871,17 +975,54 @@ func (w *workerStart) joinTailnet(row hosts.Host, conn *client.Conn, key string,
 	return tn, err
 }
 
-// topicRowExists peeks at hosts.json with no lock: a true answer only lets the start skip an image it
+// deliverMCP opens the project's MCP grants to the worker's container and returns the tool arguments that name them.
+// The container's node learns only which node to ask, so no credential enters it. It never fails the launch.
+func (w *workerStart) deliverMCP(row hosts.Host, conn *client.Conn, adapterName string, joined bool, ll *launchLock) (*mcp.LaunchInfo, []string) {
+	servers, err := mcp.GrantedMCPs(w.deps.StateDir, row.Container.Project)
+	if err != nil {
+		return &mcp.LaunchInfo{State: mcp.LaunchSkipped, Note: "cannot read this node's MCP grants"}, nil
+	}
+	if len(servers) == 0 {
+		return nil, nil
+	}
+	slices.Sort(servers)
+	servers = slices.Compact(servers)
+	skipped := func(why string) (*mcp.LaunchInfo, []string) {
+		return &mcp.LaunchInfo{State: mcp.LaunchSkipped, Servers: servers, Note: why}, nil
+	}
+	if !joined {
+		return skipped("the worker is not on the tailnet")
+	}
+	cfg, _, err := mesh.LoadConfig(w.deps.StateDir)
+	if err != nil {
+		return skipped(err.Error())
+	}
+	if err := ll.locked(w.ctx, func() error {
+		return hosts.Update(w.deps.StateDir, row.Name, func(c *hosts.Container) { c.MCPGrants = true })
+	}); err != nil {
+		return skipped("cannot record the MCP access of host " + row.Name + ": " + err.Error())
+	}
+	if err := conn.Call(w.ctx, "mcp.hold", mcp.HoldParams{Host: cfg.Name}, nil); err != nil {
+		return skipped("the worker's node did not take the MCP access: " + err.Error())
+	}
+	args, ok := adapter.MCPArgs(adapterName, projecthost.NodeCmd[0], servers)
+	if !ok {
+		return skipped("the " + adapterName + " adapter cannot take MCP servers")
+	}
+	return &mcp.LaunchInfo{State: mcp.LaunchDelivered, Servers: servers}, args
+}
+
+// pinnedRowExists peeks at hosts.json with no lock: a true answer only lets the start skip an image it
 // would not use, and the start looks again under the lock.
-func topicRowExists(deps base.Deps, key, topic string) bool {
-	if topic == "" {
+func pinnedRowExists(deps base.Deps, key, topic string, pinByProject bool) bool {
+	if topic == "" && !pinByProject {
 		return false
 	}
 	file, err := hostenv.HostLoad(deps)
 	if err != nil {
 		return false
 	}
-	_, found := findTopicHost(file, key, topic)
+	_, found := findPinnedHost(file, key, topic, pinByProject)
 	return found
 }
 
@@ -895,4 +1036,53 @@ func localWorkerMode(deps base.Deps, trace, dir, project string) (workers.Mode, 
 		}
 	}
 	return mode, deciding, err
+}
+
+// workerImage is the image a worker starts from and the size it asks for.
+type workerImage struct {
+	cpus          int
+	memory, image string
+}
+
+// prepareEnvImage builds env into an image of the worker.
+func prepareEnvImage(ctx context.Context, deps base.Deps, rt container.Runtime, eb container.EnvBuilder, key string, env project.Env) (workerImage, error) {
+	img, err := projectrun.PrepareEnvImage(ctx, deps, rt, eb, key, env)
+	return workerImage{cpus: img.CPUs, memory: img.Memory, image: img.Image}, err
+}
+
+// refreshCommand is the start that replaces a project's idle worker.
+func refreshCommand(tool, key, dir, topic string, unmatched bool) string {
+	target := "--project " + key
+	if unmatched {
+		target = "--dir " + shellQuote(cmp.Or(dir, "<dir>"))
+	}
+	if topic != "" {
+		target += " --topic " + shellQuote(topic)
+	}
+	return fmt.Sprintf("op start local %s %s --refresh", cmp.Or(tool, "<tool>"), target)
+}
+
+// recoverHint is the recovery for a worker whose node does not answer or predates a call.
+func (w *workerStart) recoverHint() string {
+	return "replace the idle worker with a current image: change the project env if needed, then run: " + w.refresh
+}
+
+// shellQuote single-quotes s unless it is plain.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/@:+-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// pinnedConnectError keeps the error and its exit code. A guest that needs replacing (exit 6) gets the
+// worker's refresh hint in place of the manual host's; any other refusal, such as an outdated caller, is unchanged.
+func (w *workerStart) pinnedConnectError(err error) error {
+	var be *base.Error
+	if errors.As(err, &be) && be.Code == base.CodeInstallNeeded {
+		fixed := *be
+		fixed.Hint = w.recoverHint()
+		return &fixed
+	}
+	return err
 }

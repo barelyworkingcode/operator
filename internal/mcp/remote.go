@@ -22,6 +22,13 @@ type RunParams struct {
 	Meta      map[string][]string `json:"meta,omitempty"`
 }
 
+// CallAsParams is mcp.call: the owner or the chief calls one tool directly, with no project and no grant.
+type CallAsParams struct {
+	MCP       string          `json:"mcp"`
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+}
+
 // RelayToolsParams and RelayCallParams are a pinned node's mcp.via.* for a session of project, sent to its chief.
 type RelayToolsParams struct {
 	Project string `json:"project"`
@@ -35,6 +42,7 @@ type RelayCallParams struct {
 
 func (s *Service) registerRemote(srv *serve.Server) {
 	srv.Handle("mcp.run", s.run)
+	srv.Handle("mcp.call", s.callAs)
 	srv.Handle("mcp.relay.tools", s.relayTools)
 	srv.Handle("mcp.relay.call", s.relayCall)
 }
@@ -201,6 +209,27 @@ func (s *Service) run(ctx context.Context, req serve.Request) (any, error) {
 	return res, nil
 }
 
+func (s *Service) callAs(ctx context.Context, req serve.Request) (any, error) {
+	var p CallAsParams
+	if err := json.Unmarshal(req.Params, &p); err != nil || p.MCP == "" || p.Tool == "" {
+		return nil, badParams(`mcp.call params are {"mcp", "tool", "arguments"}`)
+	}
+	if err := localDoor(req.Caller, "mcp.call"); err != nil {
+		return nil, err
+	}
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
+	if err := Record(s.stateDir, RecordEntry{Kind: KindCall, MCP: p.MCP, Tool: p.Tool, Outcome: OutcomeOK, Who: callerWho(req.Caller)}); err != nil {
+		return nil, recordFailed(err)
+	}
+	res, err := s.exec(ctx, p.MCP, p.Tool, p.Arguments, nil)
+	if err != nil {
+		return nil, callErr(err)
+	}
+	return res, nil
+}
+
 // relayProject is the project a pinned node's relay acts for, once the chief sees that the project reaches it.
 func (s *Service) relayProject(req serve.Request, project string) error {
 	if project == "" || s.ProjectReaches == nil || !s.ProjectReaches(project, req.Caller.Device) {
@@ -231,13 +260,14 @@ func (s *Service) relayCall(ctx context.Context, req serve.Request) (any, error)
 	return s.call(ctx, CallParams{MCP: p.MCP, Tool: p.Tool, Arguments: p.Arguments}, p.Project)
 }
 
-// relay sends a session's list or call to the chief, which checks and records it.
-func (s *Service) relay(ctx context.Context, chief, method string, params any) (json.RawMessage, error) {
+// relay sends a session's list or call to the node that answers for it: the chief, which checks and records it, or
+// the node that made this container.
+func (s *Service) relay(ctx context.Context, node, method string, params any) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.via.dial+s.via.list+s.via.call)
 	defer cancel()
-	conn, err := s.dial(ctx, chief)
+	conn, err := s.dial(ctx, node)
 	if err != nil {
-		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("cannot reach the chief node %s: %v", chief, err)}
+		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("cannot reach the node %s: %v", node, err)}
 	}
 	defer conn.Close()
 	var res json.RawMessage

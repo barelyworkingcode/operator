@@ -60,7 +60,7 @@ func checkWork(ctx context.Context, rt container.Runtime, h hosts.Host, archiveD
 	if err != nil {
 		return "", "", err
 	}
-	if c := h.Container; c.Template != "" && (info.Labels[container.ProjectLabel] != c.Project || !strings.HasPrefix(info.Image, "op-"+c.Template+":")) {
+	if c := h.Container; c.Worker && c.Project != "" && info.Labels[container.ProjectLabel] != c.Project {
 		return "", "", fmt.Errorf("container %s does not match its worker row", h.Name)
 	}
 	stopOnReturn := false
@@ -105,6 +105,9 @@ func checkWork(ctx context.Context, rt container.Runtime, h hosts.Host, archiveD
 }
 
 func checkWorkerCheckout(ctx context.Context, conn *client.Conn, h hosts.Host) error {
+	if WorkMount(h) != "" {
+		return nil // the files are the host's own and stay when the container goes
+	}
 	ctx, cancel := context.WithTimeout(ctx, workerCallBound)
 	defer cancel()
 	if h.Container.Project == "" || h.Container.Project == project.Default {

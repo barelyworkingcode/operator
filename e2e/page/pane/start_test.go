@@ -64,16 +64,10 @@ func sessionRow(v *page.View, name string) string {
 	return `.nodes .srow[data-sid$="/` + name + `"]`
 }
 
-// openStart opens the page at the view, taps + on the node's row in the By node list and waits for the picker to be ready.
+// openStart opens the page at the view and the new session form of local, ready.
 func openStart(t *testing.T, v *page.View) (*page.Tab, string) {
 	t.Helper()
-	tab := v.Open(t)
-	tab.Tap(t, `.treesw [data-mode="node"]`)
-	tab.WaitSel(t, `.nodes .nrow`)
-	tab.Tap(t, `.nodes .nrow .newsess[aria-label="New session on local"]`)
-	form := `form.pick[data-node="local"]`
-	tab.WaitSel(t, form+`[data-state="ready"]`)
-	return tab, form
+	return openPickerOn(t, v, "local")
 }
 
 // TestStartFolder: Or just a folder, with a folder of the test's own and the stand-in tool, starts a session in that folder with that tool;
@@ -97,8 +91,10 @@ func TestStartFolder(t *testing.T) {
 		if n := tab.Count(t, `.nodes .nrow .nodetools`); n != 0 {
 			t.Fatalf("the node row has %d Tools buttons, want 0", n)
 		}
-		tab.Wait(t, `(s) => { const b = document.querySelector(s), nk = b.closest(".nrow").querySelector(".nk"); if (!nk) return false; const d = b.getBoundingClientRect().left - nk.getBoundingClientRect().right; return d >= 0 && d <= 12; }`,
-			`.nodes .nrow .newsess[aria-label="New session on local"]`)
+		if !v.Touch {
+			tab.Wait(t, `(s) => { const b = document.querySelector(s), nk = b.closest(".nrow").querySelector(".nk"); if (!nk) return false; const d = b.getBoundingClientRect().left - nk.getBoundingClientRect().right; return d >= 0 && d <= 12; }`,
+				`.nodes .nrow .newsess[aria-label="New session on local"]`)
+		}
 
 		tab.Tap(t, form+` button.tool[data-tool="claude"]`)
 		tab.Fill(t, form+` input[name="dir"]`, dir)
@@ -239,7 +235,7 @@ func TestStartProjectOnPeer(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Rename(src, dir); err != nil {
+		if err := os.CopyFS(dir, os.DirFS(src)); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { os.RemoveAll(dir) })
@@ -308,7 +304,7 @@ func TestStartProjectOnPinnedPeer(t *testing.T) {
 	chief.MustOp(t, "node", "join", "--loop", netDir, "--name", chief.Name, "--tag", "tag:op-chief")
 	peer.MustOp(t, "node", "join", "--loop", netDir, "--name", peer.Name, "--tag", "tag:op")
 	chief.MustOp(t, "node", "add", peer.Name)
-	chief.MustOp(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=docker")
+	chief.MustOp(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=driver:docker")
 	chief.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(chief.Home, "chief"))
 	chief.MustOp(t, "start", "chief")
 	sec, val := fx.Name(t, "ppsec"), "optest-fake-"+fx.Name(t, "v")
@@ -330,9 +326,7 @@ func TestStartProjectOnPinnedPeer(t *testing.T) {
 		tab := v.OpenURL(t, chief.PageURL(t))
 		tab.WaitSel(t, "#ws")
 		tab.Tap(t, `.treesw [data-mode="node"]`)
-		btn := `.nodes .nrow .newsess[aria-label="New session on ` + peer.Name + `"]`
-		tab.WaitSel(t, btn)
-		tab.Tap(t, btn)
+		pickNode(t, tab, peer.Name)
 		form := `form.pick[data-node="` + peer.Name + `"]`
 		tab.WaitSel(t, form+`[data-state="ready"]`)
 		card := form + ` button.proj[data-project="` + m.name + `"]`

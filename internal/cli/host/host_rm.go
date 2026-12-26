@@ -4,7 +4,6 @@ import (
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/hostenv"
 	"barelyworkingcode/operator/internal/cli/link"
-	tmplcli "barelyworkingcode/operator/internal/cli/template"
 	"barelyworkingcode/operator/internal/cli/vault"
 
 	"context"
@@ -17,6 +16,9 @@ import (
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mesh"
 	"barelyworkingcode/operator/internal/projecthost"
+	"barelyworkingcode/operator/internal/protocol"
+	"barelyworkingcode/operator/internal/session"
+	topicpkg "barelyworkingcode/operator/internal/topic"
 )
 
 func hostRm(deps base.Deps) func(base.Call) (base.Result, error) { return hostRmWith(deps, true) }
@@ -26,16 +28,16 @@ func hostRmWith(deps base.Deps, ask bool) func(base.Call) (base.Result, error) {
 	return func(c base.Call) (base.Result, error) {
 		name := c.Args[0]
 		ctx := context.Background()
-		if _, destroy := c.Flags["--destroy"]; destroy && ask {
-			if err := link.AllowSensitive(deps, c, "op container rm "+name+" --destroy"); err != nil {
-				return base.Result{}, err
-			}
-		}
 		file, err := hostenv.HostLoad(deps)
 		if err != nil {
 			return base.Result{}, err
 		}
 		h, found := file.Find(name)
+		if _, destroy := c.Flags["--destroy"]; destroy && ask && !(found && ownWorker(deps, c, h)) {
+			if err := link.AllowSensitive(deps, c, "op container rm "+name+" --destroy"); err != nil {
+				return base.Result{}, err
+			}
+		}
 		if found && h.Kind == hosts.KindNode {
 			return hostRmNode(deps, c, h)
 		}
@@ -64,6 +66,9 @@ func hostRmWith(deps base.Deps, ask bool) func(base.Call) (base.Result, error) {
 			}
 			return base.Result{}, err
 		}
+		if h.Kind == hosts.KindContainer && container.Retired(h.Container.RuntimeName()) {
+			return hostRmRetired(deps, h)
+		}
 		rt, err := hostenv.HostRuntime(deps, h)
 		if err != nil {
 			return base.Result{}, err
@@ -80,27 +85,18 @@ func hostRmWith(deps base.Deps, ask bool) func(base.Call) (base.Result, error) {
 				return base.Result{}, err
 			}
 		}
-		res, err := hostRemove(deps, ctx, h, destroy, "rm")
-		if err != nil || h.Kind != hosts.KindContainer || h.Container.Template == "" {
-			return res, err
-		}
-		return withPrunedImages(res, tmplcli.PruneOld(ctx, deps, rt, h.Container.Template), name), nil
+		return hostRemove(deps, ctx, h, destroy, "rm")
 	}
 }
 
-// withPrunedImages adds the removed images to the answer of hostRemove, before its "removed host" line.
-func withPrunedImages(res base.Result, images []string, host string) base.Result {
-	gone := res.Data.(hostGone)
-	gone.Destroyed.Images = &images
-	var lines strings.Builder
-	for _, ref := range images {
-		lines.WriteString("removed image " + ref + "\n")
+// hostRmRetired drops the row of a host whose engine op no longer has. It makes no engine call: the container and its volumes stay as they are.
+func hostRmRetired(deps base.Deps, h hosts.Host) (base.Result, error) {
+	if err := hosts.Remove(deps.StateDir, h.Name); err != nil {
+		return base.Result{}, base.Failed("check that "+hosts.Path(deps.StateDir)+" is writable, then run: op container rm "+h.Name,
+			"cannot remove the entry for host %q: %v", h.Name, err)
 	}
-	if i := strings.LastIndex(res.Text, "removed host "+host+"\n"); i >= 0 {
-		res.Text = res.Text[:i] + lines.String() + res.Text[i:]
-	}
-	res.Data = gone
-	return res
+	text := fmt.Sprintf("removed host %s; its %s container and volumes were left as they are\n", h.Name, h.Container.RuntimeName())
+	return base.Result{Text: text, Data: hostGone{Host: h.Name, Destroyed: hostDestroyed{RegistryEntry: true}}}, nil
 }
 
 // hostRmDevice is rm --destroy for a name with no host entry: it removes the tailnet device op-<name>.
@@ -261,4 +257,35 @@ func hostRemove(deps base.Deps, ctx context.Context, h hosts.Host, destroyVolume
 		fmt.Fprintf(&text, "project %s keeps its record; its next launch makes a new container\n", p)
 	}
 	return base.Result{Text: text.String(), Data: gone}, nil
+}
+
+// workerDestroyer is who calls, for a worker destroy that needs no owner Allow, as the local node rates the caller:
+// chief for the root chief, topic for a topic's PM. Both are zero for anyone else or when the node cannot say.
+func workerDestroyer(deps base.Deps, c base.Call) (chief bool, topic string) {
+	conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
+	if err != nil {
+		return false, ""
+	}
+	defer conn.Close()
+	who := conn.Hello.Caller
+	if who.Role != protocol.RoleChief {
+		return false, ""
+	}
+	if !who.Lead {
+		return true, ""
+	}
+	var rec topicpkg.Record
+	if conn.Call(context.Background(), "topic.show", session.TopicParams{}, &rec) != nil {
+		return false, ""
+	}
+	return false, rec.ID
+}
+
+// ownWorker is true when h is a worker container row the caller may destroy with no owner Allow.
+func ownWorker(deps base.Deps, c base.Call, h hosts.Host) bool {
+	if h.Kind != hosts.KindContainer || h.Container == nil || !h.Container.Worker {
+		return false
+	}
+	chief, topic := workerDestroyer(deps, c)
+	return chief || topic != "" && topic == h.Container.Topic
 }

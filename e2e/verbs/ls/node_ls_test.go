@@ -31,7 +31,6 @@ func TestNodeLsOK(t *testing.T) {
 		Facts             *struct {
 			Engine         string `json:"engine"`
 			OpVersion      string `json:"op_version"`
-			DiskBytes      *int64 `json:"disk_bytes"`
 			DiskFreeBytes  *int64 `json:"disk_free_bytes"`
 			DiskTotalBytes *int64 `json:"disk_total_bytes"`
 		} `json:"facts"`
@@ -54,7 +53,7 @@ func TestNodeLsOK(t *testing.T) {
 			t.Fatalf("local expected positive disk_free_bytes <= disk_total_bytes: %+v (%s)", h, r.Stdout)
 		}
 		if name != "local" && (h.Kind != "node" || h.NodeKind != "host" ||
-			h.Facts == nil || h.Facts.Engine != "" || h.Facts.OpVersion == "" || h.Facts.DiskBytes == nil ||
+			h.Facts == nil || h.Facts.Engine != "" || h.Facts.OpVersion == "" ||
 			h.Facts.DiskFreeBytes == nil || *h.Facts.DiskFreeBytes <= 0 || h.Facts.DiskTotalBytes == nil || *h.Facts.DiskTotalBytes < *h.Facts.DiskFreeBytes ||
 			h.NotFollowingChief != "") {
 			t.Fatalf("%s expected a host-mode node with facts and no not_following_chief flag: %+v (%s)", name, h, r.Stdout)
@@ -71,9 +70,6 @@ func TestNodeLsOK(t *testing.T) {
 				} else {
 					if strings.Contains(lines[i+1], "; engine:") {
 						t.Fatalf("facts line for host-mode %s contains engine note: %q", name, lines[i+1])
-					}
-					if !strings.Contains(lines[i+1], "; disk: ") {
-						t.Fatalf("facts line for %s missing '; disk: <size>': %q", name, lines[i+1])
 					}
 					if k := strings.LastIndex(lines[i+1], "; free: "); k < 0 || !strings.Contains(lines[i+1][k+8:], "/") || strings.Contains(lines[i+1][k+2:], ";") {
 						t.Fatalf("facts line for %s does not end with '; free: <free>/<total>': %q", name, lines[i+1])
@@ -102,44 +98,39 @@ func TestNodeLsOK(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		mode, engine, kind, container, vsock string
-		wantWarn                             bool
+		mode, engine, kind, container string
+		wantWarn                      bool
 	}{
-		{"host", "", "host", "", "", false},
-		{"container", "", "ctr-host", "", "", true},
-		{"container", "cloudhv", "vm-host", "", "", true},
-		{"vm", "", "vm-host", "", "", true},
-		{"host", "", "ctr-node", "1", "", false},
-		{"host", "", "vm-node", "1", "1", false},
+		{"host", "", "host", "", false},
+		{"container", "", "ctr-host", "", true},
+		{"vm", "", "vm-host", "", true},
+		{"host", "", "ctr-node", "1", false},
 	} {
 		home := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(home, ".op"), 0o700)
-		offers := `"container":"docker","vm":"cloudhv"`
+		offers := `"container":"driver:docker","vm":"driver:cloudhv"`
 		switch {
-		case tc.engine == "none":
-			offers = ``
-		case tc.engine == "cloudhv":
-			offers = `"container":"cloudhv"`
 		case tc.mode == "vm":
-			offers = `"vm":"cloudhv"`
+			offers = `"vm":"driver:cloudhv"`
 		case tc.mode == "container":
-			offers = `"container":"docker"`
+			offers = `"container":"driver:docker"`
 		}
-		rows := `{"name":"local","kind":"local","isolation":{"minimum":"` + tc.mode + `","offers":{` + offers + `}}}`
-		engineName := "docker"
-		if strings.Contains(offers, "cloudhv") {
-			engineName = "cloudhv"
+		rows := `{"name":"local","kind":"local","isolation":{"minimum":"` + tc.mode + `","offers":{` + offers + `},"nested":true}}`
+		engineName := "driver:docker"
+		if tc.mode == "vm" {
+			engineName = "driver:cloudhv"
 		}
-		withHosts := tc.container == "1" && tc.vsock == ""
+		withHosts := tc.container == "1"
 		if withHosts {
 			rows += `,
-				{"name":"project-box","kind":"container","container":{"template":"worker","image":"op-worker","lifetime":"persistent","runtime":"docker","project":"acme"}},
-				{"name":"plain-box","kind":"container","container":{"template":"worker","image":"op-worker","lifetime":"persistent","runtime":"docker"}}`
+				{"name":"project-box","kind":"container","container":{"template":"worker","image":"op-worker","lifetime":"persistent","runtime":"driver:docker","project":"acme"}},
+				{"name":"vm-box","kind":"container","container":{"template":"worker","image":"op-worker","lifetime":"persistent","runtime":"driver:cloudhv","project":"acme"}},
+				{"name":"plain-box","kind":"container","container":{"template":"worker","image":"op-worker","lifetime":"persistent","runtime":"driver:docker"}}`
 		}
 		if err := os.WriteFile(filepath.Join(home, ".op", "hosts.json"), []byte(`{"hosts":[`+rows+`]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		env := []string{"HOME=" + home, "PATH=", "OP_CONTAINER=" + tc.container, "OP_CHANNEL_VSOCK_PORT=" + tc.vsock}
+		env := []string{"HOME=" + home, "PATH=", "OP_CONTAINER=" + tc.container}
 		lr := n.OpEnv(t, env, "node", "ls")
 		if lr.Exit != 0 || tc.container == "" && strings.Contains(lr.Stdout, "runtime "+engineName+" unavailable:") != tc.wantWarn {
 			t.Fatalf("%+v text exit=%d:\n%s%s", tc, lr.Exit, lr.Stdout, lr.Stderr)
@@ -153,8 +144,8 @@ func TestNodeLsOK(t *testing.T) {
 		if kinds["local"] != tc.kind+" up" {
 			t.Fatalf("expected local %s up:\n%s", tc.kind, lr.Stdout)
 		}
-		if withHosts && (kinds["project-box"] != "ctr unknown" || !strings.HasPrefix(kinds["plain-box"], "ctr-node ")) {
-			t.Fatalf("expected project-box ctr unknown and plain-box ctr-node:\n%s", lr.Stdout)
+		if withHosts && (kinds["project-box"] != "container unknown" || kinds["vm-box"] != "vm unknown" || !strings.HasPrefix(kinds["plain-box"], "ctr-node ")) {
+			t.Fatalf("expected project-box container unknown, vm-box vm unknown and plain-box ctr-node:\n%s", lr.Stdout)
 		}
 		if tc.container != "" {
 			continue

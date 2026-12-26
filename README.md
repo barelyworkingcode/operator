@@ -107,8 +107,8 @@ This is an illustration of how a day can go, not a recording. Each step is somet
 
 *Let agents work freely without handing them your whole machine.*
 
-- Each worker runs in its own container by default (Docker on macOS, Linux and Windows, or Apple's containers on a Mac).
-- `--isolation vm` runs a worker in a small virtual machine with its own kernel, on Linux or a Mac.
+- Each worker runs in its own container by default (`driver:docker` on macOS, Linux and Windows).
+- `--isolation vm` runs a worker in a small virtual machine with its own kernel, on Linux.
 - If a virtual machine cannot be made, the start is refused. `op` never quietly falls back to an ordinary container.
 - A machine can require containers or VMs for every worker, and a project can only make that stricter.
 - Each container or VM joins your private network as its own machine, and `op` talks to it over that network only.
@@ -120,7 +120,7 @@ This is an illustration of how a day can go, not a recording. Each step is somet
 
 - `op` tells each agent's state apart: busy, idle, needs you, stalled, ended.
 - A stall is a command running over 15 minutes, or no output for 5 minutes with nothing running. Both limits can be raised per agent with `--stall`, for long runs.
-- `op` reports a stall with what the agent was running. It never acts on it alone.
+- `op` reports a stall with what the agent was running. It never acts on a worker's stall alone; a stalled chief is restarted on the same conversation after 3 minutes, so your messages reach it.
 - The chief hears when an agent has sat idle for 30 minutes, or has gone quiet after reporting it is done.
 - An agent that was waiting on a background command is nudged when that command ends.
 - Open goals (`op goal add "<text>"`) keep unattended work moving. While any is open, an idle chief is reminded every 20 minutes by default, and a chief that stops unexpectedly is restarted.

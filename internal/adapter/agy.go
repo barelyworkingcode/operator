@@ -2,11 +2,13 @@ package adapter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
-	"os"
+	"maps"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ type agy struct {
 	usage    Usage
 	fill     int
 	lastText string
+	brief    string // the instructions the next non-slash message carries; set by a headless Command
 
 	// entry belongs to Entries and PendingText only; Parse never reads or writes it.
 	entry agyTurnState
@@ -31,9 +34,11 @@ type agy struct {
 
 // agyTurnState holds the per-turn text buffer and open tool set for one independent reader (Parse or Entries).
 type agyTurnState struct {
+	conv        string
 	buf         strings.Builder
 	lastEmitted string
-	openTools   map[int]bool
+	said        []string // the trimmed texts flushed this turn; a result.response may repeat any of them
+	openTools   map[int]string
 }
 
 func (s *agyTurnState) flushText() (string, bool) {
@@ -46,6 +51,7 @@ func (s *agyTurnState) flushText() (string, bool) {
 		return "", false
 	}
 	s.lastEmitted = text
+	s.said = append(s.said, strings.TrimSpace(text))
 	return text, true
 }
 
@@ -71,13 +77,14 @@ func (s *agyTurnState) pendingText() string {
 func (s *agyTurnState) reset() {
 	s.buf.Reset()
 	s.lastEmitted = ""
+	s.said = s.said[:0]
 	clear(s.openTools)
 }
 
 func newAgy() *agy {
 	return &agy{
-		parse: agyTurnState{openTools: map[int]bool{}},
-		entry: agyTurnState{openTools: map[int]bool{}},
+		parse: agyTurnState{openTools: map[int]string{}},
+		entry: agyTurnState{openTools: map[int]string{}},
 	}
 }
 
@@ -89,6 +96,8 @@ func (a *agy) Caps() Capabilities {
 		SequentialTurns:     true,
 		SlashRefusal:        agySlashRefusal,
 		ReportsConversation: true,
+		ClearByRestart:      true,
+		ReportsCache:        true,
 		EffortLevels:        agyEffortLevels,
 		LaunchEffort:        a.LaunchEffort,
 		OmitUnknownEffort:   true,
@@ -109,6 +118,11 @@ func agySlashRefusal(word string) string {
 		return "run it on its own: agy -p " + word
 	}
 	return ""
+}
+
+// SlashCommands is the one command op runs for agy itself: agy refuses /clear in a session.
+func (*agy) SlashCommands() []SlashCommand {
+	return []SlashCommand{{Name: "clear", Args: "none", Summary: "start a new conversation; the session keeps its name, folder and transcript"}}
 }
 
 // ProbeModel runs `agy -p /model --output-format json` (0 tokens, no conversation) to read
@@ -152,6 +166,22 @@ func (a *agy) ProbeModel(ctx context.Context, l Launch) string {
 	return strings.TrimSpace(resp.Command.Data.ID)
 }
 
+// agyWindows is the context window of each model family agy serves, by model-id prefix: agy's
+// stream reports usage but no window, and its ids carry effort suffixes (gemini-3.1-pro-high).
+var agyWindows = []struct {
+	prefix string
+	window int
+}{{"gemini-", 1048576}, {"claude-", 200000}, {"gpt-oss-", 131072}}
+
+func (*agy) ModelWindow(model string) int {
+	for _, w := range agyWindows {
+		if strings.HasPrefix(model, w.prefix) {
+			return w.window
+		}
+	}
+	return 0
+}
+
 func (*agy) Slots() []Slot {
 	return []Slot{{Name: "agy-oauth", Form: SlotFile, Path: "antigravity-oauth-token", Mode: 0o600, Refreshable: true}}
 }
@@ -163,7 +193,7 @@ func (*agy) Home(env []string) string {
 
 func (*agy) LaunchEffort(args []string) string { return lastFlagValue(args, "--effort") }
 
-func (*agy) Command(l Launch) (argv, env []string) {
+func (a *agy) Command(l Launch) (argv, env []string) {
 	if l.Terminal {
 		argv = []string{l.Path, "--dangerously-skip-permissions"}
 	} else {
@@ -173,15 +203,11 @@ func (*agy) Command(l Launch) (argv, env []string) {
 			"--output-format", "stream-json",
 			"--dangerously-skip-permissions",
 		}
+		// Not --add-dir: agy makes the lexically first workspace folder its working directory, displacing l.Dir.
+		a.brief = l.Instructions
 	}
 	if l.Conversation != "" {
 		argv = append(argv, "--conversation", l.Conversation)
-	}
-	if l.Instructions != "" && l.SessionDir != "" {
-		dir := filepath.Join(l.SessionDir, "agy-instructions")
-		if os.MkdirAll(dir, 0o700) == nil && os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(l.Instructions), 0o600) == nil {
-			argv = append(argv, "--add-dir", dir)
-		}
 	}
 	argv = append(argv, l.Args...)
 	if l.Model != "" {
@@ -190,7 +216,11 @@ func (*agy) Command(l Launch) (argv, env []string) {
 	return argv, joinEnv(l.Env, l.ConfigEnv, l.SecretEnv)
 }
 
-func (*agy) Message(text string) []byte {
+func (a *agy) Message(text string) []byte {
+	if a.brief != "" && !strings.HasPrefix(text, "/") {
+		text = "<op-instructions>\n" + a.brief + "\n</op-instructions>\n" + text
+		a.brief = ""
+	}
 	b, _ := marshal(map[string]any{
 		"event":   "user",
 		"message": map[string]any{"content": text},
@@ -221,6 +251,17 @@ type agyStepUpdate struct {
 	ToolName       string      `json:"tool_name"`
 	ToolInfo       agyToolInfo `json:"tool_info"`
 	Usage          agyUsage    `json:"usage"`
+	SubagentInfo   struct {
+		Subagents []agySubagent `json:"subagents"`
+	} `json:"subagent_info"`
+}
+
+// agySubagent is one subagent of an invoke_subagent step that carries subagent_info instead of tool_info.
+type agySubagent struct {
+	TypeName       string `json:"type_name"`
+	Role           string `json:"role"`
+	InitialPrompt  string `json:"initial_prompt"`
+	ConversationID string `json:"conversation_id"`
 }
 
 type agyResult struct {
@@ -256,6 +297,7 @@ func (a *agy) Parse(line []byte) Record {
 		a.mu.Lock()
 		a.usage, a.fill, a.lastText = Usage{}, 0, ""
 		a.parse.reset()
+		a.parse.conv = in.ConversationID
 		a.mu.Unlock()
 		rec := Record{Kind: KindOther, Conversation: in.ConversationID, Model: in.Init.Model}
 		if in.ConversationID != "" {
@@ -263,6 +305,11 @@ func (a *agy) Parse(line []byte) Record {
 		}
 		return rec
 	case "step_update":
+		if in.StepUpdate.ConversationID != "" {
+			a.mu.Lock()
+			a.parse.conv = in.StepUpdate.ConversationID
+			a.mu.Unlock()
+		}
 		rec := a.stepUpdate(in.StepUpdate)
 		rec.Conversation = in.StepUpdate.ConversationID
 		return rec
@@ -302,14 +349,14 @@ func (a *agy) stepUpdate(su agyStepUpdate) Record {
 		}
 		return Record{Kind: KindOther, Assistant: true}
 
-	case "tool":
-		id := agyToolID(su.StepIndex)
+	case "tool", "subagent":
 		name := agyToolName(su)
-		line := agyToolLine(name, su.ToolInfo.Parameters)
+		line := agyStepLine(name, su)
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		id := agyToolID(a.parse.conv, su.StepIndex)
 		if a.parse.openTools == nil {
-			a.parse.openTools = map[int]bool{}
+			a.parse.openTools = map[int]string{}
 		}
 		openToolRec := func(ends []string) Record {
 			var lines []string
@@ -332,16 +379,16 @@ func (a *agy) stepUpdate(su agyStepUpdate) Record {
 			}
 		}
 		if su.State == "ACTIVE" {
-			if !a.parse.openTools[su.StepIndex] {
-				a.parse.openTools[su.StepIndex] = true
+			if _, ok := a.parse.openTools[su.StepIndex]; !ok {
+				a.parse.openTools[su.StepIndex] = id
 				return openToolRec(nil)
 			}
 			return Record{Kind: KindOther, Heartbeat: true}
 		}
 		if terminal, _ := agyToolTerminal(su.State); terminal {
-			if a.parse.openTools[su.StepIndex] {
+			if openID, ok := a.parse.openTools[su.StepIndex]; ok {
 				delete(a.parse.openTools, su.StepIndex)
-				return Record{Kind: KindOther, ToolEnds: []string{id}}
+				return Record{Kind: KindOther, ToolEnds: []string{openID}}
 			}
 			return openToolRec([]string{id})
 		}
@@ -382,7 +429,7 @@ func (a *agy) turnResult(r agyResult) Record {
 		assets = agyTextAssets(flushed)
 	}
 	if !isErr {
-		if resp := strings.TrimSpace(r.Response); resp != "" && resp != strings.TrimSpace(a.parse.lastEmitted) {
+		if resp := strings.TrimSpace(r.Response); resp != "" && !slices.Contains(a.parse.said, resp) {
 			lines = append(lines, splitLines(r.Response, "")...)
 			assets = append(assets, agyTextAssets(r.Response)...)
 		}
@@ -407,9 +454,14 @@ func (a *agy) turnResult(r agyResult) Record {
 		Assistant:    true,
 		Usage:        u,
 		Context:      ctx,
+		Cache:        agyCache,
 		UnknownModel: unknownModel,
 	}
 }
+
+// agyCache is the clock of every agy turn. agy reports no cache lifetime; Gemini documents 1h as the
+// default for its explicit caches, so the node takes the 1h tier and clears an idle chief by it.
+var agyCache = Cache{Touched: true, Tier: "1h"}
 
 const agyUnknownModelMarker = `invalid model selection (--model "`
 
@@ -425,7 +477,25 @@ func agyUnknownModel(text string) string {
 	return name
 }
 
-func agyToolID(stepIndex int) string { return "step-" + strconv.Itoa(stepIndex) }
+func agyToolID(conv string, stepIndex int) string {
+	s := "step-" + strconv.Itoa(stepIndex)
+	if conv != "" {
+		return conv + ":" + s
+	}
+	return s
+}
+
+func agyStepIndex(id string) (int, bool) {
+	if i := strings.LastIndex(id, ":step-"); i >= 0 {
+		n, err := strconv.Atoi(id[i+len(":step-"):])
+		return n, err == nil
+	}
+	if after, ok := strings.CutPrefix(id, "step-"); ok {
+		n, err := strconv.Atoi(after)
+		return n, err == nil
+	}
+	return 0, false
+}
 
 func agyToolTerminal(state string) (terminal, failed bool) {
 	switch state {
@@ -441,11 +511,150 @@ func agyToolName(su agyStepUpdate) string {
 	if su.ToolInfo.Name != "" {
 		return su.ToolInfo.Name
 	}
-	return su.ToolName
+	if su.ToolName != "" {
+		return su.ToolName
+	}
+	if su.StepType == "subagent" {
+		return "invoke_subagent"
+	}
+	return ""
 }
 
+// agySubagentType is the TypeName of an invoke_subagent call (its own, else its first subagent's), else the tool name.
+func agySubagentType(su agyStepUpdate) string {
+	var in struct {
+		TypeName  string
+		Subagents []struct{ TypeName string }
+	}
+	if json.Unmarshal(su.ToolInfo.Parameters, &in) == nil {
+		if s := strings.TrimSpace(in.TypeName); s != "" {
+			return s
+		}
+		if len(in.Subagents) > 0 {
+			if s := strings.TrimSpace(in.Subagents[0].TypeName); s != "" {
+				return s
+			}
+		}
+	}
+	if subs := su.SubagentInfo.Subagents; len(subs) > 0 {
+		if s := strings.TrimSpace(subs[0].TypeName); s != "" {
+			return s
+		}
+	}
+	return agyToolName(su)
+}
+
+// agyTrack holds the subagent steps of the current turn that have not reached a terminal state.
+type agyTrack struct {
+	conv     string
+	open     map[string]bool
+	openStep map[int]string
+}
+
+func (*agy) NewSubagentTrack() SubagentTrack {
+	return &agyTrack{open: map[string]bool{}, openStep: map[int]string{}}
+}
+
+func (t *agyTrack) Add(line []byte) {
+	var in agyIn
+	if json.Unmarshal(line, &in) != nil {
+		return
+	}
+	switch in.Event {
+	case "init":
+		t.conv = in.ConversationID
+		clear(t.open)
+		clear(t.openStep)
+	case "result":
+		clear(t.open)
+		clear(t.openStep)
+	case "step_update":
+		su := in.StepUpdate
+		if su.ConversationID != "" {
+			t.conv = su.ConversationID
+		}
+		if su.StepType != "subagent" {
+			return
+		}
+		if terminal, _ := agyToolTerminal(su.State); terminal {
+			if openID, ok := t.openStep[su.StepIndex]; ok {
+				delete(t.openStep, su.StepIndex)
+				delete(t.open, openID)
+			} else {
+				delete(t.open, agyToolID(t.conv, su.StepIndex))
+			}
+		} else if su.State == "ACTIVE" {
+			if _, ok := t.openStep[su.StepIndex]; !ok {
+				id := agyToolID(t.conv, su.StepIndex)
+				t.openStep[su.StepIndex] = id
+				t.open[id] = true
+			}
+		}
+	}
+}
+
+func (t *agyTrack) Running(active, ended bool) map[string]bool {
+	if ended || !active || len(t.open) == 0 {
+		return nil
+	}
+	return maps.Clone(t.open)
+}
+
+// agyToolLine reads agy's PascalCase parameters (invoke_subagent nests Role and Prompt in Subagents),
+// else the lowercase keys toolLine reads.
 func agyToolLine(name string, params json.RawMessage) string {
+	var in map[string]any
+	if json.Unmarshal(params, &in) == nil {
+		objs := []map[string]any{in}
+		if subs, ok := in["Subagents"].([]any); ok && len(subs) > 0 {
+			if sub, ok := subs[0].(map[string]any); ok {
+				objs = append(objs, sub)
+			}
+		}
+		for _, m := range objs {
+			for _, key := range []string{"CommandLine", "TargetFile", "Path", "Query", "Url", "Role", "Prompt"} {
+				if s, ok := m[key].(string); ok && s != "" {
+					first, _, _ := strings.Cut(s, "\n")
+					return cutRunes(name+": "+first, toolCallRunes)
+				}
+			}
+		}
+	}
 	return cutRunes(toolLine(block{Name: name, Input: params}), toolCallRunes)
+}
+
+// agyStepLine is the tool line of a step; a subagent step without parameters is read from subagent_info.
+func agyStepLine(name string, su agyStepUpdate) string {
+	if subs := su.SubagentInfo.Subagents; len(su.ToolInfo.Parameters) == 0 && len(subs) > 0 {
+		if s := cmp.Or(subs[0].Role, subs[0].InitialPrompt); s != "" {
+			first, _, _ := strings.Cut(s, "\n")
+			return cutRunes(name+": "+first, toolCallRunes)
+		}
+	}
+	return agyToolLine(name, su.ToolInfo.Parameters)
+}
+
+func agyStepInput(su agyStepUpdate) string {
+	if len(su.ToolInfo.Parameters) > 0 {
+		return agyCallInput(su.ToolInfo.Parameters)
+	}
+	var prompts []string
+	for _, s := range su.SubagentInfo.Subagents {
+		if s.InitialPrompt != "" {
+			prompts = append(prompts, s.InitialPrompt)
+		}
+	}
+	return strings.Join(prompts, "\n\n")
+}
+
+func agyCallInput(params json.RawMessage) string {
+	var in map[string]any
+	if json.Unmarshal(params, &in) == nil {
+		if s, ok := in["CommandLine"].(string); ok && s != "" {
+			return s
+		}
+	}
+	return claudeCallInput(params)
 }
 
 func agyTextAssets(text string) []Asset {
@@ -475,8 +684,12 @@ func (a *agy) Entries(line []byte) []Entry {
 	switch in.Event {
 	case "init":
 		a.entry.reset()
+		a.entry.conv = in.ConversationID
 	case "step_update":
 		su := in.StepUpdate
+		if su.ConversationID != "" {
+			a.entry.conv = su.ConversationID
+		}
 		switch su.StepType {
 		case "agent_response":
 			if su.TextDelta != "" {
@@ -488,7 +701,7 @@ func (a *agy) Entries(line []byte) []Entry {
 			if e, ok := a.entry.flushEntry(); ok {
 				return limitAssets([]Entry{e})
 			}
-		case "tool":
+		case "tool", "subagent":
 			terminal, _ := agyToolTerminal(su.State)
 			if su.State != "ACTIVE" && !terminal {
 				return nil
@@ -498,17 +711,22 @@ func (a *agy) Entries(line []byte) []Entry {
 				out = append(out, e)
 			}
 			if a.entry.openTools == nil {
-				a.entry.openTools = map[int]bool{}
+				a.entry.openTools = map[int]string{}
 			}
-			if !a.entry.openTools[su.StepIndex] {
-				a.entry.openTools[su.StepIndex] = true
+			if _, ok := a.entry.openTools[su.StepIndex]; !ok {
+				id := agyToolID(a.entry.conv, su.StepIndex)
+				a.entry.openTools[su.StepIndex] = id
 				name := agyToolName(su)
-				out = append(out, Entry{
+				e := Entry{
 					Kind: "tool",
-					Text: agyToolLine(name, su.ToolInfo.Parameters),
+					Text: agyStepLine(name, su),
 					Tool: name,
-					ID:   agyToolID(su.StepIndex),
-				})
+					ID:   id,
+				}
+				if su.StepType == "subagent" {
+					e.Subagent = agySubagentType(su)
+				}
+				out = append(out, e)
 			}
 			if len(out) > 0 {
 				return limitAssets(out)
@@ -527,7 +745,7 @@ func (a *agy) Entries(line []byte) []Entry {
 				errText = "the turn ended with an error"
 			}
 			out = append(out, Entry{Kind: "result", Text: errText})
-		} else if resp := strings.TrimSpace(r.Response); resp != "" && resp != strings.TrimSpace(a.entry.lastEmitted) {
+		} else if resp := strings.TrimSpace(r.Response); resp != "" && !slices.Contains(a.entry.said, resp) {
 			out = append(out, Entry{
 				Kind:   "assistant",
 				Text:   r.Response,
@@ -545,14 +763,10 @@ func (a *agy) Entries(line []byte) []Entry {
 // PendingText returns non-whitespace assistant text still buffered in Entries, or "".
 func (a *agy) PendingText() string { return a.entry.pendingText() }
 
-// Call reads the full input and output of the tool call at step-<N>.
+// Call reads the full input and output of the tool call at <conv>:step-<N> or step-<N>.
 func (*agy) Call(lines [][]byte, id string) (CallDetail, bool) {
-	rawIdx, ok := strings.CutPrefix(id, "step-")
+	stepIndex, ok := agyStepIndex(id)
 	if !ok {
-		return CallDetail{}, false
-	}
-	stepIndex, err := strconv.Atoi(rawIdx)
-	if err != nil {
 		return CallDetail{}, false
 	}
 	var d CallDetail
@@ -569,7 +783,7 @@ func (*agy) Call(lines [][]byte, id string) (CallDetail, bool) {
 			continue
 		}
 		su := in.StepUpdate
-		if su.StepType != "tool" || su.StepIndex != stepIndex {
+		if (su.StepType != "tool" && su.StepType != "subagent") || su.StepIndex != stepIndex {
 			continue
 		}
 		terminal, failed := agyToolTerminal(su.State)
@@ -577,14 +791,23 @@ func (*agy) Call(lines [][]byte, id string) (CallDetail, bool) {
 			found = true
 			d.Pending = !terminal
 			d.Failed = failed
-			d.Input = claudeCallInput(su.ToolInfo.Parameters)
+			d.Input = agyStepInput(su)
 		}
 		if terminal {
 			d.Pending = false
 			d.Failed = failed
 			d.Output = su.ToolInfo.Output
+			if d.Output == "" {
+				var convs []string
+				for _, s := range su.SubagentInfo.Subagents {
+					if s.ConversationID != "" {
+						convs = append(convs, "conversation "+s.ConversationID)
+					}
+				}
+				d.Output = strings.Join(convs, "\n")
+			}
 			if d.Input == "" {
-				d.Input = claudeCallInput(su.ToolInfo.Parameters)
+				d.Input = agyStepInput(su)
 			}
 			break
 		}

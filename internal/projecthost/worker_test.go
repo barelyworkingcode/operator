@@ -44,6 +44,9 @@ func TestWorkerSpecStorage(t *testing.T) {
 		}
 	}
 	_, spec := WorkerSpec(WorkerOptions{Key: "p", Host: "p-1", Topic: "t-1", Node: "op9", NodeID: "id9", Home: "/home/dev"})
+	if spec.PidsLimit != 2048 || !spec.CapDropAll || !spec.NoNewPrivs {
+		t.Errorf("hardening: PidsLimit %d CapDropAll %t NoNewPrivs %t, want 2048 true true", spec.PidsLimit, spec.CapDropAll, spec.NoNewPrivs)
+	}
 	for k, v := range map[string]string{container.ProjectLabel: "p", container.TopicLabel: "t-1", container.NodeLabel: "op9", container.NodeIDLabel: "id9"} {
 		if spec.Labels[k] != v {
 			t.Errorf("label %s = %q, want %q: %v", k, spec.Labels[k], v, spec.Labels)
@@ -123,7 +126,7 @@ func TestWorkSafeOK(t *testing.T) {
 		},
 	}
 	h := hosts.Host{Name: "p-1", Kind: hosts.KindContainer, Container: &hosts.Container{
-		Project: "p", Template: "worker", Dir: dir, Worker: true, NodeMain: true, Runtime: container.Docker,
+		Project: "p", Template: "worker", Dir: dir, Worker: true, NodeMain: true, Runtime: "driver:docker",
 	}}
 	if err := WorkSafe(context.Background(), rt, h); err != nil || !strings.Contains(asked, `"git"`) {
 		t.Fatalf("WorkSafe: err=%v asked=%s", err, asked)

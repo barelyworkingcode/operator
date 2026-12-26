@@ -18,8 +18,8 @@ import (
 // With no topicID the worker joins a topic of its own, titled by its target. It returns the topic's id.
 // The binding comes before any first message, because the serving node guards a bound worker as open.
 // With bind false the worker is only listed: its start was not over the tailnet, so the node cannot bind it.
-func JoinAndBind(deps base.Deps, trace, host, topicID, name, target, harness string, brief, bind bool, wait time.Duration) (string, error) {
-	join := &topic.Participant{Session: target, Harness: harness}
+func JoinAndBind(deps base.Deps, trace, host, topicID, name, target, harness, agent string, brief, bind bool, wait time.Duration) (string, error) {
+	join := &topic.Participant{Session: target, Harness: harness, Agent: agent}
 	var out topic.Record
 	if topicID != "" {
 		err := CallNode(deps, hosts.Local, trace, "topic.join", session.TopicParams{ID: topicID, Join: join}, &out)

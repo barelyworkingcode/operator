@@ -69,6 +69,7 @@ type TranscriptEntry struct {
 	Marker *MarkerInfo `json:"marker,omitempty"` // a cancel or cancelled marker only; a slash marker has none
 	Raw    string      `json:"raw,omitempty"`    // a wrapped user entry only, when asked: the text as the model got it, wrapper included
 	Images []ImageInfo `json:"images,omitempty"` // a user entry only; no path
+	Quote  *Quote      `json:"quote,omitempty"`  // a wrapped user entry only, when its wrapper held a quote block with its own suffix
 	Re     string      `json:"re,omitempty"`     // a wrapped user entry only, when its wrapper carried a valid re
 	Topic  string      `json:"topic,omitempty"`  // a wrapped user entry only, when its wrapper carried a topic id
 	Assets []AssetRef  `json:"assets,omitempty"` // no path; the entry's own assets are Entry.Assets
@@ -113,6 +114,8 @@ func (m *Manager) transcript(_ context.Context, req serve.Request) (any, error) 
 	if err != nil {
 		return nil, err
 	}
+	// Read before taking x.mu: a state update holds rec.mu and then takes x.mu (turnEntries).
+	state := rec.Status().State
 	x := &rec.transcript
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -126,7 +129,6 @@ func (m *Manager) transcript(_ context.Context, req serve.Request) (any, error) 
 	a, track, all := x.a, x.track, x.b.all
 	path := filepath.Join(rec.Dir(), outFile)
 	total := len(all)
-	state := rec.Status().State
 	if p.Call != nil {
 		return callAnswer(a, path, all, p, state)
 	}
@@ -532,6 +534,7 @@ func (b *entryBuilder) add(off int64, line []byte) {
 			if wrapped {
 				body, te.Images = splitImageLines(body, suffix)
 				te.Raw = rawWithoutPaths(e.Text, body)
+				body, te.Quote = splitQuoteBlock(body, suffix)
 				te.Text, te.From, te.Role, te.Re, te.Topic = body, qualifySender(from, wnode, b.node), role, re, topicID
 			} else {
 				te.From, te.Role = terminalSender, roleUnverified

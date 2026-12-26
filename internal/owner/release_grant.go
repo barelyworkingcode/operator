@@ -29,7 +29,7 @@ const (
 	releaseGrantFile = "release-grant.json"
 )
 
-// ReleaseGrant is a passkey-signed standing grant for op release add.
+// ReleaseGrant is a standing grant for op release add, signed by the passkey or approved on a direct-admitted device.
 type ReleaseGrant struct {
 	ID          string    `json:"id"`           // "rg-" + 8 random hex
 	IssuedAt    string    `json:"issued_at"`    // RFC3339 UTC
@@ -40,7 +40,8 @@ type ReleaseGrant struct {
 	Nonce       string    `json:"nonce"`        // 16 random bytes, base64url
 	RPID        string    `json:"rp_id"`
 	Origin      string    `json:"origin"`
-	Assertion   Assertion `json:"assertion"` // ES256 assertion over ReleaseGrantChallenge
+	Assertion   Assertion `json:"assertion"`             // ES256 assertion over ReleaseGrantChallenge
+	ApprovedBy  string    `json:"approved_by,omitempty"` // "human:<label>": a direct-admitted device approved it, and it has no assertion
 }
 
 // ReleaseGrantStatus is the read-only summary returned by asks and login.wait.
@@ -231,6 +232,17 @@ func (m *Store) completeReleaseGrant(f *flow, body []byte, challenge string, pro
 	g := *proposal
 	g.Used = 0
 	g.Assertion = a
+	if err := m.saveReleaseGrant(g, ""); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.releaseGrant = g.status()
+	f.mu.Unlock()
+	return nil
+}
+
+// saveReleaseGrant writes g as the standing grant and logs it signed; door names a device approval, empty for the passkey.
+func (m *Store) saveReleaseGrant(g ReleaseGrant, door string) error {
 	m.grantMu.Lock()
 	m.mu.Lock()
 	err := atomicfile.WriteJSON(m.releaseGrantPath(), g, 0o600)
@@ -239,14 +251,11 @@ func (m *Store) completeReleaseGrant(f *flow, body []byte, challenge string, pro
 	if err != nil {
 		return err
 	}
-	_ = m.logger.Log(telemetry.Entry{
-		Time: m.clock(), Level: "info",
-		Msg: fmt.Sprintf("release grant %s signed for %s, expires %s", g.ID, g.Repo, g.ExpiresAt),
-		Op:  "authz.release_grant", Status: "signed", Trace: telemetry.NewTrace(),
-	})
-	f.mu.Lock()
-	f.releaseGrant = g.status()
-	f.mu.Unlock()
+	msg := fmt.Sprintf("release grant %s signed for %s, expires %s", g.ID, g.Repo, g.ExpiresAt)
+	if door != "" {
+		msg += ", door " + door
+	}
+	_ = m.logger.Log(telemetry.Entry{Time: m.clock(), Level: "info", Msg: msg, Op: "authz.release_grant", Status: "signed", Trace: telemetry.NewTrace()})
 	return nil
 }
 
@@ -285,7 +294,7 @@ func (m *Store) loadValidReleaseGrantLocked(now time.Time) (*ReleaseGrant, strin
 	if g.Repo == "" || !filepath.IsAbs(g.Repo) {
 		return nil, "invalid repo"
 	}
-	if !m.verifyReleaseGrantAssertion(g) {
+	if !strings.HasPrefix(g.ApprovedBy, "human:") && !m.verifyReleaseGrantAssertion(g) {
 		return nil, "invalid signature"
 	}
 	return &g, ""
@@ -340,6 +349,31 @@ func (m *Store) SignGrantAsk(id string, assertion []byte) (ok bool, err error) {
 	return true, m.finishAsk(id, AskYes, "passkey")
 }
 
+// ApproveGrantAsk approves a pending release-grant ask for the direct-admitted human device label: it writes a grant
+// with ApprovedBy "human:"+label and no assertion, and ends the ask yes. ok is false when id is not a pending
+// release-grant ask; nothing changes then.
+func (m *Store) ApproveGrantAsk(id, label string) (ok bool, err error) {
+	m.mu.Lock()
+	var repo string
+	if _, a := m.findAskLocked(id); a != nil {
+		repo = a.grantRepo
+	}
+	m.mu.Unlock()
+	if repo == "" {
+		return false, nil
+	}
+	if m.nodeID == "" {
+		return true, errors.New("this node has no node id to bind a release grant")
+	}
+	door := "human:" + label
+	g := m.newReleaseGrantProposal(&flow{repo: repo})
+	g.ApprovedBy = door
+	if err := m.saveReleaseGrant(g, door); err != nil {
+		return true, err
+	}
+	return true, m.finishAsk(id, AskYes, door)
+}
+
 // ReleaseGrantStatus returns the active standing release grant, or nil when none is active or valid.
 func (m *Store) ReleaseGrantStatus() *ReleaseGrantStatus {
 	m.mu.Lock()
@@ -376,31 +410,18 @@ func (m *Store) RevokeReleaseGrant(door string) (bool, error) {
 }
 
 // TryUseReleaseGrant checks whether an owner.allow request for op release add satisfies the active
-// passkey-signed standing grant and all guards. Any failure logs fallback, leaves used unchanged,
+// owner-approved standing grant and all guards. Any failure logs fallback, leaves used unchanged,
 // and returns false so the caller falls through to BeginAsk.
 func (m *Store) TryUseReleaseGrant(ctx context.Context, caller protocol.Caller, params json.RawMessage, trace string) bool {
-	var p struct {
-		Command string   `json:"command"`
-		Files   []string `json:"files"`
-	}
-	if json.Unmarshal(params, &p) != nil || len(p.Files) == 0 {
-		return false
-	}
-	bases := make([]string, len(p.Files))
-	for i, f := range p.Files {
-		if f == "" || !filepath.IsAbs(f) {
-			return false
-		}
-		bases[i] = filepath.Base(f)
-	}
-	if p.Command != "op release add "+strings.Join(bases, " ") {
+	command, files, ok := parseReleaseAddParams(params)
+	if !ok {
 		return false
 	}
 
 	fallback := func(reason string) bool {
 		_ = m.logger.Log(telemetry.Entry{
 			Time: m.clock(), Level: "info",
-			Msg: fmt.Sprintf("release grant fallback (%s): %s", reason, p.Command),
+			Msg: fmt.Sprintf("release grant fallback (%s): %s", reason, command),
 			Op:  "authz.release_grant", Status: "fallback", Trace: trace, Session: caller.Session,
 		})
 		return false
@@ -421,7 +442,7 @@ func (m *Store) TryUseReleaseGrant(ctx context.Context, caller protocol.Caller, 
 	}
 
 	var commit string
-	for _, path := range p.Files {
+	for _, path := range files {
 		c, ok := release.CommitOf(install.BuiltVersion(path))
 		if !ok {
 			return fallback("unclean or missing build stamp")
@@ -445,7 +466,7 @@ func (m *Store) TryUseReleaseGrant(ctx context.Context, caller protocol.Caller, 
 		Used:        g.Used + 1,
 		MaxReleases: g.MaxReleases,
 		Commit:      fullCommit,
-		Command:     p.Command,
+		Command:     command,
 	}
 	if err := hook(use); err != nil {
 		return fallback("notify: " + err.Error())
@@ -461,7 +482,7 @@ func (m *Store) TryUseReleaseGrant(ctx context.Context, caller protocol.Caller, 
 
 	_ = m.logger.Log(telemetry.Entry{
 		Time: m.clock(), Level: "info",
-		Msg: fmt.Sprintf("release grant %s used (%d/%d) for %s (%s)", use.GrantID, use.Used, use.MaxReleases, use.Command, use.Commit[:12]),
+		Msg: fmt.Sprintf("release grant %s used (%d/%d) for %s (%s)", use.GrantID, use.Used, use.MaxReleases, command, use.Commit[:12]),
 		Op:  "authz.release_grant", Status: "used", Trace: trace, Session: caller.Session,
 	})
 	return true

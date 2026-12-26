@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -59,122 +58,77 @@ func TestStartOK(t *testing.T) {
 	startModelCheck(t, op1)
 	startHostWarning(t, f)
 	startAgy(t, op1, agent)
+	startAgyACP(t, op1, agent)
 	startSubagentTranscript(t, op1, name)
 	startTerminal(t, op1)
 }
 
-// evidence: a node needs to cap simultaneous workers and send overflow to another node.
+// evidence: a node with max-workers 1 refused a second host session ("at its worker limit: 1 of 1 slots in use"),
+// and op node ls run from a host session showed "slots -" for it.
 func TestStartWorkerLimit(t *testing.T) {
 	t.Parallel()
 	f := fx.Load(t)
 	net := fx.LoopNet(t.TempDir())
 	caller, target := f.StartNode(t, "caller", net), f.StartNode(t, "target", net)
 
-	target.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(target.Home, "chief"))
-	target.MustOp(t, "start", "chief")
-	t.Cleanup(func() { target.Op(t, "kill", "chief") })
-	target.WaitState(t, "chief", "idle")
-	target.MustOp(t, "node", "set", "max-workers", "3")
-	ended := target.Session(t)
-	target.WaitState(t, ended, "idle")
-	target.MustOp(t, "stop", ended)
-	target.WaitState(t, ended, "exited")
-	live := target.Session(t)
-	target.WaitState(t, live, "idle")
+	target.MustOp(t, "node", "set", "max-workers", "1")
+	first := target.Session(t)
+	target.WaitState(t, first, "idle")
 	target.WaitState(t, target.Session(t), "idle")
+	peer := fx.Name(t, "peer")
+	t.Cleanup(func() { target.Op(t, "kill", peer) })
+	caller.MustOp(t, "start", target.Name, "claude", "--dir", t.TempDir(), "--name", peer)
+
+	// A worker row with no runtime names a retired engine: it takes no slot.
+	hostsPath := filepath.Join(target.Home, ".op", "hosts.json")
+	var registry struct {
+		Hosts []json.RawMessage `json:"hosts"`
+	}
+	b, err := os.ReadFile(hostsPath)
+	if err != nil || json.Unmarshal(b, &registry) != nil {
+		t.Fatalf("read %s: %v: %s", hostsPath, err, b)
+	}
+	registry.Hosts = append(registry.Hosts, json.RawMessage(`{"name":"legacy-1","kind":"container","container":{"template":"worker","image":"op-worker:abc","lifetime":"persistent","worker":true,"project":"legacy"}}`))
+	b, _ = json.Marshal(registry)
+	if err := os.WriteFile(hostsPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	type slots struct {
 		Limit, Used int
 		Held        *int
 	}
-	want := &slots{Limit: 3, Used: 2, Held: new(int)}
+	want := &slots{Limit: 1, Used: 0, Held: new(int)}
 	var top struct{ Slots *slots }
 	topResult := target.MustOpJSON(t, &top, "node", "top", "--json")
 	if !reflect.DeepEqual(top.Slots, want) {
-		t.Fatalf("node top: want slots 3/2/0 (limit/used/held), got %s", topResult.Stdout)
+		t.Fatalf("node top: want slots 1/0/0 (limit/used/held), got %s", topResult.Stdout)
 	}
-	var list struct {
-		Hosts []struct {
-			Name  string
-			Slots *slots
+	rowSlots := func(r fx.Result, name string) *slots {
+		t.Helper()
+		var list struct {
+			Hosts []struct {
+				Name  string
+				Slots *slots
+			}
+		}
+		r.JSON(t, &list)
+		for _, host := range list.Hosts {
+			if host.Name == name {
+				return host.Slots
+			}
+		}
+		return nil
+	}
+	for who, got := range map[string]*slots{
+		"operator":            rowSlots(target.MustOp(t, "node", "ls", "--json"), "local"),
+		"host session":        rowSlots(target.AsWorker(t, first, "node", "ls", "--json"), "local"),
+		"peer " + caller.Name: rowSlots(caller.MustOp(t, "node", "ls", "--json"), target.Name),
+	} {
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("node ls by %s: want slots 1/0/0 (limit/used/held), got %+v", who, got)
 		}
 	}
-	target.MustOpJSON(t, &list, "node", "ls", "--json")
-	var local *slots
-	for _, host := range list.Hosts {
-		if host.Name == "local" {
-			local = host.Slots
-		}
-	}
-	if !reflect.DeepEqual(local, want) {
-		t.Fatalf("node ls: want local slots 3/2/0 (limit/used/held), got %+v", local)
-	}
-
-	dir := t.TempDir()
-	start := func(n *fx.Node, host, name string) fx.Result {
-		return n.Op(t, "start", host, "claude", "--dir", dir, "--name", name)
-	}
-	type attempt struct {
-		name string
-		fx.Result
-	}
-	results := make(chan attempt, 2)
-	ready := make(chan struct{})
-	for range 2 {
-		name := fx.Name(t, "race")
-		t.Cleanup(func() { target.Op(t, "kill", name) })
-		go func() {
-			<-ready
-			results <- attempt{name, start(target, "local", name)}
-		}()
-	}
-	close(ready)
-	a, b := <-results, <-results
-	if a.Exit == 5 {
-		a, b = b, a
-	}
-	if a.Exit != 0 {
-		t.Fatalf("exit %d, want 0: %s%s", a.Exit, a.Stdout, a.Stderr)
-	}
-	if b.Exit != 5 || !strings.Contains(b.Stderr, "op node ls") {
-		t.Fatalf("exit %d, want 5 with node ls hint: %s%s", b.Exit, b.Stdout, b.Stderr)
-	}
-	target.WaitState(t, a.name, "idle")
-	if row, ok := target.Ps(t, b.name); ok {
-		t.Fatalf("refused start left a session: %+v", row)
-	}
-	peer := start(caller, target.Name, fx.Name(t, "peer"))
-	if peer.Exit != 5 {
-		t.Fatalf("exit %d, want 5: %s%s", peer.Exit, peer.Stdout, peer.Stderr)
-	}
-	if !strings.Contains(peer.Stderr, target.Name) {
-		t.Fatalf("peer refusal did not name %s: %s", target.Name, peer.Stderr)
-	}
-	list.Hosts = nil
-	caller.MustOpJSON(t, &list, "node", "ls", "--json")
-	var peerSlots *slots
-	for _, row := range list.Hosts {
-		if row.Name == target.Name {
-			peerSlots = row.Slots
-		}
-	}
-	if !reflect.DeepEqual(peerSlots, &slots{Limit: 3, Used: 3, Held: new(int)}) {
-		t.Fatalf("node ls: want peer %s slots 3/3/0 (limit/used/held), got %+v", target.Name, peerSlots)
-	}
-
-	bits, err := os.ReadFile(filepath.Join(target.Home, ".op", "sessions", live, "state.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var state struct{ PID int }
-	if err := json.Unmarshal(bits, &state); err != nil || state.PID <= 0 {
-		t.Fatalf("live harness pid: %d, %v", state.PID, err)
-	}
-	if err := syscall.Kill(state.PID, syscall.SIGKILL); err != nil {
-		t.Fatal(err)
-	}
-	target.WaitState(t, live, "dead")
-	target.WaitState(t, target.Session(t), "idle")
 }
 
 // startWithAgent starts a session on a pi-rpc tool with --agent and checks that op ps names the agent and
@@ -222,6 +176,37 @@ func startWithAgent(t *testing.T, op1 *fx.Node, agent string) {
 	op1.MustOp(t, "wait", pi, "--timeout", "15s")
 	if r := op1.MustOp(t, "peek", pi, "-n", "200"); strings.Count(r.Stdout, "prompt:yes") < 2 {
 		t.Fatalf("the pi process did not get the op-message sentence: %s", r.Stdout)
+	}
+	// A pi tool call reads in full through transcript call:N, as the page's call details ask for it.
+	fifo := fx.MkFIFO(t, "", "tool")
+	op1.MustOp(t, "send", pi, "standin tool "+fifo+" echo hello")
+	wf, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open tool fifo: %v", err)
+	}
+	wf.Close()
+	op1.MustOp(t, "wait", pi, "--timeout", "15s")
+	var tr struct {
+		Entries []struct {
+			N                         int
+			Kind, Text, Input, Output string
+			Pending                   bool
+		}
+	}
+	op1.PipeRPC(t, "transcript", map[string]any{"name": pi}, &tr)
+	toolN := 0
+	for _, e := range tr.Entries {
+		if e.Kind == "tool" && strings.Contains(e.Text, "bash: echo hello") {
+			toolN = e.N
+		}
+	}
+	if toolN == 0 {
+		t.Fatalf("pi transcript has no tool entry: %+v", tr.Entries)
+	}
+	tr.Entries = nil
+	op1.PipeRPC(t, "transcript", map[string]any{"name": pi, "call": toolN}, &tr)
+	if len(tr.Entries) != 1 || tr.Entries[0].Input != "echo hello" || tr.Entries[0].Output != "ok: echo hello" || tr.Entries[0].Pending {
+		t.Fatalf("pi transcript call %d: %+v", toolN, tr.Entries)
 	}
 }
 
@@ -368,6 +353,15 @@ func startPeerConfig(t *testing.T, op1, op2 *fx.Node) {
 	if row.Config != "peercfg" || !endsWith(row.Launch.Argv, []string{"--thinking", "high", "--model", "qwen3-32b"}) {
 		t.Fatalf("the peer did not resolve peercfg from its record: %+v", row)
 	}
+	// evidence: an unbound worker on a peer got "cannot resolve topic for worker" from op send chief.
+	text := fx.Name(t, "unbound-chief")
+	if r := op2.AsClaim(t, name, "send", "chief", "--json", text); r.Exit != 0 {
+		t.Fatalf("unbound peer worker op send chief: exit %d: %s%s", r.Exit, r.Stdout, r.Stderr)
+	}
+	fx.Eventually(t, 15*time.Second, func() bool {
+		r := op1.Op(t, "peek", "chief", "-n", "200")
+		return strings.Contains(r.Stdout, text)
+	})
 }
 
 func startPeerSecret(t *testing.T, f *fx.Fixture) {
@@ -434,7 +428,7 @@ func startPeerProjectSecret(t *testing.T, f *fx.Fixture) {
 	chief.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(chief.Home, "chief"))
 	chief.MustOp(t, "start", "chief")
 	chief.MustOp(t, "node", "add", peer.Name)
-	chief.MustOp(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=docker")
+	chief.MustOp(t, "node", "set", peer.Name, "--isolation", "host", "--offers", "container=driver:docker")
 	chief.AddSecret(t, sec, val)
 	chief.MustOp(t, "project", "create", proj, "--scope", "local", "--node", peer.Name, "--dir", t.TempDir(), "--tool", "claude", "--secret", sec+"=env:OPTEST_PPS_VAR")
 	chief.MustOp(t, "node", "sync", peer.Name)
@@ -457,6 +451,9 @@ func startPeerProjectSecret(t *testing.T, f *fx.Fixture) {
 	})
 	if r := peer.MustOp(t, "mcp", "ls", "--json"); !strings.Contains(r.Stdout, `"`+mcpName+`"`) {
 		t.Fatalf("the peer does not run %s: %s", mcpName, r.Stdout)
+	}
+	if r := chief.MustOp(t, "mcp", "call", mcpName, "read_note", `{"title":"x"}`); !strings.Contains(r.Stdout, `read_note {"title":"x"}`) {
+		t.Fatalf("mcp call on the peer's MCP: stdout %q", r.Stdout)
 	}
 	chief.MustOp(t, "project", "grant", "add", proj, mcpName, "--tool", "write_note", "--context", "calendars=Acme*,Work")
 	chief.MustOp(t, "node", "sync", peer.Name)
@@ -566,6 +563,47 @@ func startPeerProjectSecret(t *testing.T, f *fx.Fixture) {
 	peer.WaitState(t, sess, "idle")
 	chief.MustOp(t, "send", peer.Name+"/"+sess, "standin env-digest OPTEST_PPS_VAR")
 	digest(2)
+
+	// A brief that opens with @<project> starts the project's worker on its peer, with its secret and MCP grant, as the topic's lead.
+	brief := filepath.Join(t.TempDir(), "b.md")
+	if err := os.WriteFile(brief, []byte("@"+proj+" standin env-digest OPTEST_PPS_VAR\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var topic struct{ ID, Project, Lead string }
+	chief.MustOpJSON(t, &topic, "topic", "new", fx.Name(t, "ppt"), "--brief", brief, "--json")
+	t.Cleanup(func() { chief.Op(t, "topic", "done", topic.ID) })
+	host, direct, _ := strings.Cut(topic.Lead, "/")
+	t.Cleanup(func() { peer.Op(t, "kill", direct) })
+	if topic.Project != proj || host != peer.Name || chief.MustPsRow(t, direct, peer.Name).Role != "worker" {
+		t.Fatalf("topic new @%s: project %q lead %q, want a worker on %s", proj, topic.Project, topic.Lead, peer.Name)
+	}
+	peer.WaitState(t, direct, "idle")
+	if p := peer.MustOp(t, "peek", direct, "-n", "40"); !strings.Contains(p.Stdout, want) {
+		t.Fatalf("peek %s: no digest of the project's secret: %s", direct, p.Stdout)
+	}
+	if code, _, names, _ := bridge(direct, true); code != 0 || !reflect.DeepEqual(names, []string{"write_note"}) {
+		t.Fatalf("bridge in the @%s worker: exit %d, tools %v; want [write_note]", proj, code, names)
+	}
+	// The snapshot names the peer worker as the topic's PM; the owner's topic send is refused there, done leaves the worker
+	// running, and reopen clears the lead.
+	var snap struct{ Topics []struct{ ID, PM string } }
+	chief.MustOpJSON(t, &snap, "snapshot", "--json")
+	if !slices.ContainsFunc(snap.Topics, func(x struct{ ID, PM string }) bool { return x.ID == topic.ID && x.PM == topic.Lead }) {
+		t.Fatalf("snapshot has no topic %s with pm %s: %+v", topic.ID, topic.Lead, snap.Topics)
+	}
+	if r := chief.Op(t, "send", "chief", "--topic", topic.ID, "hi"); r.Exit == 0 || !strings.Contains(r.Stdout+r.Stderr, "PM is unavailable") {
+		t.Fatalf("send chief --topic %s to a peer-led topic: exit %d: %s%s", topic.ID, r.Exit, r.Stdout, r.Stderr)
+	}
+	chief.MustOp(t, "topic", "done", topic.ID)
+	if row := chief.MustPsRow(t, direct, peer.Name); row.State == "exited" || row.State == "dead" {
+		t.Fatalf("topic done stopped the peer worker %s: %+v", direct, row)
+	}
+	chief.MustOp(t, "topic", "reopen", topic.ID)
+	var reopened struct{ Status, Lead string }
+	chief.MustOpJSON(t, &reopened, "topic", "show", topic.ID, "--json")
+	if reopened.Status != "open" || reopened.Lead != "" {
+		t.Fatalf("topic reopen %s: status %q lead %q, want open with no lead", topic.ID, reopened.Status, reopened.Lead)
+	}
 }
 
 func startShell(t *testing.T, op1 *fx.Node) {
@@ -814,6 +852,18 @@ func startGitClone(t *testing.T, f *fx.Fixture) {
 	if _, err := os.Stat(filepath.Join(emptyAbs, ".git")); err != nil || clones() != n+2 {
 		t.Fatalf("the empty folder was not cloned into: %v, %d clones after %d", err, clones(), n)
 	}
+	// A symlink to an empty folder is cloned into its target.
+	// evidence: a macOS Tart guest's /work is a synthetic.conf symlink, and its Git start was refused.
+	linkTarget := t.TempDir()
+	link := filepath.Join(t.TempDir(), "work")
+	if err := os.Symlink(linkTarget, link); err != nil {
+		t.Fatal(err)
+	}
+	other("gcl", link)
+	startIn(link, fx.Name(t, "gcw"))
+	if _, err := os.Stat(filepath.Join(linkTarget, ".git")); err != nil || clones() != n+3 {
+		t.Fatalf("the symlinked empty folder was not cloned into: %v, %d clones after %d", err, clones(), n)
+	}
 	// A file:// bare repo is accepted, cloned into <workdir>/<name>, and reused on a second start.
 	real, err := exec.LookPath("git")
 	if err != nil {
@@ -839,6 +889,26 @@ func startGitClone(t *testing.T, f *fx.Fixture) {
 		if dir := startIn(fileMiss, fx.Name(t, "gcw")); dir != fileWant {
 			t.Fatalf("file:// worker folder is %q, want %q", dir, fileWant)
 		}
+	}
+	// A dev.azure.com source clones with the bound ADO_PAT through op's credential helper; the value is never an argument.
+	adoProj, adoMiss := fx.Name(t, "gcz"), filepath.Join(t.TempDir(), "absent")
+	adoSec, adoVal := fx.Name(t, "gczs"), fx.Name(t, "optest-fake-ado")
+	ctl.AddSecret(t, adoSec, adoVal)
+	ctl.MustOp(t, "node", "add", peer.Name)
+	ctl.MustOp(t, "container", "set", peer.Name, "--secret", adoSec+"=env:ADO_PAT")
+	ctl.MustOp(t, "project", "create", adoProj, "--scope", "local", "--dir", adoMiss, "--tool", "claude",
+		"--git-url", "https://dev.azure.com/acme/app/_git/app")
+	n = clones()
+	adoSess := fx.Name(t, "gcw")
+	r := ctl.MustOp(t, "start", peer.Name, "claude", "--dir", adoMiss, "--name", adoSess)
+	t.Cleanup(func() { peer.Op(t, "kill", adoSess) })
+	peer.WaitState(t, adoSess, "idle")
+	args, _ := os.ReadFile(filepath.Join(rec, "args"))
+	if clones() != n+1 || !strings.Contains(string(args), "credential.https://dev.azure.com.helper=") || !strings.Contains(string(args), "--env ADO_PAT") {
+		t.Fatalf("the dev.azure.com clone did not use the ADO_PAT credential helper: %d clones after %d, args %q", clones(), n, args)
+	}
+	if strings.Contains(string(args)+r.Stdout+r.Stderr, adoVal) {
+		t.Fatal("the ADO_PAT value appeared in the clone arguments or op output")
 	}
 }
 
@@ -954,11 +1024,11 @@ func TestStartPeerContainerNamesWorkerHost(t *testing.T) {
 		t.Fatalf("text start: want %s/%s and not the peer name: %s%s", worker, sess, r.Stdout, r.Stderr)
 	}
 
-	// A project with a Git source and a worker template, started on a vm peer, sends no folder of the initiating node.
+	// A project with a Git source and an env, started on a vm peer, sends no folder of the initiating node.
 	proj, vmPeer, vmSess := fx.Name(t, "cproj"), fx.Name(t, "vmpeer"), fx.Name(t, "vms")
 	n.MustOp(t, "project", "create", proj, "--scope", "global", "--tool", "claude", "--git-url", "https://github.com/acme/app", "--git-branch", "main")
 	t.Cleanup(func() { n.Op(t, "project", "rm", proj) })
-	n.MustOp(t, "project", "set", proj, "--worker-template", "worker")
+	n.MustOp(t, "project", "set", proj, "--cpus", "6", "--memory", "4g", "--env-tool", "go=1.27.4")
 	startParams := make(chan json.RawMessage, 4)
 	fakeNodeParams(t, netDir, vmPeer, func(method string, params json.RawMessage) map[string]any {
 		switch method {
@@ -978,22 +1048,26 @@ func TestStartPeerContainerNamesWorkerHost(t *testing.T) {
 	select {
 	case raw := <-startParams:
 		var p struct {
-			Dir         string `json:"dir"`
-			Workers     string `json:"workers"`
-			Template    string `json:"worker_template"`
-			TemplateDef struct {
-				Name string `json:"name"`
-			} `json:"worker_template_def"`
-			Git struct {
+			Dir     string `json:"dir"`
+			Workers string `json:"workers"`
+			Git     struct {
 				URL string `json:"url"`
 			} `json:"git"`
+			Env *struct {
+				CPUs   int               `json:"cpus"`
+				Memory string            `json:"memory"`
+				Tools  map[string]string `json:"tools"`
+			} `json:"env"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			t.Fatalf("start params: %v: %s", err, raw)
 		}
-		if p.Dir != "" || p.Workers != "vm" || p.Template != "worker" || p.TemplateDef.Name != "worker" || p.Git.URL != "https://github.com/acme/app" {
-			t.Fatalf("start frame dir %q workers %q template %q def %q git %q, want dir empty, vm, worker, worker, the project's url: %s",
-				p.Dir, p.Workers, p.Template, p.TemplateDef.Name, p.Git.URL, raw)
+		if p.Dir != "" || p.Workers != "vm" || p.Git.URL != "https://github.com/acme/app" {
+			t.Fatalf("start frame dir %q workers %q git %q, want dir empty, vm, the project's url: %s",
+				p.Dir, p.Workers, p.Git.URL, raw)
+		}
+		if p.Env == nil || p.Env.CPUs != 6 || p.Env.Memory != "4g" || p.Env.Tools["go"] != "1.27.4" {
+			t.Fatalf("start frame env %+v, want cpus=6 memory=4g go=1.27.4: %s", p.Env, raw)
 		}
 		if strings.Contains(string(raw), hostSecVal) {
 			t.Fatalf("start frame leaked host-only secret: %s", raw)
@@ -1036,13 +1110,16 @@ func TestStartPeerContainerNamesWorkerHost(t *testing.T) {
 			case "start":
 				gParams <- params
 			}
-			return map[string]any{"host": worker, "name": gSess, "session_id": "s-" + gSess, "state": "idle", "dir": "/work"}
+			return map[string]any{"host": worker, "name": gSess, "session_id": "s-" + gSess, "state": "idle", "dir": "/work",
+				"mcp": map[string]any{"state": "delivered", "servers": []string{"notes"}}}
 		})
 		args := []string{"start", gPeer, "claude", "--project", gProj, "--name", gSess, "--json"}
 		if tc.terminal {
 			args = append(args, "--terminal")
 		}
-		n.MustOp(t, args...)
+		if r := n.MustOp(t, args...); !strings.Contains(r.Stderr, "MCP access delivered: notes") {
+			t.Fatalf("start on %s did not report the peer's MCP access: %s", gPeer, r.Stderr)
+		}
 		select {
 		case raw := <-gParams:
 			var p struct {
@@ -1134,7 +1211,7 @@ func TestStartPeerContainerNamesWorkerHost(t *testing.T) {
 		} else if method == "project.ls" {
 			return map[string]any{"projects": []any{}}
 		}
-		return map[string]any{"host": dWork, "name": dSess, "session_id": "s-" + dSess, "state": "idle", "dir": "/work", "container": map[string]any{"name": dWork, "runtime": "docker"}}
+		return map[string]any{"host": dWork, "name": dSess, "session_id": "s-" + dSess, "state": "idle", "dir": "/work", "container": map[string]any{"name": dWork, "runtime": "driver:docker"}}
 	})
 	if r = n.MustOp(t, "start", dPeer, "claude", "--project", proj, "--topic", tid, "--name", dSess, "--json", "hi"); startTarget(t, r) != dWork+"/"+dSess {
 		t.Fatalf("delayed start: target %q: %s%s", startTarget(t, r), r.Stdout, r.Stderr)
@@ -1170,15 +1247,49 @@ func TestStartPeerContainerNamesWorkerHost(t *testing.T) {
 		fx.PipeCase(`*'"method":"mesh.join"'*) printf '{"id":"%s","type":"response","result":{"name":"w","device":"op-w","joined":true}}\n' "$id"; break;;`),
 	)
 	_ = os.WriteFile(filepath.Join(real2.Home, ".op", "workers.json"), []byte(`{"workdir":"`+work+`"}`), 0o600)
-	_ = real2.Op(t, "node", "set", "local", "--isolation", "container", "--offers", "container=docker")
+	_ = real2.Op(t, "node", "set", "local", "--isolation", "container", "--offers", "container=driver:docker")
 	umParams, _ := json.Marshal(map[string]any{"dir": t.TempDir(), "workers": "", "tailnet_key": "tskey-auth-standin", "tool": map[string]string{"name": "claude"}})
 	real2.OpStdin(t, `{"id":"1","type":"request","method":"hello","params":{"proto":9,"min_proto":9,"op_version":"","commit":""}}`+"\n"+fmt.Sprintf(`{"id":"2","type":"request","method":"start","params":%s}`+"\n", umParams), "node", "pipe")
 	if got, err := os.ReadFile(pipeLog); err != nil || !strings.Contains(string(got), `"key":"tskey-auth-standin"`) {
 		t.Fatalf("contained peer dropped tailnet_key on workers=\"\": err=%v pipe=%s", err, got)
 	}
+
+	// The worker is a peer only once its node joins with a key, as after a stop that ended its tailnet identity.
+	// evidence: op resume of a stopped worker on a peer started the container, whose node had no key to rejoin the tailnet with.
+	rWork, rSess := fx.Name(t, "rwork"), fx.Name(t, "rs")
+	fakeNodeParams(t, netDir, rWork, func(string, json.RawMessage) map[string]any {
+		return map[string]any{"name": rSess, "state": "idle", "sessions": []any{map[string]any{"name": rSess, "role": "worker", "project": proj}}}
+	})
+	reg, held := filepath.Join(netDir, "op-"+rWork+".json"), filepath.Join(t.TempDir(), "held.json")
+	if err := os.Rename(reg, held); err != nil {
+		t.Fatal(err)
+	}
+	fx.PipeShim(t, shim, fx.PipeLog(pipeLog),
+		fx.PipeCase(`*'"method":"mesh.join"'*'"key"'*) cp '`+held+`' '`+reg+`'; printf '{"id":"%s","type":"response","result":{"name":"w","device":"op-w","joined":true}}\n' "$id";;`))
+	if out, err := exec.Command("docker", "create", "--name", rWork, "--label", "com.barelyworkingcode.op.driver=docker", "--label", "com.barelyworkingcode.op.node-id=x", "op-worker:optest-driver").CombinedOutput(); err != nil {
+		t.Fatalf("docker create: %v: %s", err, out)
+	}
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", rWork).Run() })
+	n.StartChief(t)
+	n.MustOp(t, "node", "add", real2.Name)
+	n.MustOp(t, "node", "set", real2.Name, "--isolation", "container", "--offers", "container=driver:docker")
+	n.MustOp(t, "node", "sync", real2.Name)
+	if err := os.WriteFile(filepath.Join(real2.Home, ".op", "hosts.json"), []byte(`{"hosts":[{"name":"`+rWork+`","kind":"container","container":{"image":"x","lifetime":"persistent","worker":true,"project":"p","runtime":"driver:docker"}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// evidence: op ps of a stopped peer worker dropped its record, and op resume then refused its project on that host.
+	n.MustOp(t, "project", "set", proj, "--hosts", real2.Name)
+	if err := os.WriteFile(filepath.Join(n.Home, ".op", "peer-workers.json"), []byte(`{"`+rWork+`":{"host":"`+rWork+`","node":"`+real2.Name+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = n.Op(t, "ps", rWork)
+	n.MustOp(t, "resume", rWork+"/"+rSess)
+	if got, _ := os.ReadFile(pipeLog); strings.Count(string(got), `"key":"tskey-auth-standin-unmatched"`) != 1 || !strings.Contains(string(got), `"ephemeral":true`) {
+		t.Fatalf("resume: want one ephemeral mesh.join with the minted key: %s", got)
+	}
 }
 
-// Criteria 1, 2 and 4: a PM of a topic starts a worker on the peer with a brief and no --topic. The topic lists it,
+// Criteria 1, 2 and 4: a PM of a topic starts a worker on the peer with a brief and no --topic. The topic lists it with its agent,
 // the peer's ps row carries the topic, the brief arrived, the worker's `send chief` reaches the PM and the PM's wait returns.
 // evidence: a PM's op start on a peer left the worker unbound and without its brief.
 func TestPMStartOnPeerBindsTopicAndBrief(t *testing.T) {
@@ -1196,12 +1307,22 @@ func TestPMStartOnPeerBindsTopicAndBrief(t *testing.T) {
 	t.Cleanup(func() { op1.Op(t, "topic", "done", topic.ID) })
 	name, brief, done := fx.Name(t, "pmw"), fx.Name(t, "brief"), fx.Name(t, "done")
 	target := op2.Name + "/" + name
-	op1.MustAsWorker(t, topic.Lead, "start", op2.Name, "claude", "--dir", t.TempDir(), "--name", name, brief)
+	agent := fx.Name(t, "ag")
+	adir := filepath.Join(op1.Home, ".op", "agents", agent)
+	if err := os.MkdirAll(adir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(adir) })
+	if err := os.WriteFile(filepath.Join(adir, "agent.md"), []byte("---\nformat: 1\nname: "+agent+"\ndescription: Test agent\n---\n# Test specialist\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	op1.MustAsWorker(t, topic.Lead, "start", op2.Name, "claude", "--dir", t.TempDir(), "--name", name, "--agent", agent, brief)
 	t.Cleanup(func() { op2.Op(t, "kill", name) })
 	fx.Eventually(t, 15*time.Second, func() bool {
 		var rec struct {
 			Participants []struct {
 				Session string `json:"session"`
+				Agent   string `json:"agent"`
 			} `json:"participants"`
 		}
 		show := op1.Op(t, "topic", "show", topic.ID, "--json")
@@ -1211,7 +1332,7 @@ func TestPMStartOnPeerBindsTopicAndBrief(t *testing.T) {
 		show.JSON(t, &rec)
 		for _, p := range rec.Participants {
 			if p.Session == target {
-				return true
+				return p.Agent == agent
 			}
 		}
 		return false
@@ -1247,7 +1368,7 @@ func TestPMStartInheritsTopicProject(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	n := f.StartNode(t, "op4", fx.NoJoin(), fx.Env("PATH", bin), fx.Env("OP_RUNTIME", ""))
+	n := f.StartNode(t, "op4", fx.NoJoin(), fx.Env("PATH", bin))
 	setWorkersMode(t, n, "host")
 	n.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(n.Home, "chief"))
 	// The projects hold folders of their own: a start in `dir` matches neither by folder, so only the topic can name one.
@@ -1371,7 +1492,68 @@ func startHandle(t *testing.T, op1 *fx.Node) {
 	}
 }
 
-// startAgy exercises an agy-stream-json session: launch metadata, delta reassembly, --add-dir instructions,
+// startAgyACP: an agy-acp session takes its brief in session/new and model and effort as requests, takes a
+// message mid-turn at once (the stand-in shows it as an open call and folds it into the held turn, which ends once), and cancels a turn.
+func startAgyACP(t *testing.T, op1 *fx.Node, agent string) {
+	t.Helper()
+	tool, name := fx.Name(t, "agya"), fx.Name(t, "agyas")
+	op1.AddTool(t, "local", tool, "--adapter", "agy-acp", "--path", fx.Load(t).Standin)
+	op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name, "--model", "gemini-acp", "--effort", "high", "--agent", agent, "--", "standin prompt-has ## Agent: "+agent)
+	t.Cleanup(func() { op1.Op(t, "kill", name) })
+	op1.MustOp(t, "wait", name, "--timeout", "15s")
+	op1.MustOp(t, "send", name, "standin effort-seen")
+	op1.MustOp(t, "wait", name, "--timeout", "15s")
+	text := strings.Join(op1.PeekLines(t, name, "-n", "40"), "\n")
+	if !strings.Contains(text, "prompt:yes") || strings.Contains(text, "<op-instructions>") || !strings.Contains(text, "effort: high") {
+		t.Fatalf("brief or effort did not reach agy acp: %q", text)
+	}
+	if row, ok := op1.Ps(t, name); !ok || !row.CanCancel || row.Model != "gemini-acp" || row.Effort != "high" {
+		t.Fatalf("ps row %+v (ok=%v), want can_cancel model=gemini-acp effort=high", row, ok)
+	}
+
+	turns := func() int {
+		var st struct{ Turns []json.RawMessage }
+		op1.MustOpJSON(t, &st, "stats", name, "--json")
+		return len(st.Turns)
+	}
+	before := turns()
+	fifo := fx.MkFIFO(t, "", "hold")
+	op1.MustOp(t, "send", name, "standin hold "+fifo)
+	op1.WaitState(t, name, "busy")
+	var btw struct {
+		Btw        string
+		StateAfter string `json:"state_after"`
+	}
+	op1.MustOpJSON(t, &btw, "send", name, "/btw which file?", "--json")
+	if !strings.Contains(btw.Btw, "btw: /btw which file?") || btw.StateAfter != "busy" {
+		t.Fatalf("/btw while busy: %+v, want the fork's answer and state_after busy", btw)
+	}
+	var trDoc struct{ Entries []struct{ Kind, Text string } }
+	op1.PipeRPC(t, "transcript", map[string]any{"name": name}, &trDoc)
+	i := slices.IndexFunc(trDoc.Entries, func(e struct{ Kind, Text string }) bool {
+		return e.Kind == "user" && strings.TrimSpace(e.Text) == "/btw which file?"
+	})
+	if i < 0 || i+1 == len(trDoc.Entries) || trDoc.Entries[i+1].Kind != "assistant" || !strings.Contains(trDoc.Entries[i+1].Text, "btw: ") {
+		t.Fatalf("transcript after /btw: %+v", trDoc.Entries)
+	}
+	op1.MustOp(t, "send", name, "second")
+	fx.Eventually(t, 15*time.Second, func() bool { row, _ := op1.Ps(t, name); return strings.Contains(row.OpenCall, "second") })
+	wf, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf.Close()
+	op1.MustOp(t, "wait", name, "--timeout", "15s")
+	if lines := strings.Join(op1.PeekLines(t, name, "-n", "10"), "\n"); !strings.Contains(lines, "+ second") || turns() != before+1 {
+		t.Fatalf("mid-turn send: want one turn folding 'second', got %d turns after %d: %q", turns(), before, lines)
+	}
+
+	op1.Hold(t, name)
+	op1.MustOp(t, "cancel", name)
+	op1.MustOp(t, "wait", name, "--timeout", "15s")
+}
+
+// startAgy exercises an agy-stream-json session: launch metadata, delta reassembly, first-message instructions,
 // per-turn usage and context fill, open/closed tool call tracking and CallReader detail, and stop/resume recall.
 func startAgy(t *testing.T, op1 *fx.Node, agent string) {
 	t.Helper()
@@ -1379,9 +1561,10 @@ func startAgy(t *testing.T, op1 *fx.Node, agent string) {
 	op1.MustOpJSON(t, &wantAgent, "agent", "show", agent, "--json")
 
 	tool, name := fx.Name(t, "agy"), fx.Name(t, "agys")
-	const model = "agy-test-model"
+	const model = "gemini-3.1-pro-high"
+	dir := t.TempDir()
 	op1.AddTool(t, "local", tool, "--adapter", "agy", "--path", fx.Load(t).Standin)
-	op1.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name, "--model", model, "--effort", "high", "--agent", agent, "--", "hi")
+	op1.MustOp(t, "start", "local", tool, "--dir", dir, "--name", name, "--model", model, "--effort", "high", "--agent", agent, "--", "hi")
 	t.Cleanup(func() { op1.Op(t, "kill", name) })
 	op1.MustOp(t, "wait", name, "--timeout", "15s")
 
@@ -1484,15 +1667,31 @@ func startAgy(t *testing.T, op1 *fx.Node, agent string) {
 				CacheRead int `json:"cache_read_input_tokens"`
 			}
 		}
-		Context struct{ Used int }
+		Context struct {
+			Used, Window int
+			Percent      float64
+		}
 	}
 	st := op1.MustOpJSON(t, &stDoc, "stats", name, "--json")
 	if len(stDoc.Turns) == 0 {
 		t.Fatalf("stats has no turns: %s", st.Stdout)
 	}
 	last := stDoc.Turns[len(stDoc.Turns)-1].Usage
-	if last.In != 120 || last.Out != 30 || last.CacheRead != 40 || stDoc.Context.Used != 160 {
-		t.Fatalf("stats usage=%+v context.used=%d: %s", last, stDoc.Context.Used, st.Stdout)
+	if last.In != 120 || last.Out != 30 || last.CacheRead != 40 || stDoc.Context.Used != 160 || stDoc.Context.Window != 1048576 {
+		t.Fatalf("stats usage=%+v context=%+v: %s", last, stDoc.Context, st.Stdout)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".claude", "settings.json"), []byte(`{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"1000"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	op1.MustOp(t, "send", name, "standin usage 120 30 40")
+	op1.MustOp(t, "wait", name, "--timeout", "15s")
+	st = op1.MustOpJSON(t, &stDoc, "stats", name, "--json")
+	if stDoc.Context.Window != 1000 || stDoc.Context.Percent != 16 {
+		t.Fatalf("capped context=%+v: %s", stDoc.Context, st.Stdout)
 	}
 
 	op1.MustOp(t, "stop", name)
@@ -1506,6 +1705,11 @@ func startAgy(t *testing.T, op1 *fx.Node, agent string) {
 	}
 	if lines := peek(); !userBeforeReply(lines) {
 		t.Fatalf("after resume, peek has no '> hi' user line before 'echo: hi': %q", lines)
+	}
+	op1.MustOp(t, "send", name, "standin prompt-has ## Agent: "+agent)
+	op1.MustOp(t, "wait", name, "--timeout", "15s")
+	if lines := peek(); strings.Count(strings.Join(lines, "\n"), "prompt:yes") != 2 {
+		t.Fatalf("resumed agy process did not receive agent instructions, want prompt:yes twice: %q", lines)
 	}
 	// evidence: the resumed agy process restarts step_index at 0, so this tool call reuses the pre-resume tool's step_index (3); both must stay in the transcript.
 	toolTurn("echo again")

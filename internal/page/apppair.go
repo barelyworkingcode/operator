@@ -32,6 +32,10 @@ type appPairer interface {
 	RemoveAppDevice(id string) error
 	CheckAppDevice(id, key, nodeID string) bool
 	AppApprovePub(id string) string
+	SetAppPush(p owner.AppPush) error
+	RemoveAppPushNode(nodeID string) error
+	RemoveAppPush(id string) error
+	AppPushes() ([]owner.AppPush, error)
 }
 
 var _ appPairer = (*owner.Store)(nil)
@@ -165,8 +169,8 @@ func (s *Service) appDevice(r *http.Request) bool {
 	return err == nil && pairs.CheckAppDevice(r.Header.Get(deviceHeader), r.Header.Get(deviceKeyHdr), who.ID)
 }
 
-// tailnetHuman reports whether r arrived on the tailnet HTTPS listener from a non-shared tag:op-human
-// device named human-<label> with a stable node id. Returns its label when admitted.
+// tailnetHuman reports whether r arrived on the tailnet HTTPS listener from a device authz.DirectAdmit admits:
+// tag:op-human, or untagged with the owner login, named human-<label>. Returns its label when admitted.
 func (s *Service) tailnetHuman(r *http.Request) (string, bool) {
 	if !onTailnetTLS(r) {
 		return "", false
@@ -181,7 +185,7 @@ func (s *Service) tailnetHuman(r *http.Request) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	label, admitted, _ := authz.HumanAdmit(authz.AppPeer{Device: id.Device, Login: id.Login, ID: id.ID, Tags: id.Tags, Shared: id.Shared})
+	label, admitted, _ := authz.DirectAdmit(src.OwnerLogin(), authz.AppPeer{Device: id.Device, Login: id.Login, ID: id.ID, Tags: id.Tags, Shared: id.Shared})
 	return label, admitted
 }
 
@@ -200,7 +204,14 @@ func (s *Service) appsHandler(_ context.Context, req serve.Request) (any, error)
 	if apps == nil {
 		apps = []owner.AppDevice{}
 	}
-	return map[string]any{"apps": apps}, nil
+	pushes, err := pairs.AppPushes()
+	if err != nil {
+		return nil, err
+	}
+	for i := range pushes {
+		pushes[i].Token = ""
+	}
+	return map[string]any{"apps": apps, "push": pushes}, nil
 }
 
 func (s *Service) appsRmHandler(_ context.Context, req serve.Request) (any, error) {
@@ -216,6 +227,16 @@ func (s *Service) appsRmHandler(_ context.Context, req serve.Request) (any, erro
 	pairs := s.appPairs()
 	if pairs == nil {
 		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: "this node offers no app pairing"}
+	}
+	if pushes, err := pairs.AppPushes(); err == nil {
+		for _, pr := range pushes {
+			if pr.ID == p.ID {
+				if err := pairs.RemoveAppPush(p.ID); err != nil {
+					return nil, err
+				}
+				return map[string]string{"removed": p.ID}, nil
+			}
+		}
 	}
 	if err := pairs.RemoveAppDevice(p.ID); err != nil {
 		return nil, err

@@ -1,10 +1,10 @@
 package link
 
 import (
-	"errors"
-	"fmt"
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/node"
+	"errors"
+	"fmt"
 	"runtime"
 )
 

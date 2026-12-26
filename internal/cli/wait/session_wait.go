@@ -2,6 +2,7 @@ package wait
 
 import (
 	"barelyworkingcode/operator/internal/cli/base"
+	"barelyworkingcode/operator/internal/cli/hostenv"
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/cli/sessions"
 
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/session"
 )
 
@@ -19,9 +21,10 @@ func Verb(deps base.Deps) base.Verb {
 	return base.Verb{
 		Name:    "wait",
 		Summary: "wait until a session is idle, then print its last reply; for a terminal session, wait for the tool to exit and print its exit code",
-		Usage:   "op wait <session> [--timeout <duration>] [--json]",
+		Usage:   "op wait <session> [--timeout <duration>] [--async] [--json]",
 		Args:    []base.Arg{{Name: "session", Summary: sessions.ReachArg, Required: true}},
-		Flags:   []base.Flag{{Name: "--timeout", Value: "duration", Summary: "give up after this long, such as 90s, 30m or 3000 (seconds); default no limit"}},
+		Flags: []base.Flag{{Name: "--timeout", Value: "duration", Summary: "give up after this long, such as 90s, 30m or 3000 (seconds); default no limit"},
+			{Name: "--async", Summary: "return at once; the node sends this session a notice: wait when the wait ends (a node restart drops it: run it again)"}},
 		Handler: waitHandler(deps),
 	}
 }
@@ -40,12 +43,48 @@ func waitHandler(deps base.Deps) func(base.Call) (base.Result, error) {
 			}
 		}
 		var out base.Result
+		if _, async := c.Flags["--async"]; async {
+			_, err = sessions.Reach(deps, t, bare, search, c.Trace, func(t link.SessionTarget) (err error) {
+				out, err = waitAsync(deps, c, t, timeout)
+				return err
+			})
+			return out, err
+		}
 		_, err = sessions.Reach(deps, t, bare, search, c.Trace, func(t link.SessionTarget) (err error) {
 			out, err = waitOn(context.Background(), deps, c, t, timeout)
 			return err
 		})
 		return out, err
 	}
+}
+
+// waitAsync asks this node to watch t for the calling session; a peer target goes by its tailnet name.
+func waitAsync(deps base.Deps, c base.Call, t link.SessionTarget, timeout time.Duration) (base.Result, error) {
+	host := t.Host
+	if host != hosts.Local {
+		if file, err := hostenv.HostLoad(deps); err == nil {
+			if h, ok := file.Find(host); ok && h.Kind == hosts.KindNode {
+				host = h.TailnetName()
+			}
+		}
+	}
+	conn, err := link.ConnectLocal(context.Background(), deps, c.Trace)
+	if err != nil {
+		return base.Result{}, err
+	}
+	defer conn.Close()
+	var res session.WaitAsyncResult
+	params := session.WaitAsyncParams{Host: host, Name: t.Name, TimeoutMS: timeout.Milliseconds()}
+	if err := conn.Call(context.Background(), "wait.async", params, &res); err != nil {
+		return base.Result{}, link.NodeCallError(t.Host, err)
+	}
+	target := res.Target
+	if t.Host != hosts.Local {
+		target = link.SessionTarget{Host: t.Host, Name: t.Name}.String()
+	}
+	return base.Result{Text: fmt.Sprintf("watching %s; a notice: wait comes when the wait ends\n", target), Data: struct {
+		Target string `json:"target"`
+	}{target}}, nil
 }
 
 // waitOn streams the wait of one session on one node and shapes its answer.

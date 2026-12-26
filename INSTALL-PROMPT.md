@@ -31,10 +31,7 @@ Ask the user these three questions before building:
 1. **Where will the chief node live?** This machine, or a dedicated host/VM? If another machine, clarify whether you are building here and copying `dist/op-<os>-<arch>` there, or running directly on the target machine.
 2. **Will you add other nodes now or later?** If now, note their host names (for example `testbox`) and OSes so you can guide their join in Step 5; if later, skip peer setup for now.
 3. **Do you want container workers, and which technology?**
-   - **Docker** (`container=docker`, Linux/macOS): check `docker info`. If missing or stopped, guide the user to install or start Docker.
-   - **Podman with libkrun micro VMs** (`vm=krun`, Linux): check `/dev/kvm`, membership in the `kvm` group, `podman --version`, and `krun` (`crun --version` listing `+LIBKRUN`). On Fedora, `sudo dnf install podman crun-krun`; on Ubuntu/Debian, follow "The krun engine on a Linux host" in `docs/DEVELOP.md` (note: `krun` under `/opt/krun` needs `LD_LIBRARY_PATH` in `op`'s environment, see `docs/DEVELOP.md`).
-   - **Apple `container`** (`vm=apple`, macOS): check `container --version` and whether Apple container services are running (`container system start`).
-   - **Cloud Hypervisor VMs** (`vm=cloudhv`, Linux): needs `/dev/kvm`, `cloud-hypervisor`, `buildah`, `mke2fs`, guest kernel, and TAP pool. When the chief itself is the `cloudhv` host, walk the user through `sudo scripts/vm-host-setup.sh --user <the account running the node>` (add `--enable-forwarding` if `net.ipv4.ip_forward` is `0`) so that account owns the TAPs; verify with `sudo scripts/vm-host-verify.sh` (see `docs/TROUBLESHOOTING.md`, "A cloudhv host").
+   - **Docker** (`container=driver:docker`, Linux/macOS): check `docker info`, and that `bash` and `jq` are installed. If Docker is missing or stopped, guide the user to install or start it. Install `drivers/docker` as `~/.op/drivers/docker`, and build or pull the worker image the driver finds by its template label (see `docs/CLI.md`, "Docker driver workers").
    - **None / host-only** (`--isolation host --offers none`): workers run directly on the host with no container engine.
 
 Check the chosen engine now and resolve any missing requirement before continuing.
@@ -55,9 +52,9 @@ Explain each command before running it:
    This copies `op` to `~/.op/bin/op`, copies matching `dist/op-linux-*` binaries beside it for container workers, installs the user login service (`op-node.service` on Linux, LaunchAgent `op.node` on macOS), and starts the node without joining a tailnet yet.
 3. **Record the chief node's worker isolation** chosen in Step 2 (for example):
    ```sh
-   op node set local --isolation container --offers container=docker
+   op node set local --isolation container --offers container=driver:docker
    ```
-   Substitute `--isolation vm --offers vm=apple`, `--isolation vm --offers vm=krun`, `--isolation vm --offers vm=cloudhv`, or `--isolation host --offers none` as chosen, then confirm with `op node show`.
+   Substitute `--isolation host --offers none` as chosen, then confirm with `op node show`.
 
 ## Step 4: Tailscale setup (user-driven)
 

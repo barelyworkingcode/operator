@@ -4,10 +4,11 @@ const cancelSeen = {};   // session id -> {cancel, sent}: what this page has see
 let hmenu = null;        // {pid, btn, el, sig, rows, armed:{act}} while the menu is open
 
 // ---------- slot: the action slot ----------
-// One button for the turn: Cancel while it works, End session once a cancel went unanswered, Resume when ended.
+// One button for the turn: Cancel while it works, End session once a cancel went unanswered.
 function actionSlot(s,ctx){
   const id=s.id, live=()=>sessOf(id);
   if(ctx.gone){
+    if(SOLO) return null;
     const x=el("button","btn","Close pane"); x.dataset.act="close-pane";
     x.addEventListener("click",()=>closePane(id)); return x;
   }
@@ -25,17 +26,13 @@ function actionSlot(s,ctx){
     x.addEventListener("click",()=>{ const c=live(); act(c,"stop",{name:c.name},"Stopped "+c.name+"."); });
     return x;
   }
-  if(ctx.ended){
-    const x=el("button","btn","Resume"); x.dataset.act="resume"; x.disabled=!!busyAct[id];
-    x.addEventListener("click",()=>resumeTap(live())); return x;
-  }
   return null;
 }
-// resumeTap resumes an ended session; the PM of a done topic reopens the topic instead, on this node only
-function resumeTap(c){
+// resumeReq is the call that brings an ended session back; the PM of a done topic reopens the topic instead, on this node only
+function resumeReq(c){
   const rec=c.lead_of ? TOP.ls.find(r=>r.id===c.lead_of) : null;
-  if(rec && rec.status==="done") return act(c,"topic.reopen",{id:c.lead_of},"Reopened "+(rec.title||rec.id)+".",{node:LOCAL,onOk:()=>topRefresh()});
-  act(c,"resume",{name:c.name},"Resumed "+c.name+".");
+  if(rec && rec.status==="done") return {node:LOCAL,method:"topic.reopen",params:{id:c.lead_of},rec};
+  return {node:c.node,method:"resume",params:{name:c.name}};
 }
 // The page never waits on the call; the outcome comes back in the ps row.
 function cancelTap(s){
@@ -80,16 +77,19 @@ function markerRow(m){
 // ---------- menu: the session menu ----------
 function menuRowsFor(s,chief){
   const down=isDown(s.node), ended=isEnded(s), gone=!!s.gone, rows=[];
-  if(!chief) rows.push({act:"close-pane",label:"Close pane",note:ended?"Closes this pane. The session stays in the list under Nodes.":"The session keeps running. Open it again from Nodes."});
+  if(!chief && !SOLO) rows.push({act:"close-pane",label:"Close pane",note:ended?"Closes this pane. The session stays in the list under Nodes.":"The session keeps running. Open it again from Nodes."});
   if(isNarrow() && !s.terminal){
     const asTerm=termViewOn(s,down,ended,gone), why=termWhyNot(s,down,ended,gone);
     const row={act:"view",label:asTerm?"Chat":"Terminal",note:asTerm?"Back to the conversation.":"Shows the session's terminal."};
     if(why && !asTerm){ row.disabled=why; row.note=why; }
     rows.push(row);
   }
+  if(document.documentElement.dataset.host==="macos" && !chief && !SOLO) rows.push({act:"host-window",label:"Open in window",note:"Opens this session in its own window."});
+  if(document.documentElement.dataset.host==="ios" && !gone && !down && !ended && !s.terminal) rows.push({act:"host-voice",label:"Voice chat",note:"Talk with this session hands-free."});
+  if(document.documentElement.dataset.host==="ios") rows.push({act:"capture",label:"Quick capture",note:"Sends a line to your inbox session."});
   if(!gone && !down){
     if(!chief) rows.push({act:"rename",label:"Rename",note:"Gives the session a title."});
-    if(!ended) rows.push({act:"end",label:"End session",note:s.terminal?"Ends the tool. A terminal session cannot resume.":"Stops the tool and what it started. Resume brings it back."});
+    if(!ended) rows.push({act:"end",label:"End session",note:s.terminal?"Ends the tool. A terminal session cannot resume.":"Stops the tool and what it started. A message brings it back."});
     rows.push({act:"delete",label:"Delete session",note:ended?"Removes it from the list.":"Ends it and removes it from the list.",armLabel:"Delete session?",armNote:"Tap again to delete it"});
   }
   return rows;
@@ -123,6 +123,9 @@ function menuTap(s0,row){
   const s=sessOf(s0.id);
   if(row.act==="close-pane"){ closePaneMenu(); closePane(s.id); return; }
   if(row.act==="rename"){ closePaneMenu(); startRename(s); return; }
+  if(row.act==="host-window"){ closePaneMenu(); webkit.messageHandlers.opHost.postMessage({type:"openWindow",session:s.id}); return; }
+  if(row.act==="host-voice"){ closePaneMenu(); webkit.messageHandlers.opHost.postMessage({type:"openVoice",session:s.id}); return; }
+  if(row.act==="capture"){ closePaneMenu(); openCapture(); return; }
   if(row.act==="view"){
     closePaneMenu();
     if(termSet(s.id,false)) OpTerminal.drop(s.id); else termSet(s.id,true);
@@ -143,7 +146,7 @@ function buildMenu(s,chief,rows){
   const m=hmenu.el; m.textContent=""; hmenu.rows=[];
   m.appendChild(el("div","mtitle",esc(s.id)));
   rows.forEach(row=>{
-    const b=el("button",row.act==="close-pane"||row.act==="rename"||row.act==="view"?"":"danger"); b.type="button"; if(row.disabled){ b.disabled=true; b.title=row.disabled; } b.setAttribute("role","menuitem"); b.dataset.act=row.act;
+    const b=el("button",row.act==="close-pane"||row.act==="rename"||row.act==="view"||row.act==="host-window"||row.act==="host-voice"||row.act==="capture"?"":"danger"); b.type="button"; if(row.disabled){ b.disabled=true; b.title=row.disabled; } b.setAttribute("role","menuitem"); b.dataset.act=row.act;
     b.addEventListener("click",ev=>{ ev.stopPropagation(); menuTap(s,row); });
     m.appendChild(b); hmenu.rows.push({row,b});
   });
@@ -197,7 +200,7 @@ function paneMenuButton(p,s){
 const HOLD_MS = 500;
 function paneCloseButton(p,s,more){
   const x=el("button","iconbtn","✕"); x.type="button";
-  x.dataset.act="pane-close"; x.title="Hold for more"; x.setAttribute("aria-label","Close pane. Hold for more");
+  x.dataset.act="pane-close"; x.hidden=!!SOLO;x.title="Hold for more"; x.setAttribute("aria-label","Close pane. Hold for more");
   let timer=0, held=false;
   const stop=()=>{ clearTimeout(timer); timer=0; };
   x.addEventListener("pointerdown",ev=>{

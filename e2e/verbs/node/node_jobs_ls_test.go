@@ -17,7 +17,7 @@ type jobStatus struct {
 	NextRun    string `json:"next_run"`
 }
 
-// TestNodeJobsLsOK: a fresh node lists its sweep, trash, sync, outbox, usage, reap, replies, watch and watchdog jobs, each with its interval and a next run.
+// TestNodeJobsLsOK: a fresh node lists its sweep, trash, sync, outbox, usage, reap, replies, watch, watchdog and cron jobs, each with its interval and a next run.
 func TestNodeJobsLsOK(t *testing.T) {
 	t.Parallel()
 	n := fx.Load(t).StartNode(t, "op1", fx.NoJoin())
@@ -25,7 +25,7 @@ func TestNodeJobsLsOK(t *testing.T) {
 		Jobs []jobStatus `json:"jobs"`
 	}
 	n.MustOpJSON(t, &d, "node", "jobs", "ls", "--json")
-	for name, every := range map[string]string{"sweep": "24h0m0s", "trash": "24h0m0s", "sync": "10m0s", "outbox": "30s", "usage": "5m0s", "reap": "2m0s", "replies": "2m0s", "watch": "1s", "watchdog": "10s"} {
+	for name, every := range map[string]string{"sweep": "24h0m0s", "trash": "24h0m0s", "sync": "10m0s", "outbox": "30s", "usage": "5m0s", "reap": "2m0s", "replies": "2m0s", "watch": "1s", "watchdog": "10s", "cron": "10s"} {
 		found := false
 		for _, j := range d.Jobs {
 			if j.Name != name {

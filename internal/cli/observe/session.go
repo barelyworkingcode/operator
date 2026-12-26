@@ -69,9 +69,10 @@ type psSecretsGap struct {
 }
 
 // secretsGap names the secrets bound to host in this machine's hosts.json that held lacks. It is
-// nil when held is nil (an older node), the host has no binding, or nothing is missing.
+// nil when held is nil (an older node), the host has no binding, or nothing is missing. It is nil for
+// local too: that node reads local's bindings from its own store at each start and resume.
 func secretsGap(deps base.Deps, host string, held []string) *psSecretsGap {
-	if held == nil || deps.StateDir == "" {
+	if held == nil || deps.StateDir == "" || host == hosts.Local {
 		return nil
 	}
 	f, err := hosts.Load(deps.StateDir)
@@ -494,6 +495,7 @@ func PeekVerb(deps base.Deps) base.Verb {
 			if err != nil {
 				return base.Result{}, err
 			}
+			t = sessions.AnsweredTarget(t, res.Name)
 			text := ""
 			if len(res.Lines) > 0 {
 				text = strings.Join(res.Lines, "\n") + "\n"
@@ -558,6 +560,7 @@ func follow(deps base.Deps) func(base.Call) (base.Result, error) {
 		if err != nil {
 			return base.Result{}, sessions.StreamError(err, t)
 		}
+		t = sessions.AnsweredTarget(t, res.Name)
 		if all == nil {
 			all = []string{}
 		}

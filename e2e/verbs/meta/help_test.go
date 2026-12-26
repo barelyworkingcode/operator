@@ -112,9 +112,10 @@ func TestHelpOK(t *testing.T) {
 
 	t.Run("worker", func(t *testing.T) {
 		w := n.Session(t)
-		assertExactSet(t, "worker help --json", helpNames(t, "worker help --json", n.MustAsWorker(t, w, "help", "--json")), "send", "ps", "rename", "ask", "note", "waiting", "whoami", "help", "owner", "topic", "version")
+		assertExactSet(t, "worker help --json", helpNames(t, "worker help --json", n.MustAsWorker(t, w, "help", "--json")), "send", "ps", "rename", "ask", "note", "waiting", "whoami", "help", "owner", "topic", "mcp", "service", "version")
 		assertExactSet(t, "worker help owner --json", helpNames(t, "worker help owner --json", n.MustAsWorker(t, w, "help", "owner", "--json")), "login", "status")
 		assertExactSet(t, "worker help topic --json", helpNames(t, "worker help topic --json", n.MustAsWorker(t, w, "help", "topic", "--json")), "members")
+		assertExactSet(t, "worker help service --json", helpNames(t, "worker help service --json", n.MustAsWorker(t, w, "help", "service", "--json")), "ls", "test")
 	})
 
 	t.Run("lead", func(t *testing.T) {

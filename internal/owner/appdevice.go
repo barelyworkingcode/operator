@@ -168,9 +168,12 @@ func (m *Store) RemoveAppDevice(id string) error {
 		return err
 	}
 	kept := f.Devices[:0]
+	nodeID := ""
 	for _, d := range f.Devices {
 		if d.ID != id {
 			kept = append(kept, d)
+		} else {
+			nodeID = d.NodeID
 		}
 	}
 	if len(kept) == len(f.Devices) {
@@ -178,6 +181,9 @@ func (m *Store) RemoveAppDevice(id string) error {
 	}
 	f.Devices = kept
 	if err := atomicfile.WriteJSON(m.appDevicesPath(), f, 0o600); err != nil {
+		return err
+	}
+	if err := m.dropAppPush(func(r AppPush) bool { return r.NodeID == nodeID }); err != nil {
 		return err
 	}
 	m.logAppDevice("app device removed: " + id)

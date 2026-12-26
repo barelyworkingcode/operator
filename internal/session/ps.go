@@ -58,10 +58,18 @@ type PsRow struct {
 
 	ColdDueAt *time.Time `json:"cold_due_at,omitempty"` // a cold-restart chief with a known due time only
 
-	Waiting *WaitingBrief `json:"waiting,omitempty"` // a declared wait that still stands
+	Waiting *WaitingBrief `json:"waiting,omitempty"` // a declared wait no later turn or clear has ended; it stays once overdue
+	Run     *RunBrief     `json:"run,omitempty"`     // work under the session outside its turn, running or ended
 
 	Viewers       int        `json:"viewers"`
 	ViewersLeftAt *time.Time `json:"viewers_left_at,omitempty"` // attached with no viewer only
+}
+
+// RunBrief is a process that runs, or ran, under an idle agent session or a terminal session.
+type RunBrief struct {
+	Command string     `json:"command"` // redacted; "" when it could not be read
+	Since   time.Time  `json:"since"`
+	EndedAt *time.Time `json:"ended_at,omitempty"`
 }
 
 // LaunchBrief is the session's launch line for --launch: the harness command with the appended
@@ -149,7 +157,8 @@ func (m *Manager) ps(_ context.Context, req serve.Request) (any, error) {
 				row.Cancel = &CancelBrief{At: *st.CancelAt}
 			}
 		}
-		row.Waiting = waitingOf(meta, st, time.Now())
+		row.Waiting = waitingOf(meta, st)
+		row.Run = m.runOf(rec, st)
 		if !isTerminalSession(rec) {
 			row.LastMessageAt = st.LastMessageAt
 			row.Effort = effortOf(st, meta)
@@ -221,7 +230,7 @@ func (m *Manager) terminalOf(name string) (int, string) {
 	if tp == nil {
 		return 0, ""
 	}
-	return tp.Viewers().Count(), cut(lastLine(screenLines(tp.Viewers().Tail())), lastLineRunes)
+	return tp.Viewers().Count(), cut(plainLinks(lastLine(screenLines(tp.Viewers().Tail()))), lastLineRunes)
 }
 
 // effortOf is the effort a row shows: what the harness reported, else what the launch arguments

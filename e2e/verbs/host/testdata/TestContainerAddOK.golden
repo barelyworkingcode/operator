@@ -1,3 +1,3 @@
-docker volume create --label com.barelyworkingcode.op=1 --label com.barelyworkingcode.op.node-id=<hex> -- <host>-work
-docker volume create --label com.barelyworkingcode.op=1 --label com.barelyworkingcode.op.node-id=<hex> -- <host>-node
-docker create --name <host> --init --pull never --label com.barelyworkingcode.op.node-id=<hex> --env OP_HOST_KEY_SHA256=<hex> --mount type=volume,source=<host>-work,target=/work --mount type=volume,source=<host>-node,target=/home/dev/.op/node/tailnet op-<tmpl>:<hex>
+docker volume create --label com.barelyworkingcode.op.node-id=<hex> --label com.barelyworkingcode.op=1 -- <host>-work
+docker volume create --label com.barelyworkingcode.op.node-id=<hex> --label com.barelyworkingcode.op=1 -- <host>-node
+docker create --name <host> --pull never --init --user dev --workdir /work --entrypoint  --env OP_CONTAINER=1 --env OP_HOST_KEY_SHA256=<hex> --cpus 4 --memory 2g --mount type=volume,source=<host>-work,target=/work --mount type=volume,source=<host>-node,target=/home/dev/.op/node/tailnet --label com.barelyworkingcode.op.node-id=<hex> --label com.barelyworkingcode.op.template=<image> --label com.barelyworkingcode.op.driver=docker -- <image> /usr/local/bin/op node up --foreground

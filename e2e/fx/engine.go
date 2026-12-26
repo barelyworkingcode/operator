@@ -35,7 +35,7 @@ func (c EngineCall) mutating() bool {
 }
 
 // EngineCalls returns, in call order, the mutating engine calls an op process made
-// (By has prefix "op") whose args contain any of names as a substring.
+// (By has prefix "op", or is bash, the shell of a driver script) whose args contain any of names as a substring.
 func EngineCalls(t testing.TB, names ...string) []EngineCall {
 	t.Helper()
 	f, err := os.Open(filepath.Join(Root(), "engine", "calls.jsonl"))
@@ -51,7 +51,7 @@ func EngineCalls(t testing.TB, names ...string) []EngineCall {
 		if err := json.Unmarshal(sc.Bytes(), &c); err != nil {
 			t.Fatalf("engine calls: %v: %s", err, sc.Text())
 		}
-		if !strings.HasPrefix(c.By, "op") || !c.mutating() {
+		if !(strings.HasPrefix(c.By, "op") || c.By == "bash") || !c.mutating() {
 			continue
 		}
 		if slices.ContainsFunc(c.Args, func(a string) bool {

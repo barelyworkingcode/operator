@@ -13,13 +13,18 @@ import (
 	"barelyworkingcode/operator/e2e/page"
 )
 
-// openPickerOn opens the page at the view and the new session form of the node, listed by name in By node.
+// openPickerOn opens the page at the view and the new session form of the node: on the phone through + New and the node button,
+// on the tablet through the + on the node's row in By node.
 func openPickerOn(t *testing.T, v *page.View, node string) (*page.Tab, string) {
 	t.Helper()
 	tab := v.Open(t)
 	tab.Tap(t, `.treesw [data-mode="node"]`)
 	tab.WaitSel(t, `.nodes .nrow`)
-	tab.Tap(t, `.nodes .nrow .newsess[aria-label="New session on `+node+`"]`)
+	if v.Touch {
+		pickNode(t, tab, node)
+	} else {
+		tab.Tap(t, `.nodes .nrow .newsess[aria-label="New session on `+node+`"]`)
+	}
 	form := `form.pick[data-node="` + node + `"]`
 	tab.WaitSel(t, form+`[data-state="ready"]`)
 	return tab, form
@@ -85,4 +90,15 @@ func TestNewProject(t *testing.T) {
 			t.Fatalf("card of %s shows workers badge %q, want vm", name, badge)
 		}
 	})
+}
+
+// pickNode waits for the node's row to take new sessions, opens the new session form with + New and, for a node other than local,
+// taps that node's button in it.
+func pickNode(t *testing.T, tab *page.Tab, node string) {
+	t.Helper()
+	tab.WaitSel(t, `.nodes .nrow .newsess[aria-label="New session on `+node+`"]:enabled`)
+	tab.Tap(t, `[data-act="new-session"]`)
+	if node != "local" {
+		tab.Tap(t, `form.pick button.pnode[data-node="`+node+`"]`)
+	}
 }

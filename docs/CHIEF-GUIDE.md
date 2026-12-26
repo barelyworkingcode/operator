@@ -10,7 +10,7 @@ A chief of staff is one session per node started with `--role chief` (`op chief 
 
 - **Injected instructions.** `op` appends its built-in chief skill at launch (override it node-wide with `~/.op/chief.md`).
 - **Notices and active goals.** The node wakes the chief on worker idle, `finished` (after a local worker sends `DONE` or `PARKED` and idles), pending questions, and active-goal reminders (`op goal`).
-- **Stable addressing and continuity.** The `chief` address follows the live chief across stops, resumes, and replacements. After a node upgrade or restart, `op` resumes only the chiefs it ended (`local/chief` and open topic leads, not ones you stopped); it also auto-resumes `local/chief` after unexpected exits while goals are active, and runs automatic `/clear` cold restarts for the idle Claude root chief in the recorded folder.
+- **Stable addressing and continuity.** The `chief` address follows the live chief across stops, resumes, and replacements. After a node upgrade or restart, `op` resumes only the chiefs it ended (`local/chief` and open topic leads, not ones you stopped); it also auto-resumes `local/chief` after unexpected exits while goals are active, and runs automatic `/clear` cold restarts for the idle Claude or `agy` root chief in the recorded folder.
 
 See [CHIEF.md](CHIEF.md) for the exact rules, exit codes, and verbs.
 

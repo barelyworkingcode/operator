@@ -312,11 +312,6 @@ func codexThread(id json.RawMessage, method string, raw json.RawMessage) {
 	result["reasoningEffort"] = effort
 	result["thread"].(map[string]any)["reasoningEffort"] = effort
 	reply(id, result)
-	for _, typed := range takeTyped(thread) {
-		note("item/completed", map[string]any{"threadId": thread, "turnId": "typed", "item": map[string]any{
-			"type": "userMessage", "id": "typed", "content": []any{map[string]any{"type": "text", "text": typed}},
-		}})
-	}
 	note("mcpServer/startupStatus/updated", map[string]any{"name": "standin", "status": "ready"})
 	note("thread/status/changed", map[string]any{"threadId": thread, "status": map[string]any{"type": "idle"}})
 }
@@ -613,8 +608,8 @@ func codexTerminalID(args []string) (string, error) {
 }
 
 // writeRollout leaves the file the real codex flushes at a thread's first turn: a session_meta line
-// under CODEX_HOME/sessions/YYYY/MM/DD. An existing rollout of the thread is kept.
-func writeRollout(id string) {
+// under CODEX_HOME/sessions/YYYY/MM/DD. An existing rollout of the thread is kept. It returns the rollout's path.
+func writeRollout(id string) string {
 	home := os.Getenv(codexHomeEnv)
 	if home == "" {
 		h, _ := os.UserHomeDir()
@@ -623,13 +618,27 @@ func writeRollout(id string) {
 	now := time.Now().UTC()
 	dir := filepath.Join(home, "sessions", now.Format("2006"), now.Format("01"), now.Format("02"))
 	if m, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*-"+id+".jsonl")); len(m) > 0 {
-		return
+		return m[0]
 	}
 	cwd, _ := os.Getwd()
 	meta, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{
 		"id": id, "cwd": cwd, "timestamp": now.Format(time.RFC3339Nano)}})
 	if os.MkdirAll(dir, 0o700) != nil {
-		return
+		return ""
 	}
-	_ = os.WriteFile(filepath.Join(dir, "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+id+".jsonl"), append(meta, '\n'), 0o600)
+	path := filepath.Join(dir, "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+id+".jsonl")
+	_ = os.WriteFile(path, append(meta, '\n'), 0o600)
+	return path
+}
+
+// codexTyped logs each line of standin-typed in the working folder to the thread's rollout as a turn typed in
+// the terminal: a user_message and the agent_message "typed: <line>".
+func codexTyped(id string) {
+	path := writeRollout(id)
+	for _, l := range readLines("standin-typed") {
+		for _, m := range [][2]string{{"user_message", l}, {"agent_message", "typed: " + l}} {
+			b, _ := json.Marshal(map[string]any{"type": "event_msg", "payload": map[string]any{"type": m[0], "message": m[1]}})
+			appendLine(path, string(b))
+		}
+	}
 }

@@ -96,6 +96,7 @@ func (m *Manager) note(_ context.Context, req serve.Request) (any, error) {
 	if err := rec.Update(Event{Kind: EventNote, Note: note, Trace: req.Trace}, func(s *Status) { s.Note = note }); err != nil {
 		return nil, failed(err)
 	}
+	m.logLeadNote(rec, note)
 	return NoteResult{Name: rec.Name(), Note: note}, nil
 }
 
@@ -203,6 +204,11 @@ func (m *Manager) ask(ctx context.Context, req serve.Request) (any, error) {
 		return nil, failed(err)
 	}
 	m.log(rec.Name(), "session.ask", "info", fmt.Sprintf("session %s asked %s", rec.Name(), q.ID), req.Trace, nil)
+	if meta := rec.Meta(); meta.LeadOf != "" {
+		m.bumpTopic(meta.LeadOf, rec.Name())
+	} else if meta.Topic != "" {
+		m.bumpTopic(meta.Topic, rec.Name())
+	}
 	res := AskResult{
 		Name: rec.Name(), QuestionID: q.ID, AskedAt: q.AskedAt,
 		State: rec.Status().State, PendingQuestions: len(rec.Pending()),
@@ -226,7 +232,7 @@ func (m *Manager) ask(ctx context.Context, req serve.Request) (any, error) {
 			return nil, err
 		}
 	}
-	sent, err := m.deliverMsg(ctx, target, targetRun, text, nil, req, "", topicID, false)
+	sent, err := m.deliverMsg(ctx, target, targetRun, text, nil, req, "", topicID, false, false)
 	if err != nil {
 		return nil, err
 	}

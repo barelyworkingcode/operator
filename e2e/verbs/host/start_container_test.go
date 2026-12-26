@@ -9,7 +9,10 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +20,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"barelyworkingcode/operator/e2e/fx"
 )
@@ -27,10 +32,6 @@ var (
 	testStartOKGolden string
 	//go:embed testdata/TestWorkerStartDoorsContainer.golden
 	testWorkerStartDoorsContainerGolden string
-	//go:embed testdata/TestWorkerStartProjectTemplate.golden
-	testWorkerStartProjectTemplateGolden string
-	//go:embed testdata/TestWorkerStartNodeTemplate.golden
-	testWorkerStartNodeTemplateGolden string
 	//go:embed testdata/TestPeerContainerProjectStart.golden
 	testPeerContainerProjectStartGolden string
 	//go:embed testdata/TestPeerContainerProjectStartDedupesDeliveredSecret.golden
@@ -39,49 +40,14 @@ var (
 
 // containerWorkerNode keeps the seeded resource limits and replaces the image's tool recipe
 // with a stand-in Claude that needs the network to install Git.
-func containerWorkerNode(t *testing.T, f *fx.Fixture, mode string) *fx.Node {
+func containerWorkerNode(t *testing.T, f *fx.Fixture, mode string, opts ...fx.NodeOpt) *fx.Node {
 	t.Helper()
-	n := f.StartNode(t, "op4", fx.NoJoin())
+	n := f.StartNode(t, "op4", append([]fx.NodeOpt{fx.NoJoin()}, opts...)...)
 	if mode == "" || mode == "container" {
 		n.MustOp(t, "node", "set", "local", "--isolation", "container")
 	}
-	standInWorkerTemplate(t, n)
 	return n
 }
-
-// standInWorkerTemplate seeds the worker template of n and swaps in the stand-in tool recipe.
-func standInWorkerTemplate(t *testing.T, n *fx.Node) { standInWorkerTemplateWith(t, n, workerClaude) }
-
-// standInWorkerTemplateWith is standInWorkerTemplate with another stand-in recipe, a shell command that installs claude.
-func standInWorkerTemplateWith(t *testing.T, n *fx.Node, check string) {
-	t.Helper()
-	n.MustOp(t, "template", "show", "worker", "--json")
-	b, err := os.ReadFile(filepath.Join(n.Home, ".op", "templates", "worker.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(b, &doc); err != nil {
-		t.Fatal(err)
-	}
-	// The image has no claude and the build has no source for one, and the clone needs git: an apt recipe whose
-	// check writes a stand-in that reads its input and ends with it, so the tool probe finds the tool.
-	doc["software"] = []string{"claude"}
-	doc["aliases"] = map[string]any{"claude": map[string]any{
-		"kind": "apt", "packages": []string{"git"},
-		"check": check,
-	}}
-	b, _ = json.Marshal(doc)
-	if err := os.WriteFile(filepath.Join(n.Home, ".op", "templates", "worker.json"), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// workerClaude writes a stand-in claude that records the SHA-256 of each env variable it holds ("unset" when it holds
-// none) in /tmp/digest-<VAR>, then reads its input and ends with it. The build probe runs it once and clears the files. A test reads the file to see what the worker holds.
-const workerClaude = `printf '#!/bin/sh\nfor v in CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN TS_DEV_KEY TS_DEV_CLIENT_ID CFG_PROBE; do\n` +
-	`if [ -n "$(printenv $v)" ]; then printf %%s "$(printenv $v)" | sha256sum | head -c 64; else echo unset; fi > /tmp/digest-$v.tmp\n` +
-	`mv /tmp/digest-$v.tmp /tmp/digest-$v\ndone\nexec cat\n' > /usr/local/bin/claude && chmod 755 /usr/local/bin/claude && claude </dev/null && rm -f /tmp/digest-*`
 
 // workerKey is the project key of a folder no project is registered for: base name, then 6 hex of the folder's sha256.
 func workerKey(dir string) string {
@@ -100,13 +66,9 @@ func TestStartOK(t *testing.T) {
 	key := workerKey(dir)
 	n.MustOp(t, "project", "create", key, "--scope", "local", "--dir", dir, "--tool", "claude")
 	workerCleanup(t, n, key)
-	image := workerImage(t, n, "worker")
-	if a := n.Op(t, "start", "local", "claude", "--dir", dir, "--name", "a"); !strings.Contains(a.Stderr, "building image op-worker:") {
-		t.Fatalf("first start built no image: %s", a.Stderr)
-	}
-	if err := exec.Command("docker", "image", "inspect", image).Run(); err != nil {
-		t.Fatalf("the start left no image %s: %v", image, err)
-	}
+	// The driver builds nothing: workers run the one image the node was given.
+	const image = "op-worker:optest-driver"
+	n.Op(t, "start", "local", "claude", "--dir", dir, "--name", "a")
 	hostDir, _ := fx.GitRepo(t, true)
 	hostProj := fx.Name(t, "spjh")
 	n.MustOp(t, "project", "create", hostProj, "--scope", "local", "--dir", hostDir, "--tool", "claude")
@@ -115,11 +77,11 @@ func TestStartOK(t *testing.T) {
 	n.Op(t, "start", "local", "claude", "--dir", hostDir, "--project", hostProj, "--name", "h")
 	topicID := n.NewTopic(t, fx.Name(t, "tcr"))
 	n.Op(t, "start", "local", "claude", "--dir", dir, "--name", "t", "--topic", topicID)
-	if out, err := exec.Command("docker", "create", "--name", key+"-1", "--label", "com.barelyworkingcode.op.project="+key, "--label", "com.barelyworkingcode.op.topic="+topicID, image, "/usr/local/bin/op", "node", "up", "--foreground").CombinedOutput(); err != nil {
+	if out, err := exec.Command("docker", "create", "--name", key+"-1", "--label", "com.barelyworkingcode.op.driver=docker", "--label", "com.barelyworkingcode.op.node-id=seed", "--label", "com.barelyworkingcode.op.project="+key, "--label", "com.barelyworkingcode.op.topic="+topicID, image, "/usr/local/bin/op", "node", "up", "--foreground").CombinedOutput(); err != nil {
 		t.Fatalf("seed stopped topic container: %v: %s", err, out)
 	}
 	row := func(project, topic string) map[string]any {
-		return map[string]any{"name": project + "-1", "kind": "container", "container": map[string]any{"template": "worker", "image": image, "lifetime": "persistent", "worker": true, "project": project, "topic": topic, "runtime": "docker"}}
+		return map[string]any{"name": project + "-1", "kind": "container", "container": map[string]any{"template": "worker", "image": image, "lifetime": "persistent", "worker": true, "project": project, "topic": topic, "runtime": "driver:docker"}}
 	}
 	// writeRegistry keeps the node's own row, which holds its isolation record and tools.
 	var localRow json.RawMessage
@@ -149,6 +111,7 @@ func TestStartOK(t *testing.T) {
 	writeRegistry(hostRow)
 	shim := fx.PipeShim(t, "",
 		fx.PipeMethod("probe", `{"tools":[{"name":"claude","present":true,"path":"/usr/local/bin/claude"}]}`),
+		fx.PipeMethod("ps", `{"sessions":[{"name":"w1","state":"idle"}]}`),
 		fx.PipeCase(`*'"method":"start"'*) printf '{"id":"%s","type":"response","result":{"name":"t2","session_id":"s-t2","state":"idle","dir":"/work"}}\n' "$id"; break;;`),
 	)
 	startTopic := func() fx.Result {
@@ -183,7 +146,7 @@ func TestStartOK(t *testing.T) {
 	if !strings.Contains(refusal.Stdout, `"type":"error"`) || top.Exit != 0 || (len(stats.Slots) != 0 && string(stats.Slots) != "null") {
 		t.Errorf("malformed registry: want the start refused for the unreadable registry and top without slots; got start %q, top exit %d, slots %q", refusal.Stdout, top.Exit, stats.Slots)
 	}
-	for _, args := range [][]string{{"create", "--name", hostProj + "-1", image}, {"start", hostProj + "-1"}, {"stop", key + "-1"}} {
+	for _, args := range [][]string{{"create", "--name", hostProj + "-1", "--label", "com.barelyworkingcode.op.driver=docker", "--label", "com.barelyworkingcode.op.node-id=seed", "--label", "com.barelyworkingcode.op.project=" + hostProj, image}, {"start", hostProj + "-1"}, {"stop", key + "-1"}} {
 		if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
 			t.Fatalf("prepare worker containers with docker %s: %v: %s", args[0], err, out)
 		}
@@ -191,7 +154,7 @@ func TestStartOK(t *testing.T) {
 	if r := startTopic(); r.Exit != 5 {
 		t.Errorf("stopped topic restart at capacity: exit %d, want 5: %s", r.Exit, r.Stderr)
 	}
-	fx.Golden(t, testStartOKGolden, fx.EngineCalls(t, n.Home, key, hostProj),
+	fx.Golden(t, testStartOKGolden, withoutEnvBuilds(t, fx.EngineCalls(t, n.Home, key, hostProj), 2),
 		map[string]string{n.Home: "<node>", n.Name: "<nodename>", key: "<key>", hostProj: "<hostproj>", dir: "<dir>", hostDir: "<hostdir>", topicID: "<topic>", tzArg(): ""})
 	var reg struct {
 		Hosts []map[string]any `json:"hosts"`
@@ -206,61 +169,6 @@ func TestStartOK(t *testing.T) {
 	_ = os.WriteFile(hp, b, 0o600)
 	if r := n.Op(t, "start", "local", "claude", "--dir", dir, "--name", "norec"); r.Exit != 5 || !strings.Contains(r.Stderr, "no isolation record") {
 		t.Fatalf("start with no isolation record: exit %d, want 5: %s%s", r.Exit, r.Stdout, r.Stderr)
-	}
-}
-
-// workerImage removes the image of the node's template tpl, so the next start builds it, and returns its name. The name
-// is not run-prefixed, so another test's image would hide a missing build.
-func workerImage(t *testing.T, n *fx.Node, tpl string) string {
-	t.Helper()
-	var d struct {
-		Revision string `json:"revision"`
-	}
-	n.MustOpJSON(t, &d, "template", "show", tpl, "--json")
-	if d.Revision == "" {
-		t.Fatalf("template show %s has no revision", tpl)
-	}
-	image := "op-" + tpl + ":" + d.Revision
-	exec.Command("docker", "rmi", "-f", image).Run()
-	return image
-}
-
-// TestStartWarnsStaleWorkerTemplate: a worker template seeded by an earlier release lacks built-in software.
-// evidence: a container worker started with no gh after a node upgrade and nothing said why.
-func TestStartWarnsStaleWorkerTemplate(t *testing.T) {
-	// Not parallel: modifies the shared node's hosts.json.
-	f := fx.Load(t)
-	n := containerWorkerNode(t, f, "container")
-	dir, _ := fx.GitRepo(t, true)
-	key := workerKey(dir)
-	workerCleanup(t, n, key)
-	n.MustOp(t, "project", "create", key, "--scope", "local", "--dir", dir, "--tool", "claude")
-	software := func() string {
-		var doc struct {
-			Software []struct {
-				Name string `json:"name"`
-			} `json:"software"`
-		}
-		n.MustOpJSON(t, &doc, "template", "show", "worker", "--json")
-		var names []string
-		for _, s := range doc.Software {
-			names = append(names, s.Name)
-		}
-		return strings.Join(names, ",")
-	}
-	before := software()
-	if before != "claude" {
-		t.Fatalf("worker template software %q before the start, want claude only", before)
-	}
-	// The start stops at the dial of the worker's node on the fake engine: its exit is not asserted.
-	r := n.Op(t, "start", "local", "claude", "--dir", dir, "--name", "a")
-	if !strings.Contains(r.Stderr, "worker template lacks built-in software: ") ||
-		!strings.Contains(r.Stderr, "gh; run: op template add worker ") ||
-		!strings.Contains(r.Stderr, ", then op template build worker") {
-		t.Fatalf("start of a worker template with no gh printed no stale-template line on stderr: %s", r.Stderr)
-	}
-	if after := software(); after != before {
-		t.Fatalf("start changed the worker template software from %q to %q", before, after)
 	}
 }
 
@@ -279,17 +187,188 @@ func TestWorkerStartDoorsContainer(t *testing.T) {
 	n.AddSecret(t, secName, token)
 	n.MustOp(t, "project", "create", key, "--scope", "local", "--dir", dir, "--tool", "claude", "--secret", secName+"=env:GH_TOKEN")
 	workerCleanup(t, n, key)
-	image := workerImage(t, n, "worker")
 	r := n.Op(t, "project", "launch", key, "--name", fx.Name(t, "wd"))
-	if err := exec.Command("docker", "image", "inspect", image).Run(); err != nil {
-		t.Fatalf("the launch left no image %s: %v", image, err)
-	}
 	calls, err := os.ReadFile(filepath.Join(fx.Root(), "engine", "calls.jsonl"))
 	if err != nil || strings.Contains(string(calls)+r.Stdout+r.Stderr, token) {
 		t.Fatalf("a secret value appeared in an engine call or op output (or the call log is unreadable: %v)", err)
 	}
-	fx.Golden(t, testWorkerStartDoorsContainerGolden, fx.EngineCalls(t, n.Home, key),
+	fx.Golden(t, testWorkerStartDoorsContainerGolden, withoutEnvBuilds(t, fx.EngineCalls(t, n.Home, key), 1),
 		map[string]string{n.Home: "<node>", key: "<key>", dir: "<dir>", tzArg(): ""})
+	if r := n.Op(t, "start", "local", "claude", "--dir", t.TempDir(), "--name", "a"); !strings.Contains(r.Stderr, "op project create") {
+		t.Fatalf("start in an unmatched folder: stderr %q, want a note that names op project create", r.Stderr)
+	}
+	var d struct{ Workers string }
+	if tr := n.MustOpJSON(t, &d, "node", "top", "--json"); d.Workers != "container" {
+		t.Fatalf("node top: workers %q, want container: %s", d.Workers, tr.Stdout)
+	}
+}
+
+// A mounted project's worker gets the project's real folder at /work, and a folder that has become a symlink is refused.
+// The start stops at the dial of the worker's node on the fake engine.
+// evidence: the owner's local projects, some of them plain folders with no git, are to run in container workers on their real files.
+func TestStartMountedProject(t *testing.T) {
+	// Not parallel: modifies the shared node's hosts.json.
+	n := containerWorkerNode(t, fx.Load(t), "")
+	dir, moved, proj := t.TempDir(), filepath.Join(t.TempDir(), "moved"), fx.Name(t, "smp")
+	n.MustOp(t, "project", "create", proj, "--scope", "local", "--dir", dir, "--tool", "claude")
+	workerCleanup(t, n, proj)
+	n.MustOp(t, "project", "set", proj, "--mount")
+	creates := func() []fx.EngineCall {
+		return slices.DeleteFunc(fx.EngineCalls(t, proj), func(c fx.EngineCall) bool { return c.Args[0] != "create" })
+	}
+	r := n.Op(t, "start", "local", "claude", "--project", proj)
+	got := creates()
+	if len(got) != 1 || strings.Count(strings.Join(got[0].Args, " "), "--mount ") != 1 || !slices.Contains(got[0].Args, "type=bind,source="+dir+",target=/work") {
+		t.Fatalf("start: want one create whose only mount is %s at /work, got %q: exit %d: %s", dir, got, r.Exit, r.Stderr)
+	}
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, dir); err != nil {
+		t.Fatal(err)
+	}
+	r = n.Op(t, "start", "local", "claude", "--project", proj)
+	if r.Exit != 2 || !strings.Contains(r.Stderr, moved) || len(creates()) != 1 {
+		t.Fatalf("start with the folder a symlink: exit %d, creates %d, want exit 2 naming %s and no new create: %s", r.Exit, len(creates()), moved, r.Stderr)
+	}
+
+	// A kept worker that still mounts the folder can write its .git/config, so after --no-mount the start asks for a
+	// refresh before it runs any git there. The fake engine keeps no worker, so the test writes its row.
+	if err := errors.Join(os.Remove(dir), os.Rename(moved, dir)); err != nil {
+		t.Fatal(err)
+	}
+	n.MustOp(t, "project", "set", proj, "--no-mount")
+	var reg struct {
+		Hosts []any `json:"hosts"`
+	}
+	hp, shim := filepath.Join(n.Home, ".op", "hosts.json"), t.TempDir()
+	b, err := os.ReadFile(hp)
+	if err != nil || json.Unmarshal(b, &reg) != nil {
+		t.Fatalf("read hosts.json: %v: %s", err, b)
+	}
+	b, _ = json.Marshal(map[string]any{"hosts": append(reg.Hosts, map[string]any{"name": proj + "-1", "kind": "container", "container": map[string]any{
+		"template": "worker", "image": "op-worker:optest-driver", "lifetime": "persistent", "worker": true, "project": proj, "runtime": "driver:docker",
+		"mounts": []any{map[string]any{"source": dir, "target": "/work", "mode": "rw"}}}})})
+	git := "#!/bin/sh\necho \"$@\" >> " + shim + "/calls\nexit 1\n"
+	if err := errors.Join(os.WriteFile(hp, b, 0o600), os.WriteFile(filepath.Join(shim, "git"), []byte(git), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	r = n.OpEnv(t, []string{"PATH=" + shim + ":" + os.Getenv("PATH")}, "start", "local", "claude", "--project", proj)
+	if ran, _ := os.ReadFile(filepath.Join(shim, "calls")); r.Exit != 1 || !strings.Contains(r.Stderr, "--refresh") || len(ran) != 0 {
+		t.Fatalf("start after --no-mount on a kept mounted worker: exit %d, host git %q, want exit 1 with --refresh and no git: %s", r.Exit, ran, r.Stderr)
+	}
+}
+
+// TestStartReuseVerifiesDevice: op start reuses a worker container whose mesh.join reply names another registered device.
+// The maker records the id its own node lists for the worker, and a second start of the now running worker mints and sends no key.
+// evidence: op start wrote the device id that the container's own reply named, another device's, into the maker's hosts.json.
+func TestStartReuseVerifiesDevice(t *testing.T) {
+	fx.LoopOnly(t, "the test writes device ids into the loop registry")
+	f := fx.Load(t)
+	netDir := t.TempDir()
+	n := f.StartNode(t, "op4", fx.LoopNet(netDir))
+	n.MustOp(t, "node", "set", "local", "--isolation", "container")
+	dir, _ := fx.GitRepo(t, true)
+	proj := fx.Name(t, "srv")
+	n.MustOp(t, "project", "create", proj, "--scope", "local", "--dir", dir, "--tool", "claude")
+	workerCleanup(t, n, proj)
+	worker := proj + "-1"
+	state := filepath.Join(n.Home, ".op")
+	readJSON := func(path string, dst any) {
+		t.Helper()
+		if b, err := os.ReadFile(path); err != nil || json.Unmarshal(b, dst) != nil {
+			t.Fatalf("read %s: %v: %s", path, err, b)
+		}
+	}
+	writeJSON := func(path string, v any) {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err := errors.Join(err, os.WriteFile(path, b, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The worker's own node is live, so the maker lists it online. The victim is a second registered device.
+	w := f.StartNode(t, "opw", fx.NoJoin(), fx.ContainerNode(t))
+	w.MustOp(t, "node", "join", "--loop", netDir, "--name", worker, "--tag", "tag:op-worker")
+	dev := map[string]any{}
+	readJSON(filepath.Join(netDir, "op-"+worker+".json"), &dev)
+	for device, id := range map[string]string{"op-" + worker: "device-1", "op-victim": "device-victim"} {
+		dev["device"], dev["id"] = device, id
+		writeJSON(filepath.Join(netDir, device+".json"), dev)
+	}
+	fx.Eventually(t, 15*time.Second, func() bool {
+		r := n.Op(t, "node", "ls", "--json")
+		return r.Exit == 0 && strings.Contains(r.Stdout, `"`+worker+`"`)
+	})
+
+	var minted atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v2/oauth/token":
+			w.Write([]byte(`{"access_token":"standin-token"}`))
+		case "POST /api/v2/tailnet/-/keys":
+			minted.Add(1)
+			w.Write([]byte(`{"id":"standin-key","key":"tskey-auth-standin"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(api.Close)
+	mesh := map[string]any{}
+	readJSON(filepath.Join(state, "mesh.json"), &mesh)
+	mesh["api_url"] = api.URL
+	writeJSON(filepath.Join(state, "mesh.json"), mesh)
+	n.AddSecret(t, "tailscale-oauth", "tskey-client-standin-secret")
+
+	const image = "op-worker:optest-driver"
+	nodeID, err := os.ReadFile(filepath.Join(state, "authz", "node.id"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("docker", "create", "--name", worker, "--label", "com.barelyworkingcode.op.driver=docker", "--label", "com.barelyworkingcode.op.node-id="+strings.TrimSpace(string(nodeID)), "--label", "com.barelyworkingcode.op.project="+proj, image, "/usr/local/bin/op", "node", "up", "--foreground").CombinedOutput(); err != nil {
+		t.Fatalf("create the stopped worker container: %v: %s", err, out)
+	}
+	hosts := filepath.Join(state, "hosts.json")
+	var reg struct {
+		Hosts []map[string]any `json:"hosts"`
+	}
+	readJSON(hosts, &reg)
+	reg.Hosts = append(reg.Hosts, map[string]any{"name": worker, "kind": "container", "container": map[string]any{"template": "worker", "image": image, "lifetime": "persistent", "worker": true, "project": proj, "runtime": "driver:docker"}})
+	writeJSON(hosts, reg)
+
+	log := filepath.Join(t.TempDir(), "pipe.log")
+	shim := fx.PipeShim(t, "", fx.PipeLog(log),
+		fx.PipeMethod("probe", `{"tools":[{"name":"claude","present":true,"path":"/usr/local/bin/claude"}]}`),
+		fx.PipeMethod("mesh.join", `{"name":"`+worker+`","device":"op-`+worker+`","device_id":"device-victim"}`),
+		fx.PipeMethod("start", `{"name":"w","session_id":"s-w","state":"idle","dir":"/work"}`),
+	)
+	type row struct {
+		Name      string
+		Container struct {
+			DeviceID string `json:"device_id"`
+			PeerID   string `json:"peer_id"`
+		}
+	}
+	keyedJoin := regexp.MustCompile(`"method":"mesh\.join".*"key"`)
+	// The first start finds the container stopped and its row without ids; the second finds it running and recorded.
+	for _, start := range []string{"first", "second"} {
+		r := n.OpEnv(t, []string{"PATH=" + shim + ":" + os.Getenv("PATH")}, "start", "local", "claude", "--dir", dir, "--name", start)
+		var got struct{ Hosts []row }
+		readJSON(hosts, &got)
+		i := slices.IndexFunc(got.Hosts, func(h row) bool { return h.Name == worker })
+		if r.Exit != 0 || i < 0 || got.Hosts[i].Container.DeviceID != "device-1" || got.Hosts[i].Container.PeerID != "device-1" {
+			t.Fatalf("%s start: exit %d, rows %+v, want %s with device_id and peer_id device-1: %s", start, r.Exit, got.Hosts, worker, r.Stderr)
+		}
+		frames, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyed := len(keyedJoin.FindAll(frames, -1))
+		if minted.Load() != 1 || keyed != 1 {
+			t.Fatalf("after the %s start: %d keys minted, %d mesh.join frames with a key, want 1 and 1 from the first start", start, minted.Load(), keyed)
+		}
+	}
 }
 
 // oldPeerProxy registers a loopnet name in front of the real node peer and forwards every connection to it, except that it
@@ -392,42 +471,6 @@ func oldPeerProxy(t *testing.T, peer *fx.Node) string {
 	return name
 }
 
-// settingWorkerNode is containerWorkerNode with the given workers.json, and each of templates seeded as a copy of the stand-in worker template.
-func settingWorkerNode(t *testing.T, f *fx.Fixture, setting string, templates ...string) *fx.Node {
-	t.Helper()
-	n := containerWorkerNode(t, f, "container")
-	if err := os.WriteFile(filepath.Join(n.Home, ".op", "workers.json"), []byte(setting), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(filepath.Join(n.Home, ".op", "templates", "worker.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(b, &doc); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range templates {
-		doc["name"] = name
-		c, _ := json.Marshal(doc)
-		if err := os.WriteFile(filepath.Join(n.Home, ".op", "templates", name+".json"), c, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		// The image name is not run-prefixed: start with none, and leave none.
-		var tmpl struct {
-			Revision string `json:"revision"`
-		}
-		n.MustOpJSON(t, &tmpl, "template", "show", name, "--json")
-		if tmpl.Revision == "" {
-			t.Fatalf("template show %s has no revision", name)
-		}
-		image := "op-" + name + ":" + tmpl.Revision
-		exec.Command("docker", "rmi", "-f", image).Run()
-		t.Cleanup(func() { exec.Command("docker", "rmi", "-f", image).Run() })
-	}
-	return n
-}
-
 // workerCleanup removes the worker host and cache volume of a folder's key, and the project of that name when there is one.
 func workerCleanup(t *testing.T, n *fx.Node, key string) {
 	t.Helper()
@@ -437,89 +480,6 @@ func workerCleanup(t *testing.T, n *fx.Node, key string) {
 		n.Op(t, "project", "rm", key)
 		exec.Command("docker", "volume", "rm", "-f", "op-cache-"+key).Run()
 	})
-}
-
-// evidence: container worker ran from a template with no Go toolchain and could not git commit.
-func TestWorkerStartProjectTemplate(t *testing.T) {
-	// Not parallel: modifies the shared node's hosts.json.
-	f := fx.Load(t)
-	projTpl, nodeTpl := fx.Name(t, "wtp"), fx.Name(t, "wtn")
-	n := settingWorkerNode(t, f, `{"template":"`+nodeTpl+`"}`, projTpl, nodeTpl)
-	dir, _ := fx.GitRepo(t, true)
-	key := workerKey(dir)
-	createWithWorkerTemplate(t, n, key, dir, projTpl)
-	workerCleanup(t, n, key)
-	r := n.Op(t, "start", "local", "claude", "--dir", dir, "--name", "a")
-	if !strings.Contains(r.Stderr, "building image op-"+projTpl+":") || !strings.Contains(r.Stderr, "for template "+projTpl) {
-		t.Fatalf("first start of template %s printed no build line for it: %s", projTpl, r.Stderr)
-	}
-	fx.Golden(t, testWorkerStartProjectTemplateGolden, fx.EngineCalls(t, n.Home, key),
-		map[string]string{n.Home: "<node>", key: "<key>", dir: "<dir>", projTpl: "<projtpl>", nodeTpl: "<nodetpl>", tzArg(): ""})
-}
-
-// evidence: container worker ran from a template with no Go toolchain and could not git commit.
-func TestWorkerStartNodeTemplate(t *testing.T) {
-	// Not parallel: modifies the shared node's hosts.json.
-	f := fx.Load(t)
-	nodeTpl := fx.Name(t, "wtn")
-	n := settingWorkerNode(t, f, `{"template":"`+nodeTpl+`"}`, nodeTpl)
-	loose := t.TempDir()
-	workerCleanup(t, n, "default")
-	if loo := n.Op(t, "start", "local", "claude", "--dir", loose, "--name", "a"); !strings.Contains(loo.Stderr, "op project create") {
-		t.Fatalf("start in an unmatched folder: stderr %q, want a note that names op project create", loo.Stderr)
-	}
-	pinned, _ := fx.GitRepo(t, true)
-	pinnedKey := workerKey(pinned)
-	createWithWorkerTemplate(t, n, pinnedKey, pinned, "worker")
-	workerCleanup(t, n, pinnedKey)
-	workerImage(t, n, "worker")
-	n.Op(t, "start", "local", "claude", "--dir", pinned, "--name", "a")
-	other, _ := fx.GitRepo(t, true)
-	otherKey := workerKey(other)
-	createWithWorkerTemplate(t, n, otherKey, other, nodeTpl)
-	t.Cleanup(func() { n.Op(t, "project", "rm", otherKey) })
-	n.Op(t, "start", "local", "claude", "--project", pinnedKey, "--dir", other, "--name", "b")
-	fx.Golden(t, testWorkerStartNodeTemplateGolden, fx.EngineCalls(t, n.Home, "default-1", pinnedKey, otherKey),
-		map[string]string{n.Home: "<node>", pinnedKey: "<pinned>", otherKey: "<other>", pinned: "<pinneddir>", other: "<otherdir>", loose: "<loose>", nodeTpl: "<nodetpl>", tzArg(): ""})
-	var d struct{ Workers string }
-	r := n.MustOpJSON(t, &d, "node", "top", "--json")
-	if d.Workers != "container" {
-		t.Fatalf("node top: workers %q, want container: %s%s", d.Workers, r.Stdout, r.Stderr)
-	}
-}
-
-// createWithWorkerTemplate registers a project for dir and sets its worker template (project create has no such flag).
-func createWithWorkerTemplate(t *testing.T, n *fx.Node, key, dir, tpl string) {
-	t.Helper()
-	n.MustOp(t, "project", "create", key, "--scope", "local", "--dir", dir, "--tool", "claude")
-	n.MustOp(t, "project", "set", key, "--worker-template", tpl)
-}
-
-// settingWorkerTemplates seeds each of names on n as a copy of the stand-in worker template, and removes its image on cleanup.
-func settingWorkerTemplates(t *testing.T, n *fx.Node, names ...string) {
-	t.Helper()
-	standInWorkerTemplate(t, n)
-	b, err := os.ReadFile(filepath.Join(n.Home, ".op", "templates", "worker.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(b, &doc); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range names {
-		doc["name"] = name
-		c, _ := json.Marshal(doc)
-		if err := os.WriteFile(filepath.Join(n.Home, ".op", "templates", name+".json"), c, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		var tmpl struct {
-			Revision string `json:"revision"`
-		}
-		n.MustOpJSON(t, &tmpl, "template", "show", name, "--json")
-		image := "op-" + name + ":" + tmpl.Revision
-		t.Cleanup(func() { exec.Command("docker", "rmi", "-f", image).Run() })
-	}
 }
 
 // evidence: a workers=container project started on a peer from the page ran in the peer's own folder with
@@ -533,7 +493,6 @@ func TestPeerContainerProjectStart(t *testing.T) {
 	hostGHToken := fx.Name(t, "optest-host-gh")
 	net := fx.LoopNet(t.TempDir())
 	peer := f.StartNode(t, "op4", net, fx.Env("GH_TOKEN", hostGHToken))
-	standInWorkerTemplate(t, peer)
 	peer.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(peer.Home, "chief"))
 	hostSec, hostSecVal := fx.Name(t, "pcshs"), fx.Name(t, "optest-host-only")
 	peer.AddSecret(t, hostSec, hostSecVal)
@@ -546,7 +505,6 @@ func TestPeerContainerProjectStart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	workerImage(t, peer, "worker")
 	root := f.StartNode(t, "op4", net)
 	proj := fx.Name(t, "pcs")
 	secret, value := fx.Name(t, "pcss"), fx.Name(t, "optest-fake-pcs")
@@ -557,13 +515,7 @@ func TestPeerContainerProjectStart(t *testing.T) {
 	workerCleanup(t, peer, proj)
 	root.MustOp(t, "project", "set", proj, "--workers", "container")
 	launch := root.Op(t, "project", "launch", peer.Name+"/"+proj, "--name", fx.Name(t, "pcsw"))
-	tpl := fx.Name(t, "pcst")
-	settingWorkerTemplates(t, root, tpl)
-	root.MustOp(t, "project", "set", proj, "--worker-template", tpl)
 	start := root.Op(t, "start", peer.Name, "claude", "--project", proj, "--name", fx.Name(t, "pcsx"))
-	if r := peer.Op(t, "template", "show", tpl); r.Exit != 3 {
-		t.Fatalf("peer template show %s: exit %d, want 3: the start must not save it on the peer: %s%s", tpl, r.Exit, r.Stdout, r.Stderr)
-	}
 	if _, err := os.Stat(filepath.Join(peer.Home, "op", proj)); !os.IsNotExist(err) {
 		t.Fatalf("contained --git-url start created a host checkout on peer: %v", err)
 	}
@@ -576,8 +528,8 @@ func TestPeerContainerProjectStart(t *testing.T) {
 			t.Fatalf("forbidden marker %q appeared in engine calls or op output", forbidden)
 		}
 	}
-	fx.Golden(t, testPeerContainerProjectStartGolden, fx.EngineCalls(t, peer.Home, proj),
-		map[string]string{peer.Home: "<peer>", peer.Name: "<peername>", proj: "<proj>", tpl: "<tpl>", tzArg(): ""})
+	fx.Golden(t, testPeerContainerProjectStartGolden, withoutEnvBuilds(t, fx.EngineCalls(t, peer.Home, proj), 1),
+		map[string]string{peer.Home: "<peer>", peer.Name: "<peername>", proj: "<proj>", tzArg(): ""})
 	root.Op(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(root.Home, "chief"))
 	tid := root.NewTopic(t, fx.Name(t, "pcs2"))
 	peer2 := f.StartNode(t, "op4", net)
@@ -602,9 +554,7 @@ func TestPeerContainerProjectStartDedupesDeliveredSecret(t *testing.T) {
 	fx.LoopOnly(t, "the peers meet on loopnet")
 	net := fx.LoopNet(t.TempDir())
 	peer := f.StartNode(t, "op4", net)
-	standInWorkerTemplate(t, peer)
 	peer.MustOp(t, "chief", "set", "--tool", "claude", "--dir", filepath.Join(peer.Home, "chief"))
-	workerImage(t, peer, "worker")
 	root := f.StartNode(t, "op4", net)
 	proj := fx.Name(t, "pcd")
 	secret := fx.Name(t, "pcds")
@@ -632,6 +582,25 @@ func TestPeerContainerProjectStartDedupesDeliveredSecret(t *testing.T) {
 	if r := root.Op(t, "start", peer.Name, "claude", "--dir", t.TempDir(), "--project", proj, "--name", fx.Name(t, "pcdw")); strings.Contains(r.Stderr, "both bound") {
 		t.Fatalf("start %s --project %s refused a doubled binding: %s", peer.Name, proj, r.Stderr)
 	}
-	fx.Golden(t, testPeerContainerProjectStartDedupesDeliveredSecretGolden, fx.EngineCalls(t, peer.Home, proj),
+	fx.Golden(t, testPeerContainerProjectStartDedupesDeliveredSecretGolden, withoutEnvBuilds(t, fx.EngineCalls(t, peer.Home, proj), 1),
 		map[string]string{peer.Home: "<peer>", peer.Name: "<peername>", proj: "<proj>", tzArg(): ""})
+}
+
+// withoutEnvBuilds checks that the engine saw want `docker build` calls tagged op-env-<project>:<hash> (an unmatched or
+// env-less start builds the default env first, in a temp folder whose name varies) and returns the other calls.
+func withoutEnvBuilds(t *testing.T, calls []fx.EngineCall, want int) []fx.EngineCall {
+	t.Helper()
+	var rest []fx.EngineCall
+	builds := 0
+	for _, c := range calls {
+		if len(c.Args) > 0 && c.Args[0] == "build" && slices.ContainsFunc(c.Args, func(a string) bool { return strings.HasPrefix(a, "op-env-") }) {
+			builds++
+			continue
+		}
+		rest = append(rest, c)
+	}
+	if builds != want {
+		t.Errorf("engine saw %d op-env builds, want %d", builds, want)
+	}
+	return rest
 }

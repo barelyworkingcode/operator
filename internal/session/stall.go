@@ -19,10 +19,15 @@ const (
 	DefaultToolRunningLimit = 15 * time.Minute
 	DefaultNoOutputLimit    = 5 * time.Minute
 	MinStall                = time.Second
+	// ChiefStallLimit is both limits of a root chief started without --stall: it runs short commands, never builds.
+	ChiefStallLimit = 3 * time.Minute
 )
 
 // stallLimits is the limits the session was started with, else the defaults.
 func stallLimits(m Meta) (toolRunning, noOutput time.Duration) {
+	if m.Stall == nil && isRootChief(m) {
+		return ChiefStallLimit, ChiefStallLimit
+	}
 	if m.Stall == nil {
 		return DefaultToolRunningLimit, DefaultNoOutputLimit
 	}

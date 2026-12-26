@@ -351,19 +351,26 @@ func (s *Service) log(level, op, trace string, err error) {
 	_ = s.logger.Log(e)
 }
 
-// containerNames is the tailnet name of each container row in this node's hosts.json, for hello.
-func (s *Service) containerNames() []string {
+// containerNames is the tailnet name of each container row in this node's hosts.json, and the kind of those it knows, for hello.
+func (s *Service) containerNames() ([]string, map[string]string) {
 	file, err := hosts.Load(s.stateDir)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var names []string
+	var kinds map[string]string
 	for _, h := range file.Hosts {
 		if h.Kind == hosts.KindContainer {
 			names = append(names, h.TailnetName())
+			if k := file.RuntimeKind(h); k != "" {
+				if kinds == nil {
+					kinds = map[string]string{}
+				}
+				kinds[h.TailnetName()] = k
+			}
 		}
 	}
-	return names
+	return names, kinds
 }
 
 // SetWake gives the service the call that asks the scheduler for an outbox round now.

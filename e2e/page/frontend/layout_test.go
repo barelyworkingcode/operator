@@ -90,6 +90,11 @@ func TestLayoutOpenClose(t *testing.T) {
 			tab.Tap(t, `#crumbs .back`)
 			tab.WaitSel(t, card(a))
 			tab.WaitSel(t, card(b))
+			tab.Wait(t, `(sel) => {
+				const spans = [...document.querySelectorAll(sel + ' .cmeta > span')].filter(s => s.getClientRects().length);
+				return spans.length >= 2 && spans[0].getBoundingClientRect().bottom <= spans[1].getBoundingClientRect().top + 1 &&
+					spans.every(s => { const r = document.createRange(); r.selectNodeContents(s); return r.getClientRects().length === 1 && getComputedStyle(s).textOverflow === 'ellipsis'; });
+			}`, card(a))
 			tab.Tap(t, card(a))
 			tab.WaitSel(t, pane(a))
 			tab.Tap(t, pane(a)+` [data-act="pane-close"]`)
@@ -111,6 +116,14 @@ func TestLayoutOpenClose(t *testing.T) {
 		}
 		if got := openSet(t, tab); len(got) != 1 || got[0][len(got[0])-len(b):] != b {
 			t.Fatalf("op-page-open is %v after reload, want only %s", got, b)
+		}
+		if v.IsTablet() {
+			// just over the page's breakpoint the workspace still lays out wide: the open pane, no back row, no phone head
+			mid := page.Between.Open(t)
+			mid.OpenPane(t, openSet(t, tab)[0])
+			if n := mid.Count(t, "#crumbs .back, .pane .ptitle .pstate"); n != 0 {
+				t.Fatalf("a %d px window shows %d phone-layout parts, want the wide layout", page.Between.Width, n)
+			}
 		}
 	})
 }

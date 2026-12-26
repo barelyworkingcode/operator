@@ -153,6 +153,10 @@ func (m *Manager) stampMove(rec *Record, c protocol.Caller, id string) (string, 
 		return "", err
 	}
 	s, _ := m.topics()
+	if m.workerLeads(rec, id) {
+		m.touchTopic(s, id, nil)
+		return id, nil
+	}
 	if isChiefRecord(rec) {
 		if !c.Human {
 			return "", badParams("--topic moves a worker; %s is a chief", rec.Name())
@@ -179,7 +183,8 @@ func (m *Manager) touchTopic(s *topic.Store, id string, rec *Record) {
 }
 
 func (m *Manager) participantOf(rec *Record) topic.Participant {
-	return topic.Participant{Session: m.nodeName() + "/" + rec.Name(), Harness: rec.Meta().Tool}
+	ar, _ := agentRecordOf(rec.Dir())
+	return topic.Participant{Session: m.nodeName() + "/" + rec.Name(), Harness: rec.Meta().Tool, Agent: ar.Name}
 }
 
 // bind makes id the one current topic of the worker rec, adds it as a participant, and reopens a done topic.

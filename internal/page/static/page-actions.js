@@ -1,9 +1,14 @@
 "use strict";
 // ---------- new-session: new session ----------
 // The page sends only a project name, or dir and tool.name, or a new project's name, dir and tool; the node decides everything else.
+let lastPick="local";
+const pickable=n=>n.online && !isDown(n.name);
+// + New opens on the node picked last this page life while it can still start a session, else on local
+function lastNode(){ const n=NODES.find(x=>x.name===lastPick); return n && pickable(n) ? lastPick : "local"; }
 function openPicker(node){
   if(window.panelCloseAll) window.panelCloseAll();
   closePicker({focus:false});
+  lastPick=node;
   const seq=++nsSeq;
   ns={node,state:"loading",tools:[],home:"",start:"",tool:"",config:"",dir:"",err:null,seq,projects:[],pick:"none",sel:"",q:"",np:{name:"",dir:"",tool:""},local:node==="local",ui:null};
   mountPicker();
@@ -53,6 +58,13 @@ function mountPicker(){
   const hd=el("div","pkhd"); const h=el("h2",null,"Start on "+esc(node)); h.id="pickTitle";
   const x=el("button","pkx","✕"); x.type="button"; x.dataset.act="close"; x.setAttribute("aria-label","Close");
   hd.append(h,x);
+  const nodes=el("div","tools nodes-pick"); nodes.setAttribute("role","group"); nodes.setAttribute("aria-label","Node");
+  NODES.filter(pickable).forEach(n=>{
+    const b=el("button","tool pnode",esc(n.name)); b.type="button"; b.dataset.node=n.name;
+    b.setAttribute("aria-pressed",String(n.name===node));
+    b.addEventListener("click",()=>{ if(n.name!==node) openPicker(n.name); });
+    nodes.appendChild(b);
+  });
   const bd=el("div","pkbd");
   const loading=el("div","empty-note","Loading tools…");
   const main=el("div","pkmain"); main.hidden=true;
@@ -62,7 +74,7 @@ function mountPicker(){
   const cancel=el("button","btn","Cancel"); cancel.type="button"; cancel.dataset.act="cancel";
   const go=el("button","btn primary","Start"); go.type="submit"; go.disabled=true;
   ft.append(cancel,go);
-  f.append(hd,bd,ft); back.appendChild(f);
+  f.append(hd,nodes,bd,ft); back.appendChild(f);
   document.body.appendChild(back);
   const hdr=document.querySelector("header.top"); if(hdr) hdr.inert=true;
   ws.inert=true;
@@ -211,8 +223,8 @@ function closePicker(opts){
     const hdr=document.querySelector("header.top"); if(hdr) hdr.inert=false;
     ws.inert=false;
     if(!opts||opts.focus!==false){
-      const b=[...document.querySelectorAll("button.newsess")].find(x=>x.getAttribute("aria-label")==="New session on "+cur.node);
-      if(b) b.focus();
+      const b=[...document.querySelectorAll("button.newsess")].find(x=>x.getAttribute("aria-label")==="New session on "+cur.node && x.offsetParent);
+      const nb=b||document.querySelector('[data-act="new-session"]'); if(nb) nb.focus();
     }
   }
 }
@@ -266,7 +278,10 @@ async function startSess(){
 }
 
 // ---------- actions ----------
-function openPane(id){
+// auto: the chief asked for the pane, not the owner
+function openPane(id,auto){
+  if(!auto) countUse("open.session");
+  if(MODE!=="workspace") setMode("workspace");
   sideOpen=false;
   if(id===chiefId()){ zoomTo("p:"+id); return; }
   if(!open.includes(id)){ open.push(id); save(); }
@@ -294,13 +309,22 @@ async function clearEnded(){
   clearing=false; publish("ui:nodes");
   new Set(rows.map(s=>s.node)).forEach(loadPs);
 }
-function draggable(sid){ return open.includes(sid) && sid!==chiefId(); }
-// swap two entries of open; each split whose leaf set changes takes its stored sizes to its new key. No layout.
+// the session id of a pane id; "" for a file or mockup pane
+function paneSid(pid){ return /^p:(file|mockup):/.test(pid) ? "" : pid.slice(2); }
+function draggable(pid){
+  const x=pid.slice(2);
+  if(x.startsWith("file:")) return !!fileOf(x.slice(5));
+  if(x.startsWith("mockup:")) return !!mockupOf(x.slice(7));
+  return open.includes(x) && x!==chiefId();
+}
+// swap two panes of the sessions area and keep open in the new session order; each split whose leaf set changes takes its stored sizes to its new key. No layout.
 function swapOpen(a,b){
-  const i=open.indexOf(a), j=open.indexOf(b), c=chiefId();
-  if(i<0 || j<0 || i===j || a===c || b===c) return false;
+  const ids=areaPanes().map(p=>p.id), i=ids.indexOf(a), j=ids.indexOf(b);
+  if(i<0 || j<0 || i===j) return false;
   const before=splitKeys();
-  [open[i],open[j]]=[open[j],open[i]]; save();
+  [ids[i],ids[j]]=[ids[j],ids[i]]; paneOrder=ids;
+  const ss=ids.map(paneSid).filter(Boolean); let k=0;
+  open=open.map(x=>ss.includes(x) ? ss[k++] : x); save();
   const after=splitKeys(), m=loadSizes(), moved={};
   Object.keys(before).forEach(id=>{
     const o=before[id], n=after[id];
@@ -315,7 +339,8 @@ function swapOpen(a,b){
 function splitKeys(){ const m={}; (function walk(n){ if(!n.kids) return; m[n.id]=sizeKey(n); n.kids.forEach(walk); })(baseTree()); return m; }
 function commitSwap(a,b){
   if(!swapOpen(a,b)) return;
-  toast("Swapped "+a+" and "+b+".");
+  const name=pid=>paneSid(pid)||label(areaPanes().find(p=>p.id===pid)||{});
+  toast("Swapped "+name(a)+" and "+name(b)+".");
   layout();
 }
 // the session pane next to sid in open order: its id; undefined past either end; null when it is not rendered now
@@ -333,12 +358,12 @@ function paneKey(ev){
   const t=ev.target;
   if(!dir || !t.classList || !(t.classList.contains("phead") || t.classList.contains("tile"))) return;
   const pe=t.classList.contains("tile") ? t : t.closest(".pane[data-id]");
-  const sid=pe && pe.dataset.id.slice(2);
-  if(!sid || !draggable(sid)) return;
+  const sid=pe && paneSid(pe.dataset.id);
+  if(!sid || !draggable("p:"+sid)) return;
   ev.preventDefault();
   const n=neighbour(sid,dir);
   if(n===undefined) toast(dir<0 ? "Already the first pane." : "Already the last pane.");
-  else if(n) commitSwap(sid,n);
+  else if(n) commitSwap("p:"+sid,"p:"+n);
 }
 ws.addEventListener("keydown",paneKey);
 
@@ -376,9 +401,9 @@ let swallowClick=false;
 function paneEl(pid){ return [...ws.querySelectorAll(".pane[data-id], .tile[data-id]")].find(n=>n.dataset.id===pid)||null; }
 // a source or target that left open, went gone, or ended since the pointer went down
 function dragStale(d){
-  const bad=(sid,ended0)=>{ if(!open.includes(sid)) return true; const s=sessOf(sid); return !!s.gone || (isEnded(s) && !ended0); };
-  if(bad(d.sid,d.ended0)) return true;
-  return !!d.over && (!d.over.isConnected || bad(d.over.dataset.id.slice(2),d.overEnded0));
+  const bad=(pid,ended0)=>{ const sid=paneSid(pid); if(!sid || !open.includes(sid)) return !draggable(pid); const s=sessOf(sid); return !!s.gone || (isEnded(s) && !ended0); };
+  if(bad(d.pid,d.ended0)) return true;
+  return !!d.over && (!d.over.isConnected || bad(d.over.dataset.id,d.overEnded0));
 }
 function dragDown(ev){
   if(isNarrow() || !ev.isPrimary || (ev.pointerType==="mouse" && ev.button)) return;
@@ -386,10 +411,11 @@ function dragDown(ev){
   let src=null;
   if(h && !ev.target.closest("button,.mark-detail")) src=h.closest(".pane[data-id]");
   else if(!h && t) src=t;
-  const sid=src && src.dataset.id.slice(2);
-  if(!sid || !draggable(sid)) return;
+  const pid=src && src.dataset.id;
+  if(!pid || !draggable(pid)) return;
   dropDrag();
-  paneDrag={sid,pid:src.dataset.id,pointerId:ev.pointerId,x0:ev.clientX,y0:ev.clientY,on:false,over:null,ghost:null,ended0:isEnded(sessOf(sid)),overEnded0:false};
+  const sid=paneSid(pid);
+  paneDrag={sid,pid,pointerId:ev.pointerId,x0:ev.clientX,y0:ev.clientY,on:false,over:null,ghost:null,ended0:!!sid && isEnded(sessOf(sid)),overEnded0:false};
 }
 function startDrag(ev){
   const d=paneDrag, src=paneEl(d.pid);
@@ -401,20 +427,20 @@ function startDrag(ev){
   const sel=getSelection(); if(sel) sel.removeAllRanges();
   const g=el("div","dragghost"); g.setAttribute("aria-hidden","true");
   g.style.position="fixed"; g.style.pointerEvents="none";
-  g.textContent=(src.querySelector(".ptitle")||src.querySelector(".tname")||{}).textContent||d.sid;
+  g.textContent=(src.querySelector(".ptitle")||src.querySelector(".tname")||{}).textContent||d.pid;
   document.body.appendChild(g); d.ghost=g;
 }
 function overTarget(ev){
   const d=paneDrag;
   const n=document.elementFromPoint(ev.clientX,ev.clientY);
   const pe=n && ws.contains(n) ? n.closest(".pane[data-id], .tile[data-id]") : null;
-  const sid=pe && pe.dataset.id.slice(2);
-  const ok=!!sid && sid!==d.sid && draggable(sid);
+  const pid=pe && pe.dataset.id;
+  const ok=!!pid && pid!==d.pid && draggable(pid);
   const next=ok ? pe : null;
   if(next===d.over) return;
   if(d.over) d.over.classList.remove("swap-target");
   d.over=next;
-  if(next){ next.classList.add("swap-target"); d.overEnded0=isEnded(sessOf(sid)); }
+  if(next){ next.classList.add("swap-target"); const sid=paneSid(pid); d.overEnded0=!!sid && isEnded(sessOf(sid)); }
 }
 function moveDrag(ev){
   const d=paneDrag;
@@ -432,8 +458,25 @@ function moveDrag(ev){
 function upDrag(ev){
   const d=paneDrag;
   if(!d || ev.pointerId!==d.pointerId) return;
-  if(d.on){ overTarget(ev); swallowClick=true; setTimeout(()=>{ swallowClick=false; },0); endDrag(true); }
+  if(d.on){ overTarget(ev); swallowClick=true; setTimeout(()=>{ swallowClick=false; },0); if(!tearOff(d,ev)) endDrag(true); }
   else endDrag(false);
+}
+// A release more than TEAR_PX outside the window hands the pane to the Mac host as a window of its own: a session pane
+// closes here; a preview, open on every device, only leaves this workspace until the host's #p= route returns it.
+const TEAR_PX = 24;
+function tearOff(d,ev){
+  const out=ev.clientX<-TEAR_PX || ev.clientX>innerWidth+TEAR_PX || ev.clientY<-TEAR_PX || ev.clientY>innerHeight+TEAR_PX;
+  const pv=d.sid ? "" : d.pid.slice(2);
+  if(!(d.sid || (HOST4 && PREVIEW_ID.test(pv))) || !HOST3 || SOLO || !out || dragStale(d)) return false;
+  dropDrag();
+  if(d.sid){
+    webkit.messageHandlers.opHost.postMessage({type:"openWindow",session:d.sid,x:ev.clientX,y:ev.clientY});
+    closePane(d.sid);
+  } else {
+    webkit.messageHandlers.opHost.postMessage({type:"openWindow",preview:pv,x:ev.clientX,y:ev.clientY});
+    AWAY.add(d.pid); layout();
+  }
+  return true;
 }
 // clean up the drag state; nothing is drawn or flushed
 function dropDrag(){
@@ -446,9 +489,9 @@ function dropDrag(){
 }
 function endDrag(commit){
   const d=paneDrag; if(!d) return;
-  const to=commit && d.on && d.over && !dragStale(d) ? d.over.dataset.id.slice(2) : null;
+  const to=commit && d.on && d.over && !dragStale(d) ? d.over.dataset.id : null;
   dropDrag();
-  if(to) commitSwap(d.sid,to); else flushDeferred();
+  if(to) commitSwap(d.pid,to); else flushDeferred();
 }
 ws.addEventListener("pointerdown",dragDown);
 addEventListener("pointermove",moveDrag);
@@ -507,6 +550,8 @@ async function loadRefused(){
 
 // ---------- asks: the owner's asks ----------
 let ASKS = [], asksAt = 0, asksBusy = false;
+// The app's web view refuses WebAuthn; its socket already carries the owner's proof, so there Allow answers on it, as Deny does.
+const IN_APP = !!window.opHost;
 const askPasskey = {};   // ask id -> true when this host name holds a passkey; set by the options probe
 const b64e = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
 const b64d = s => Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/")), c=>c.charCodeAt(0));
@@ -529,14 +574,15 @@ function asksBody(b){
     const allow=mk("button","aallow","Allow"), deny=mk("button","adeny","Deny");
     allow.dataset.act="allow"; deny.dataset.act="deny";
     const fallback=()=>{ allow.replaceWith(mk("span","acli","op owner approve "+a.id)); };
-    if(askPasskey[a.id]===false || !window.PublicKeyCredential) fallback();
-    else if(askPasskey[a.id]===undefined){
+    if(!IN_APP && (askPasskey[a.id]===false || !window.PublicKeyCredential)) fallback();
+    else if(!IN_APP && askPasskey[a.id]===undefined){
       askPasskey[a.id]=null;
       askPost("/asks/"+a.id+"/options").then(o=>{ askPasskey[a.id]=(o.allowCredentials||[]).length>0; if(!askPasskey[a.id]) fallback(); }).catch(()=>{ askPasskey[a.id]=undefined; });
     }
     allow.addEventListener("click",async()=>{
       allow.disabled=deny.disabled=true;
       try{
+        if(IN_APP){ await call(LOCAL,"approve",{id:a.id,kind:"yes"}); toast("Allowed."); loadAsks(); return; }
         const o=await askPost("/asks/"+a.id+"/options");
         if(!(o.allowCredentials||[]).length){ askPasskey[a.id]=false; fallback(); deny.disabled=false; return; }
         const c=await navigator.credentials.get({publicKey:{challenge:b64d(o.challenge),rpId:o.rpId,userVerification:"preferred",
@@ -556,11 +602,23 @@ function asksBody(b){
     b.appendChild(card);
   });
 }
+// showAskCard brings an ask's card into view and focuses its first live button.
+function showAskCard(id){
+  const card=[...asksBar().querySelectorAll('[data-part="ask"]')].find(c=>c.dataset.askId===id);
+  if(!card) return;
+  card.scrollIntoView({block:"nearest"});
+  const b=card.querySelector("button:not(:disabled)");
+  if(b) b.focus();
+}
 // The cards sit in a bar of their own, so the owner sees an ask whichever pane is open.
 const ASKS_MS = 5000;
 function asksBar(){
   let bar=document.getElementById("asks");
-  if(!bar){ bar=el("div","askbar"); bar.id="asks"; document.body.appendChild(bar); }
+  if(!bar){
+    bar=el("div","askbar"); bar.id="asks"; document.body.appendChild(bar);
+    // --askbar-h lets a view start below the fixed bar
+    new ResizeObserver(()=>document.documentElement.style.setProperty("--askbar-h",bar.offsetHeight+"px")).observe(bar);
+  }
   return bar;
 }
 async function loadAsks(){
@@ -617,7 +675,7 @@ function dismissedNow(i){
 }
 function needsYouItems(){
   const items=[];
-  ASKS.forEach(a=>items.push({kind:"ask",text:"Allow or deny: "+a.session+" asks to run "+a.command}));
+  ASKS.forEach(a=>items.push({kind:"ask",askId:a.id,text:"Allow or deny: "+a.session+" asks to run "+a.command}));
   Object.values(S).filter(s=>!isDown(s.node) && !isEnded(s)).forEach(s=>{
     const qs=s.questions||(s.latest_question?[s.latest_question]:[]), last=s.last_line||"";
     if(qs.length) qs.forEach(q=>items.push({kind:"question",sid:s.id,qid:q.id,key:"q:"+s.id+":"+q.id,text:"Answer "+titleOf(s,s.id===chiefId())+": "+q.question}));

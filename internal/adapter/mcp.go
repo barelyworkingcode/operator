@@ -30,8 +30,10 @@ func MCPArgs(adapterName, op string, servers []string) ([]string, bool) {
 		for _, s := range servers {
 			cmd, _ := json.Marshal(op)
 			args, _ := json.Marshal([]string{"mcp", "bridge", s})
+			// Codex starts an MCP server with a cleared environment; the bridge needs OP_TOKEN to name its session.
 			out = append(out, "-c", "mcp_servers.op-"+s+".command="+string(cmd),
-				"-c", "mcp_servers.op-"+s+".args="+strings.TrimSpace(string(args)))
+				"-c", "mcp_servers.op-"+s+".args="+strings.TrimSpace(string(args)),
+				"-c", "mcp_servers.op-"+s+".env_vars=[\"OP_TOKEN\"]")
 		}
 		return out, true
 	}

@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#0b1410}canvas{display:block}</style>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  var canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+  var glyphs = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZアイウエオカキクケコ";
+  var color = "40,210,100", state = "running", columns = [], width = 0, height = 0, last = 0, frame = null;
+
+  function size() {
+    var scale = Math.min(window.devicePixelRatio || 1, 2);
+    width = window.innerWidth; height = window.innerHeight;
+    canvas.width = Math.round(width * scale); canvas.height = Math.round(height * scale);
+    canvas.style.width = width + "px"; canvas.style.height = height + "px";
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    columns = Array.from({length: Math.ceil(width / 18)}, function () { return Math.random() * height; });
+  }
+
+  function draw() {
+    ctx.fillStyle = "#0b1410";
+    ctx.fillRect(0, 0, width, height);
+    ctx.font = "16px monospace";
+    columns.forEach(function (y, i) {
+      for (var tail = 16; tail >= 0; tail--) {
+        ctx.fillStyle = "rgba(" + color + "," + (1 - tail / 17) + ")";
+        ctx.fillText(glyphs[Math.floor(Math.random() * glyphs.length)], i * 18, y - tail * 18);
+      }
+      columns[i] = y > height + 288 ? 0 : y + 18;
+    });
+  }
+
+  function tick(now) {
+    frame = null;
+    if (state !== "running") return;
+    if (!last || now - last >= 80) { draw(); last = now; }
+    frame = requestAnimationFrame(tick);
+  }
+
+  function apply() {
+    if (state === "running") { if (frame === null) frame = requestAnimationFrame(tick); }
+    else if (frame !== null) { cancelAnimationFrame(frame); frame = null; }
+  }
+
+  window.addEventListener("message", function (ev) {
+    var m = ev.data;
+    if (!m || m.op !== "theme") return;
+    var hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(m.accent || "");
+    if (hex) color = parseInt(hex[1], 16) + "," + parseInt(hex[2], 16) + "," + parseInt(hex[3], 16);
+    state = m.state === "running" || m.state === "paused" ? m.state : "off";
+    canvas.style.display = state === "off" ? "none" : "block";
+    apply();
+  });
+  window.addEventListener("resize", function () { size(); draw(); });
+  size();
+  draw();
+  parent.postMessage({op: "ready"}, "*");
+})();
+</script>

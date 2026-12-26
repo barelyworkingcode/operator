@@ -160,7 +160,7 @@ func logRepair(deps base.Deps, c base.Call, rep *repair.Report) {
 }
 
 // repairVMEngine reports an engine for VM workers that is not ready. The repair fixes nothing on the host:
-// the missing piece is root's, so the item names the setup script.
+// the missing piece is root's, so the item carries the engine's own problem text and no run hint.
 func repairVMEngine(ctx context.Context, deps base.Deps, rep *repair.Report) {
 	mode, err := workers.Read(deps.StateDir)
 	if err != nil {
@@ -168,6 +168,6 @@ func repairVMEngine(ctx context.Context, deps base.Deps, rep *repair.Report) {
 		return
 	}
 	if st := vmEngineStatus(ctx, deps, mode); st != nil && !st.Ready {
-		rep.Add(&rep.StillDown, "vm_engine", st.Problem, "sudo scripts/vm-host-setup.sh")
+		rep.Add(&rep.StillDown, "vm_engine", st.Problem, "")
 	}
 }

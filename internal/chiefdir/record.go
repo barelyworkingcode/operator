@@ -20,6 +20,8 @@ type record struct {
 	Dir    string `json:"dir"`
 	Tool   string `json:"tool,omitempty"`
 	Config string `json:"config,omitempty"`
+
+	AssistantProject string `json:"assistant_project,omitempty"`
 }
 
 func recordPath(stateDir string) string { return filepath.Join(stateDir, recordFile) }
@@ -37,7 +39,7 @@ func readRecord(stateDir string) (record, bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&r); err != nil {
-		return record{}, false, fmt.Errorf("%s: %w; valid keys are dir, tool and config", path, err)
+		return record{}, false, fmt.Errorf("%s: %w; valid keys are dir, tool, config and assistant_project", path, err)
 	}
 	if dec.More() {
 		return record{}, false, fmt.Errorf("%s: more than one JSON document", path)
@@ -83,11 +85,20 @@ func resolved(dir string) string {
 	return filepath.Clean(dir)
 }
 
-func saveRecord(stateDir, dir, tool, config string) error {
+// AssistantProject is the recorded assistant project; "" when chief.json is absent, names none, or cannot be read.
+func AssistantProject(stateDir string) string {
+	r, _, err := readRecord(stateDir)
+	if err != nil {
+		return ""
+	}
+	return r.AssistantProject
+}
+
+func saveRecord(stateDir string, r record) error {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
-	b, err := json.Marshal(record{Dir: dir, Tool: tool, Config: config})
+	b, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}

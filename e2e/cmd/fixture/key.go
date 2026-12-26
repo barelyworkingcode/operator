@@ -35,9 +35,9 @@ func mintKey(chief bool) (string, error) {
 	return api.CreateKey(ctx, tok, tsapi.KeyRequest{Tags: []string{tag}, Ephemeral: true})
 }
 
-// key prints one join key on stdout, for a test to pipe into op node join --key-stdin.
-func key() error {
-	k, err := mintKey(false)
+// key prints one join key on stdout, for a test to pipe into op node join --key-stdin. With chief its tag is tag:op-chief.
+func key(chief bool) error {
+	k, err := mintKey(chief)
 	if err != nil {
 		return err
 	}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"barelyworkingcode/operator/e2e/fx"
@@ -41,7 +42,7 @@ func TestKillOK(t *testing.T) {
 	}
 	gone := fx.Name(t, "gh")
 	pwPath := filepath.Join(op1.Home, ".op", "peer-workers.json")
-	pwb, _ := json.Marshal(map[string]any{gone: map[string]any{"host": gone, "node": "peer", "name": gone, "runtime": "docker"}})
+	pwb, _ := json.Marshal(map[string]any{gone: map[string]any{"host": gone, "node": "peer", "name": gone, "runtime": "driver:docker"}})
 	if err := os.WriteFile(pwPath, pwb, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -56,12 +57,12 @@ func TestKillOK(t *testing.T) {
 	shim := fx.PipeShim(t, "", fx.PipeDefault(`{"checked":true}`))
 	peer := f.StartNode(t, "peer", net, fx.Env("PATH", shim+":"+os.Getenv("PATH")))
 	peerID, _ := os.ReadFile(filepath.Join(peer.Home, ".op", "authz", "node.id"))
-	exec.Command(realDocker, "create", "--name", worker.Name, "--label", "com.barelyworkingcode.op.node-id="+strings.TrimSpace(string(peerID)), "--label", "com.barelyworkingcode.op.project=p", "op-worker:test", "/usr/local/bin/op", "node", "up", "--foreground").Run()
+	exec.Command(realDocker, "create", "--name", worker.Name, "--label", "com.barelyworkingcode.op.driver=docker", "--label", "com.barelyworkingcode.op.node-id="+strings.TrimSpace(string(peerID)), "--label", "com.barelyworkingcode.op.project=p", "op-worker:test", "/usr/local/bin/op", "node", "up", "--foreground").Run()
 	exec.Command(realDocker, "start", worker.Name).Run()
 	t.Cleanup(func() { exec.Command(realDocker, "rm", "-f", worker.Name).Run() })
-	_ = os.WriteFile(filepath.Join(peer.Home, ".op", "hosts.json"), []byte(`{"hosts":[{"name":"`+worker.Name+`","kind":"container","container":{"template":"worker","image":"op-worker:test","lifetime":"persistent","worker":true,"project":"p","runtime":"docker"}}]}`), 0o600)
+	_ = os.WriteFile(filepath.Join(peer.Home, ".op", "hosts.json"), []byte(`{"hosts":[{"name":"`+worker.Name+`","kind":"container","container":{"template":"worker","image":"op-worker:test","lifetime":"persistent","worker":true,"project":"p","runtime":"driver:docker"}}]}`), 0o600)
 	pwPath = filepath.Join(root.Home, ".op", "peer-workers.json")
-	_ = os.WriteFile(pwPath, []byte(`{"`+worker.Name+`":{"host":"`+worker.Name+`","node":"`+peer.Name+`","name":"`+worker.Name+`","runtime":"docker"}}`), 0o600)
+	_ = os.WriteFile(pwPath, []byte(`{"`+worker.Name+`":{"host":"`+worker.Name+`","node":"`+peer.Name+`","name":"`+worker.Name+`","runtime":"driver:docker"}}`), 0o600)
 	s1, s2 := worker.Session(t), worker.Session(t)
 	if r1 := root.MustOpJSON(t, &doc, "kill", worker.Name+"/"+s1, "--json"); doc.WorkerRemoved != "" || doc.WorkerKept != nil {
 		t.Fatalf("non-last peer kill retired/kept early: %s", r1.Stdout)
@@ -70,6 +71,19 @@ func TestKillOK(t *testing.T) {
 		t.Fatalf("non-last peer kill dropped peer-workers.json (err=%v): %s", err, pw)
 	}
 	peer.MustOp(t, "container", "show", worker.Name)
+	lock, err := os.OpenFile(filepath.Join(peer.Home, ".op", "launch.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if r := root.MustOpJSON(t, &doc, "kill", worker.Name+"/"+s2, "--json"); doc.WorkerRemoved != "" || doc.WorkerKept == nil {
+		t.Fatalf("last peer kill while the peer's launch lock is held: want worker_kept, got %s", r.Stdout)
+	}
+	lock.Close()
+	peer.MustOp(t, "container", "show", worker.Name)
+	s2 = worker.Session(t)
 	if r2 := root.MustOpJSON(t, &doc, "kill", worker.Name+"/"+s2, "--json"); doc.WorkerRemoved != worker.Name {
 		t.Fatalf("last peer kill worker_removed=%q, want %q: %s", doc.WorkerRemoved, worker.Name, r2.Stdout)
 	}

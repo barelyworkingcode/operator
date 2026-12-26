@@ -80,7 +80,7 @@
       const pf = mk("div", "pf");
       if (o.footer) { o.footer.classList.add("pfin"); pf.appendChild(o.footer); }
       if (sheet) {
-        const done = mk("button", "btn primary", "Done"); done.type = "button"; done.dataset.panel = "done";
+        const done = mk("button", o.done ? "btn" : "btn primary", o.done || "Done"); done.type = "button"; done.dataset.panel = "done";
         done.addEventListener("click", close);
         pf.appendChild(done);
       }
@@ -117,20 +117,18 @@
     return true;
   }
 
-  // A tap outside the Keys panel closes it; its button (wide screen) toggles it by itself.
+  // A tap outside the Keys panel closes it.
   document.addEventListener("pointerdown", ev => {
     const k = document.getElementById("keysPanel");
     if (!k || k.contains(ev.target)) return;
-    const b = document.getElementById("keysBtn");
-    if (b && b.contains(ev.target)) return;
     closeKeys();
   }, true);
 
-  // A tap outside a wide panel closes it; the opener is left to its own click, which toggles.
+  // A tap outside a wide panel closes it; the opener is left to its own click, which toggles, and the flag pictures the open panel.
   document.addEventListener("pointerdown", ev => {
     if (!cur || cur.scrim) return;
     const t = ev.target;
-    if (cur.el.contains(t) || (cur.opener && cur.opener.contains(t))) return;
+    if (cur.el.contains(t) || (cur.opener && cur.opener.contains(t)) || t.closest("#flagBtn")) return;
     closeCurrent();
   }, true);
 

@@ -4,10 +4,10 @@ import (
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/link"
 
+	"barelyworkingcode/operator/internal/client"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"barelyworkingcode/operator/internal/client"
 	"io"
 	"strings"
 	"time"

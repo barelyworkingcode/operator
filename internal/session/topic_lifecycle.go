@@ -147,6 +147,9 @@ func (m *Manager) closeTopic(ctx context.Context, id, reason string, force bool)
 		r.WaitingOnOwner = false
 		if r.Status != topic.StatusDone {
 			r.Status, r.ClosedAt, r.ReopenedAt = topic.StatusDone, time.Now().UTC(), time.Time{}
+			if reason == "operator" { // topic.done; a failed create closes with another reason and stays unbumped
+				r.BumpedAt = r.ClosedAt
+			}
 		}
 		if len(pending) > 0 {
 			r.PendingReap = pending

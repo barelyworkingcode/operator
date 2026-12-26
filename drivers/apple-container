@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# External driver for project workers on Apple's container CLI (1.0.0 or later, macOS 26+, Apple silicon).
+# Keep to Bash 3.2, which macOS ships: no mapfile, no associative arrays, no expansion of an empty array.
+
+driver_label=com.barelyworkingcode.op.driver
+node_label=com.barelyworkingcode.op.node-id
+project_label=com.barelyworkingcode.op.project
+built_label=com.barelyworkingcode.op.built
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+# rows prints every container as a JSON array with .managed added. An older CLI has another shape,
+# in which every worker would look missing, so that is an error.
+rows() {
+  local out
+  out=$(container list --all --format json </dev/null) || exit 1
+  jq -ce --arg driver "$driver_label" --arg node "$node_label" --arg project "$project_label" '
+    if type == "array" and all(.[]; (.id | type == "string") and
+      (.configuration.labels | type == "object") and (.status.state | type == "string"))
+    then map(.configuration.labels as $l | .managed =
+      ($l[$driver] == "apple-container" and ($l[$node] // "") != "" and ($l[$project] // "") != ""))
+    else error("shape") end' <<<"$out" 2>/dev/null ||
+    die "unsupported container output; version 1.0.0 or later is needed"
+}
+
+# find_worker sets row to the container called $name, or to "" when there is none.
+find_worker() {
+  local all
+  all=$(rows)
+  row=$(jq -c --arg name "$name" 'map(select(.id == $name)) | first // empty' <<<"$all")
+  if [[ -n $row && $(jq -r '.managed' <<<"$row") != true ]]; then
+    [[ $verb != status ]] || exit 4
+    die "refusing to $verb unmanaged container '$name'"
+  fi
+}
+
+is_running() {
+  [[ -n $row && $(jq -r '.status.state' <<<"$row") == running ]]
+}
+
+has_image() {
+  container image inspect "$1" </dev/null >/dev/null 2>&1
+}
+
+cmd_info() {
+  local out
+  out=$(container system status --format json </dev/null 2>/dev/null) || out=""
+  jq -e '.status == "running"' <<<"${out:-null}" >/dev/null 2>&1 ||
+    die "apple/container services are not running; run: container system start --enable-kernel-install"
+  # Each container is its own VM. The driver claims less, so it serves the container level of a node's offers.
+  jq -nc '{api_version:1, isolation:"shared-kernel", arch:"arm64", build:true}'
+}
+
+start_worker() {
+  container start "$name" </dev/null >/dev/null || return 1
+  find_worker
+  is_running || { printf "container '%s' is not running after start\n" "$name" >&2; return 1; }
+}
+
+create_worker() {
+  local image cpus memory tz mounts labels line err
+  image=$(jq -r '.template // ""' <<<"$req")
+  [[ -n $image && $image != -* ]] || die "no image named for '$name'"
+  # container create pulls an image it lacks, so a missing one stops here.
+  has_image "$image" || die "no local image '$image'"
+  cpus=$(jq -r '.cpus // 0' <<<"$req")
+  memory=$(jq -r '.memory // empty' <<<"$req")
+  tz=$(jq -r '.tz // empty' <<<"$req")
+
+  # The CLI ignores an empty --entrypoint, so op itself is the entrypoint.
+  local args=(--name "$name" --init --cap-drop ALL --user dev --workdir /work --entrypoint /usr/local/bin/op
+    --env OP_CONTAINER=1 --env "$host_key")
+  [[ $cpus == 0 ]] || args+=(--cpus "$cpus")
+  [[ -z $memory ]] || args+=(--memory "$memory")
+  [[ -z $tz ]] || args+=(--env "TZ=$tz")
+  mounts=$(jq -r '(.mounts // [])[] | "type=bind,source=" + .source + ",target=" + .target +
+    (if .readonly == true then ",readonly" else "" end)' <<<"$req")
+  while IFS= read -r line; do
+    [[ -z $line ]] || args+=(--mount "$line")
+  done <<<"$mounts"
+  labels=$(jq -r --arg driver "$driver_label" '.labels + {($driver):"apple-container"} | to_entries[] | .key + "=" + .value' <<<"$req")
+  while IFS= read -r line; do
+    args+=(--label "$line")
+  done <<<"$labels"
+
+  container create "${args[@]}" "$image" node up --foreground --end-with-session 10s </dev/null >/dev/null
+  if ! err=$(start_worker 2>&1); then
+    container delete --force "$name" </dev/null >/dev/null 2>&1 || err="$err; container '$name' could not be deleted"
+    die "could not start container '$name': $(tr '\n' ' ' <<<"$err")"
+  fi
+}
+
+cmd_up() {
+  local host_key
+  if [[ $(jq -r '.resume // false' <<<"$req") == true ]]; then
+    find_worker
+    [[ -n $row ]] || die "cannot resume '$name': container not found"
+  else
+    jq -e --arg node "$node_label" --arg project "$project_label" '
+      def text: type == "string" and (test("[\u0000\n]") | not);
+      def nonempty: text and length > 0;
+      .image == "driver:apple-container" and (.host_key_sha256 | nonempty) and
+      (.labels | type == "object" and all(to_entries[];
+        (.key | nonempty and (contains("=") | not)) and (.value | text))) and
+      (.labels[$node] | nonempty) and (.labels[$project] | nonempty) and
+      ((.net // "") == "") and
+      ((.mounts // []) | type == "array" and all(.[]; .volume != true and
+        all(.source, .target; text and startswith("/") and (test("[,\"]") | not))))
+    ' <<<"$req" >/dev/null ||
+      die "unsupported request for '$name': expected a project worker with default networking and absolute bind mounts"
+    host_key="OP_HOST_KEY_SHA256=$(jq -r '.host_key_sha256' <<<"$req")"
+    find_worker
+    if [[ -z $row ]]; then
+      create_worker
+      jq -nc --arg name "$name" '{name:$name, state:"running"}'
+      return
+    fi
+    jq -e --arg key "$host_key" '(.configuration.initProcess.environment // []) | index($key) != null' <<<"$row" >/dev/null ||
+      die "container '$name' has a different creation identity"
+  fi
+  is_running || start_worker || exit 1
+  jq -nc --arg name "$name" '{name:$name, state:"running"}'
+}
+
+cmd_stop() {
+  if is_running; then
+    container stop --time 10 "$name" </dev/null >/dev/null
+  fi
+  jq -nc --arg name "$name" '{name:$name, state:"stopped"}'
+}
+
+cmd_destroy() {
+  [[ -z $row ]] || container delete --force "$name" </dev/null >/dev/null
+  jq -nc --arg name "$name" '{name:$name, destroyed:true}'
+}
+
+cmd_status() {
+  [[ -n $row ]] || exit 4
+  jq -c '{name:.id, state:(if .status.state == "running" then "running" else "stopped" end),
+    image:.configuration.image.reference, labels:.configuration.labels,
+    cpus:.configuration.resources.cpus, memory_bytes:.configuration.resources.memoryInBytes}' <<<"$row"
+}
+
+# The CLI keeps no finish time. The sweep removes only what is "exited", so a stopped container is
+# listed as "stopped" and stays, and one in any other state counts as running.
+cmd_list() {
+  local all label
+  all=$(rows)
+  label=$(jq -r '.label // ""' <<<"$req")
+  jq -c --arg label "$label" 'map(select(.managed and ($label == "" or (.configuration.labels | has($label)))) | {
+    name:.id, state:(if .status.state == "stopped" then "stopped" else "running" end),
+    image:.configuration.image.reference, labels:.configuration.labels, finished_at:""})' <<<"$all"
+}
+
+cmd_build() {
+  local ref op_bin base tool_count setup_cmds setup_cmd setup_total setup_max extract_setup
+  ref=$(jq -r '.ref | strings | select(test("^[^-[:space:]][^[:space:]]*$"))' <<<"$req")
+  [[ -n $ref ]] || die "build requires a non-empty ref"
+  op_bin=$(jq -r '.op_bin // ""' <<<"$req")
+  [[ -f $op_bin ]] || die "build requires a readable op_bin file"
+  base=$(jq -r '.spec.base.linux // "" | if . == "" then "debian:trixie-slim" else . end' <<<"$req")
+  if has_image "$ref"; then
+    jq -nc --arg image "$ref" '{image:$image}'
+    return
+  fi
+
+  ctx=$(mktemp -d)
+  trap 'rm -rf "$ctx"' EXIT
+  cp "$op_bin" "$ctx/op"
+  chmod 0755 "$ctx/op"
+  setup_total=$(jq -r '[.spec.setup.linux // [] | .[] | if type == "string" then utf8bytelength else 0 end] | add // 0' <<<"$req")
+  setup_max=$(jq -r '[.spec.setup.linux // [] | .[] | if type == "string" then utf8bytelength else 0 end] | max // 0' <<<"$req")
+  extract_setup=0
+  # Apple caps a Containerfile at 16384 bytes. Keep the setup payload out of it once the
+  # fixed part plus the payload nears that cap, or one RUN line is oversized on its own.
+  if [[ $setup_total -gt 12288 || $setup_max -gt 8192 ]]; then
+    extract_setup=1
+    {
+      printf '#!/bin/bash\nset -e\n'
+      jq -r '(.spec.setup.linux // [])[] | select(type == "string" and length > 0) | "/bin/sh -c " + @sh' <<<"$req"
+    } >"$ctx/op-setup.sh"
+  fi
+  {
+    printf 'FROM %s\n' "$base"
+    cat <<'EOF'
+RUN set -eu; \
+  if command -v apt-get >/dev/null 2>&1; then \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git && rm -rf /var/lib/apt/lists/*; \
+  fi; \
+  if ! id -u dev >/dev/null 2>&1; then \
+    useradd -m -s /bin/bash dev; \
+  fi; \
+  mkdir -p /work && chown dev:dev /work
+COPY op /usr/local/bin/op
+RUN chmod 0755 /usr/local/bin/op
+EOF
+    tool_count=$(jq -r '(.spec.tools // {}) | length' <<<"$req")
+    if [[ $tool_count -gt 0 ]]; then
+      {
+        printf '[tools]\n'
+        jq -r '(.spec.tools // {}) | to_entries | sort_by(.key)[] | (.key | tojson) + " = " + (.value | tojson)' <<<"$req"
+      } >"$ctx/mise.toml"
+      cat <<'EOF'
+RUN su - dev -c 'curl -fsSL https://mise.run | sh'
+RUN mkdir -p /home/dev/.config/mise && chown -R dev:dev /home/dev/.config
+COPY --chown=dev:dev mise.toml /home/dev/.config/mise/config.toml
+RUN su - dev -c 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; mise trust /home/dev/.config/mise/config.toml && mise install --yes'
+ENV MISE_DATA_DIR=/home/dev/.local/share/mise
+ENV MISE_CONFIG_DIR=/home/dev/.config/mise
+EOF
+    fi
+    printf '%s\n' 'ENV PATH="/home/dev/.local/share/mise/shims:/home/dev/.local/bin:${PATH}"'
+    if [[ $extract_setup == 1 ]]; then
+      printf '%s\n' 'COPY op-setup.sh /tmp/op-setup.sh' 'RUN bash /tmp/op-setup.sh && rm -f /tmp/op-setup.sh'
+    else
+      setup_cmds=$(jq -r '(.spec.setup.linux // [])[]' <<<"$req")
+      while IFS= read -r setup_cmd; do
+        [[ -z $setup_cmd ]] || printf 'RUN %s\n' "$setup_cmd"
+      done <<<"$setup_cmds"
+    fi
+    cat <<'EOF'
+ENV OP_CONTAINER=1
+USER dev
+WORKDIR /work
+CMD ["/usr/local/bin/op", "node", "up", "--foreground"]
+EOF
+  } >"$ctx/Containerfile"
+
+  container build --progress plain --file "$ctx/Containerfile" --tag "$ref" --label "$driver_label=apple-container" \
+    --label "$built_label=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ctx" </dev/null >&2
+  jq -nc --arg image "$ref" '{image:$image}'
+}
+
+verb=${1:-}
+shift || true
+command -v container >/dev/null || die "required binary not found on PATH: container"
+command -v jq >/dev/null || die "required binary not found on PATH: jq"
+
+if [[ $verb == pipe ]]; then
+  name=${1:-}
+  [[ $# == 1 || ( $# == 2 && $2 == --attach ) ]] || die "usage: apple-container driver pipe <name> [--attach]"
+  shift
+else
+  req=$(jq -ecs 'select(length == 1) | .[0] | select(type == "object" and .api_version == 1)' 2>/dev/null) ||
+    die "expected one driver request with api_version 1"
+  case "$verb" in
+    info|build|list) "cmd_$verb"; exit ;;
+    up|stop|destroy|status) name=$(jq -r '.name // ""' <<<"$req") ;;
+    *) die "unknown apple-container driver verb '$verb'" ;;
+  esac
+fi
+
+[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "$verb requires a valid container name"
+[[ $verb == up ]] || find_worker
+if [[ $verb == pipe ]]; then
+  [[ -n $row ]] || die "cannot open pipe to '$name': container not found"
+  exec container exec -i --user dev --workdir /work "$name" /usr/local/bin/op node pipe "$@"
+fi
+"cmd_$verb"

@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -12,7 +11,7 @@ import (
 	"barelyworkingcode/operator/internal/authz"
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/container"
-	"barelyworkingcode/operator/internal/container/runtimes"
+	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/sweep"
 	"barelyworkingcode/operator/internal/telemetry"
 )
@@ -33,11 +32,16 @@ func (listedEngine) Volumes(context.Context) ([]container.HeldVolume, error) { r
 func (listedEngine) Images(context.Context) ([]container.HeldImage, error)   { return nil, nil }
 func (listedEngine) RemoveImageID(context.Context, string) error             { return nil }
 
-// The sweep covers every engine of the OS that lists what it holds, not Docker alone.
+// The sweep covers every driver engine the node offers that lists what it holds.
 func TestSweepEveryInventoryEngine(t *testing.T) {
+	t.Setenv("OP_CONTAINER", "")
 	state := t.TempDir()
 	id, err := authz.NodeID(state)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hosts.Save(state, hosts.File{Hosts: []hosts.Host{{Name: hosts.Local, Kind: hosts.KindLocal,
+		Isolation: &hosts.Isolation{Minimum: "container", Offers: map[string]string{"container": "driver:docker", "vm": "driver:cloudhv"}}}}}); err != nil {
 		t.Fatal(err)
 	}
 	deps := base.Deps{StateDir: state, Runtimes: func(name string) (container.Runtime, error) {
@@ -48,12 +52,7 @@ func TestSweepEveryInventoryEngine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	var want []string
-	for _, name := range container.Known() {
-		if runtimes.SupportsOS(name, runtime.GOOS) {
-			want = append(want, name)
-		}
-	}
+	want := []string{"driver:cloudhv", "driver:docker"}
 	if res.Runtime != strings.Join(want, ",") {
 		t.Fatalf("swept %q with containers %+v, want every engine of %v", res.Runtime, res.Containers, want)
 	}

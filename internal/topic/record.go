@@ -35,6 +35,7 @@ const (
 type Participant struct {
 	Session string `json:"session"`
 	Harness string `json:"harness"`
+	Agent   string `json:"agent,omitempty"`
 }
 
 // Record is topics/<id>/topic.json.
@@ -57,6 +58,7 @@ type Record struct {
 	ClosedAt       time.Time     `json:"closed_at,omitzero"`
 	PendingReap    []string      `json:"pending_reap,omitempty"` // nodes whose containers for this topic are not yet removed; the node retries until they are
 	ReopenedAt     time.Time     `json:"reopened_at,omitzero"`   // set by topic.reopen; holds the topic open until closeTopic clears it
+	BumpedAt       time.Time     `json:"bumped_at,omitzero"`     // the end of the last lead turn an owner message reached with a reply
 }
 
 var ErrNotFound = errors.New("no such topic")

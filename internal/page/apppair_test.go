@@ -32,11 +32,12 @@ import (
 // fakeTailnet is the identity source and TLS provider for tailnet page tests.
 type fakeTailnet struct {
 	TLSProvider
-	id peernet.Identity
+	id    peernet.Identity
+	owner string
 }
 
 func (f *fakeTailnet) WhoIs(context.Context, string) (peernet.Identity, error) { return f.id, nil }
-func (*fakeTailnet) OwnerLogin() string                                        { return "me@x" }
+func (f *fakeTailnet) OwnerLogin() string                                      { return f.owner }
 func (*fakeTailnet) OnReady(func())                                            {}
 
 func startStandinNode(t *testing.T, log telemetry.Logger, sendAttached bool) (chan string, func(context.Context, string) (*net.UnixConn, error)) {
@@ -109,26 +110,35 @@ func wsSend(t *testing.T, c net.Conn, v any) {
 	}
 }
 
+// wsFrame reads the payload of the next unmasked server frame.
+func wsFrame(t *testing.T, r *bufio.Reader) []byte {
+	t.Helper()
+	h := make([]byte, 2)
+	_, _ = io.ReadFull(r, h)
+	n := int(h[1] & 0x7f)
+	if n == 126 {
+		_, _ = io.ReadFull(r, h)
+		n = int(h[0])<<8 | int(h[1])
+	}
+	p := make([]byte, n)
+	if _, err := io.ReadFull(r, p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func wsEvent(t *testing.T, r *bufio.Reader) map[string]any {
 	t.Helper()
 	for {
-		h := make([]byte, 2)
-		_, _ = io.ReadFull(r, h)
-		n := int(h[1] & 0x7f)
-		if n == 126 {
-			_, _ = io.ReadFull(r, h)
-			n = int(h[0])<<8 | int(h[1])
-		}
-		p := make([]byte, n)
-		if _, err := io.ReadFull(r, p); err != nil {
-			t.Fatal(err)
-		}
 		var a struct{ Event map[string]any }
-		if _ = json.Unmarshal(p, &a); a.Event != nil {
+		if _ = json.Unmarshal(wsFrame(t, r), &a); a.Event != nil {
 			return a.Event
 		}
 	}
 }
+
+// tok is a 64-hex APNs device token.
+var tok = strings.Repeat("ab12", 16)
 
 func TestAppPairOK(t *testing.T) {
 	const rpID, host = "node1.tailnet.ts.net", "node1.tailnet.ts.net:8443"
@@ -142,7 +152,7 @@ func TestAppPairOK(t *testing.T) {
 	log := telemetry.Unavailable(nil)
 	st := owner.New(owner.Options{StateDir: dir, Logger: log})
 	nodeControls, dialNode := startStandinNode(t, log, false)
-	ft := &fakeTailnet{id: peernet.Identity{Device: "human-iphone", Login: "me@x", ID: "nIPHONE"}}
+	ft := &fakeTailnet{id: peernet.Identity{Device: "human-iphone", Login: "me@x", ID: "nIPHONE"}, owner: "me@x"}
 	s := NewService(Options{StateDir: dir, Store: secret.NewFileStore(dir), Logger: log, Passkeys: st, TLS: ft, DialNode: dialNode})
 	s.tls = tlsHosts{name: rpID, tlsPort: 8443, tailnetPort: 8443}
 	s.cfg.TailnetSignInDevices = []string{"human-iphone"}
@@ -238,10 +248,33 @@ func TestAppPairOK(t *testing.T) {
 	if next, got, on := wsEvent(t, r), <-nodeControls, wsEvent(t, r); next["kind"] != "take_challenge" || next["error"] != nil || got != `{"kind":"take"}` || on["on"] != true {
 		t.Fatalf("signed take: %v, node got %s, then %v", next, got, on)
 	}
+	pushReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/app/push", strings.NewReader(`{"token":"`+tok+`","env":"sandbox"}`))
+	pushReq.Host = host
+	pushReq.Header.Set("Op-Device", paired.DeviceID)
+	pushReq.Header.Set("Op-Device-Key", paired.DeviceKey)
+	pushResp, err := client.Do(pushReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushResp.Body.Close()
+	listed := func() string {
+		res, err := s.appsHandler(context.Background(), serve.Request{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(res)
+		return string(b)
+	}
+	if got := listed(); pushResp.StatusCode != 200 || !strings.Contains(got, `"env":"sandbox"`) || strings.Contains(got, tok) {
+		t.Fatalf("app push: %d, page.apps = %s", pushResp.StatusCode, got)
+	}
 	params, _ := json.Marshal(map[string]string{"id": paired.DeviceID})
 	res, err := s.appsRmHandler(context.Background(), serve.Request{Params: params})
 	if err != nil || res.(map[string]string)["removed"] != paired.DeviceID {
 		t.Fatalf("page.apps.rm: %v %v", res, err)
+	}
+	if got := listed(); !strings.Contains(got, `"push":[]`) {
+		t.Fatalf("page.apps after rm = %s, want no push", got)
 	}
 	if _, err := io.ReadAll(r); err != nil && !strings.Contains(err.Error(), "closed") && !strings.Contains(err.Error(), "reset") {
 		t.Fatalf("socket after rm: %v", err)
@@ -261,7 +294,7 @@ func TestTailnetHumanDirectOK(t *testing.T) {
 	log := telemetry.Unavailable(nil)
 	st := owner.New(owner.Options{StateDir: dir, Logger: log})
 	nodeControls, dialNode := startStandinNode(t, log, true)
-	ft := &fakeTailnet{id: peernet.Identity{Device: "human-iphone", ID: "nIPHONE", Tags: []string{protocol.TagHuman}}}
+	ft := &fakeTailnet{id: peernet.Identity{Device: "human-iphone", ID: "nIPHONE", Tags: []string{protocol.TagHuman}}, owner: "me@x"}
 	s := NewService(Options{StateDir: dir, Store: secret.NewFileStore(dir), Logger: log, Passkeys: st, TLS: ft, DialNode: dialNode})
 	s.tls = tlsHosts{name: rpID, tlsPort: 8443, tailnetPort: 8443}
 	tailnetSrv := httptest.NewUnstartedServer(http.HandlerFunc(s.serveHTTP))
@@ -284,54 +317,104 @@ func TestTailnetHumanDirectOK(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	if code := do(tailnetSrv, http.MethodGet, "/"); code != 200 {
-		t.Fatalf("direct GET /: %d", code)
+	doBody := func(method, body string) int {
+		req, _ := http.NewRequest(method, tailnetSrv.URL+"/app/push", strings.NewReader(body))
+		req.Host = host
+		resp, err := tailnetSrv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
 	}
-	r, c, line := dialTestWS(t, tailnetSrv.Listener.Addr().String(), host, origin, "", "")
-	defer c.Close()
-	if !strings.Contains(line, "101") {
-		t.Fatalf("direct /ws: %q", line)
-	}
-	for line, _ := r.ReadString('\n'); line != "\r\n"; line, _ = r.ReadString('\n') {
+	ownerDevice := peernet.Identity{Device: "human-mac", Login: "me@x", ID: "nMAC"}
+	var grantAsk owner.Ask
+	for _, id := range []peernet.Identity{ft.id, ownerDevice} {
+		ft.id = id
+		if code := do(tailnetSrv, http.MethodGet, "/"); code != 200 {
+			t.Fatalf("%s direct GET /: %d", id.Device, code)
+		}
+		r, c, line := dialTestWS(t, tailnetSrv.Listener.Addr().String(), host, origin, "", "")
+		defer c.Close()
+		if !strings.Contains(line, "101") {
+			t.Fatalf("%s direct /ws: %q", id.Device, line)
+		}
+		for line, _ := r.ReadString('\n'); line != "\r\n"; line, _ = r.ReadString('\n') {
+		}
+
+		// Ordinary ask succeeds directly without Op-Device headers or signature; release-grant ask stays 409 on /app/asks.
+		ask, out, err := st.BeginAsk(protocol.Caller{Role: protocol.RoleChief, Session: "chief"}, "mcp.add", nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := do(tailnetSrv, http.MethodPost, "/app/asks/"+ask.ID+"/yes"); code != 200 || (<-out).Answer != owner.AskYes {
+			t.Fatalf("%s direct ordinary ask yes: %d", id.Device, code)
+		}
+		grantAsk, _, err = st.BeginAsk(protocol.Caller{Role: protocol.RoleChief, Session: "chief"}, "login.begin", json.RawMessage(fmt.Sprintf(`{"kind":"release_grant","repo":%q}`, dir)), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := do(tailnetSrv, http.MethodPost, "/app/asks/"+grantAsk.ID+"/yes"); code != 409 {
+			t.Fatalf("%s direct release-grant ask yes = %d, want 409", id.Device, code)
+		}
+		// On the device's own page socket, the app's Allow approves the release grant with no passkey.
+		wsSend(t, c, map[string]any{"id": "g1", "method": "approve", "params": map[string]string{"id": grantAsk.ID, "kind": "yes"}})
+		var reply struct {
+			ID     string
+			Result struct{ Answer string }
+			Error  *struct{ Message string }
+		}
+		for reply.ID != "g1" {
+			if err := json.Unmarshal(wsFrame(t, r), &reply); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if reply.Error != nil || reply.Result.Answer != owner.AskYes {
+			t.Fatalf("%s approve yes on a release-grant ask over the page socket: %+v", id.Device, reply)
+		}
+		if g := st.ReleaseGrantStatus(); g == nil || !g.Active || g.MaxReleases != owner.ReleaseGrantMaxReleases {
+			t.Fatalf("%s release grant after the device's yes = %+v, want active", id.Device, g)
+		}
+
+		if code := doBody(http.MethodPut, `{"token":"`+tok+`","env":"sandbox"}`); code != 200 {
+			t.Fatalf("%s direct PUT /app/push: %d", id.Device, code)
+		}
+		if got, _ := st.AppPushes(); len(got) != 1 || got[0].Device != id.Device {
+			t.Fatalf("%s pushes after PUT = %+v", id.Device, got)
+		}
+		if code := doBody(http.MethodDelete, ""); code != 200 {
+			t.Fatalf("%s direct DELETE /app/push: %d", id.Device, code)
+		}
+		if got, _ := st.AppPushes(); len(got) != 0 {
+			t.Fatalf("%s pushes after DELETE = %+v", id.Device, got)
+		}
+
+		// Terminal take succeeds without take_challenge or approve-key signature.
+		wsSend(t, c, map[string]any{"id": "t1", "node": "local", "method": "terminal", "params": map[string]string{"name": "sh-1"}})
+		if attached := wsEvent(t, r); attached["kind"] != "attached" {
+			t.Fatalf("%s expected attached, got %v", id.Device, attached)
+		}
+		wsSend(t, c, map[string]any{"id": "t1", "type": "control", "control": map[string]string{"kind": "take"}})
+		if got, on := <-nodeControls, wsEvent(t, r); got != `{"kind":"take"}` || on["kind"] != "input" || on["on"] != true {
+			t.Fatalf("%s direct take: node got %s, event %v", id.Device, got, on)
+		}
 	}
 
-	// Ordinary ask succeeds directly without Op-Device headers or signature; release-grant ask stays passkey-only.
-	ask, out, err := st.BeginAsk(protocol.Caller{Role: protocol.RoleChief, Session: "chief"}, "mcp.add", nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if code := do(tailnetSrv, http.MethodPost, "/app/asks/"+ask.ID+"/yes"); code != 200 || (<-out).Answer != owner.AskYes {
-		t.Fatalf("direct ordinary ask yes: %d", code)
-	}
-	grantAsk, _, err := st.BeginAsk(protocol.Caller{Role: protocol.RoleChief, Session: "chief"}, "login.begin", json.RawMessage(fmt.Sprintf(`{"kind":"release_grant","repo":%q}`, dir)), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if code := do(tailnetSrv, http.MethodPost, "/app/asks/"+grantAsk.ID+"/yes"); code != 409 {
-		t.Fatalf("direct release-grant ask yes = %d, want 409", code)
-	}
-
-	// Terminal take succeeds without take_challenge or approve-key signature.
-	wsSend(t, c, map[string]any{"id": "t1", "node": "local", "method": "terminal", "params": map[string]string{"name": "sh-1"}})
-	if attached := wsEvent(t, r); attached["kind"] != "attached" {
-		t.Fatalf("expected attached, got %v", attached)
-	}
-	wsSend(t, c, map[string]any{"id": "t1", "type": "control", "control": map[string]string{"kind": "take"}})
-	if got, on := <-nodeControls, wsEvent(t, r); got != `{"kind":"take"}` || on["kind"] != "input" || on["on"] != true {
-		t.Fatalf("direct take: node got %s, event %v", got, on)
-	}
-
-	// Refusals: non-human-<label>, shared-in, and LAN listener (no tailnetCtxKey).
+	// Refusals: non-human-<label>, shared-in, LAN listener (no tailnetCtxKey), and owner devices that fail closed.
 	for _, tc := range []struct {
-		name string
-		srv  *httptest.Server
-		id   peernet.Identity
+		name, owner string
+		srv         *httptest.Server
+		id          peernet.Identity
 	}{
-		{"non-human hostname", tailnetSrv, peernet.Identity{Device: "iphone", ID: "nIPHONE", Tags: []string{protocol.TagHuman}}},
-		{"shared device", tailnetSrv, peernet.Identity{Device: "human-iphone", ID: "nIPHONE", Tags: []string{protocol.TagHuman}, Shared: true}},
-		{"LAN listener", lanSrv, peernet.Identity{Device: "human-iphone", ID: "nIPHONE", Tags: []string{protocol.TagHuman}}},
+		{"non-human hostname", "me@x", tailnetSrv, peernet.Identity{Device: "iphone", ID: "nIPHONE", Tags: []string{protocol.TagHuman}}},
+		{"shared device", "me@x", tailnetSrv, peernet.Identity{Device: "human-iphone", ID: "nIPHONE", Tags: []string{protocol.TagHuman}, Shared: true}},
+		{"LAN listener", "me@x", lanSrv, peernet.Identity{Device: "human-iphone", ID: "nIPHONE", Tags: []string{protocol.TagHuman}}},
+		{"owner login unset", "", tailnetSrv, peernet.Identity{Device: "human-mac", ID: "nMAC"}},
+		{"owner device not human-<label>", "me@x", tailnetSrv, peernet.Identity{Device: "macbook", Login: "me@x", ID: "nMAC"}},
+		{"other login", "me@x", tailnetSrv, peernet.Identity{Device: "human-mac", Login: "other@x", ID: "nMAC"}},
+		{"shared owner device", "me@x", tailnetSrv, peernet.Identity{Device: "human-mac", Login: "me@x", ID: "nMAC", Shared: true}},
 	} {
-		ft.id = tc.id
+		ft.id, ft.owner = tc.id, tc.owner
 		_, rc, rline := dialTestWS(t, tc.srv.Listener.Addr().String(), host, origin, "", "")
 		rc.Close()
 		if !strings.Contains(rline, "401") {

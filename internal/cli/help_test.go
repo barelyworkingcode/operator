@@ -47,7 +47,7 @@ func TestHelpScopeCoversVerbs(t *testing.T) {
 		caller  protocol.Caller
 		methods []string
 	}{
-		{protocol.Caller{Role: protocol.RoleWorker}, []string{"ps", "send", "topic.members"}},
+		{protocol.Caller{Role: protocol.RoleWorker}, []string{"ps", "send", "topic.members", "service.submit"}},
 		{protocol.Caller{Role: protocol.RoleChief, Lead: true}, []string{"pairs", "usage", "peek", "wait"}},
 	} {
 		for _, m := range tc.methods {

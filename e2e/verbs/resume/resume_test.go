@@ -7,6 +7,9 @@ package resume
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +49,25 @@ func TestResumeOK(t *testing.T) {
 	op1.MustOp(t, "resume", cname)
 	op1.WaitState(t, cname, "idle")
 	resumeReadsSecret(t, op1)
+
+	// `chief` resumes the most recently ended root chief.
+	n := fx.Load(t).StartNode(t, "opchief", fx.NoJoin())
+	c := fx.Name(t, "ch")
+	n.MustOp(t, "start", "local", "claude", "--dir", t.TempDir(), "--name", c, "--role", "chief")
+	t.Cleanup(func() { n.Op(t, "kill", c) })
+	n.WaitState(t, c, "idle")
+	n.MustOp(t, "stop", "chief")
+	n.WaitState(t, c, "exited")
+	var back struct {
+		Target string `json:"target"`
+		State  string `json:"state"`
+	}
+	n.MustOpJSON(t, &back, "resume", "chief", "--json")
+	if back.Target != "local/"+c || back.State != "idle" {
+		t.Fatalf("resume chief: %+v, want local/%s idle", back, c)
+	}
 	resumeContainerProject(t)
+	resumeContainerConfig(t)
 }
 
 func resumeContainerProject(t *testing.T) {
@@ -74,6 +95,51 @@ func resumeContainerProject(t *testing.T) {
 		p := opc.Op(t, "peek", name, "-n", "40")
 		return p.Exit == 0 && strings.Contains(p.Stdout, "env:OPTEST_CR_KEY:"+hex.EncodeToString(sum[:]))
 	})
+}
+
+func resumeContainerConfig(t *testing.T) {
+	t.Helper()
+	op1 := fx.Load(t).Node(0)
+	node := fx.Load(t).StartNode(t, "opcc", fx.NoJoin(), fx.ContainerNode(t))
+	node.MustOp(t, "node", "join", "--loop", filepath.Join(fx.Root(), "net"), "--name", node.Name, "--tag", "tag:op-worker")
+	tool, secret, name := fx.Name(t, "cctool"), fx.Name(t, "optest-cc-key"), fx.Name(t, "ccw")
+	value := fx.Name(t, "optest-fake-cc")
+	t.Cleanup(func() { node.Op(t, "kill", name) })
+	node.AddTool(t, "local", tool, "--adapter", "claude", "--path", fx.Load(t).Standin)
+	node.AddSecret(t, secret, value)
+	node.MustOp(t, "tool", "config", "add", tool, "bound", "--secret", secret+"=env:OPTEST_CC_KEY")
+	node.MustOp(t, "start", "local", tool, "--dir", t.TempDir(), "--name", name, "--config", "bound")
+	node.WaitState(t, name, "idle")
+	node.MustOp(t, "stop", name)
+	node.WaitState(t, name, "exited")
+	node.MustOp(t, "tool", "rm", "local", tool)
+	op1.MustOp(t, "resume", node.Name+"/"+name)
+	node.WaitState(t, name, "idle")
+	op1.MustOp(t, "send", node.Name+"/"+name, "standin env-digest OPTEST_CC_KEY")
+	sum := sha256.Sum256([]byte(value))
+	fx.Eventually(t, 30*time.Second, func() bool {
+		p := node.Op(t, "peek", name, "-n", "40")
+		return p.Exit == 0 && strings.Contains(p.Stdout, "env:OPTEST_CC_KEY:"+hex.EncodeToString(sum[:]))
+	})
+	// evidence: container up and resume from the chief node answered host not found for a stopped container of another node.
+	holder, s := fx.Load(t).StartNode(t, "opch"), node.Session(t)
+	if out, err := exec.Command("docker", "create", "--name", node.Name, "--label", "com.barelyworkingcode.op.driver=docker", "--label", "com.barelyworkingcode.op.node-id=x", "op-worker:optest-driver").CombinedOutput(); err != nil {
+		t.Fatalf("docker create: %v: %s", err, out)
+	}
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", node.Name).Run() })
+	if err := os.WriteFile(filepath.Join(holder.Home, ".op", "hosts.json"), []byte(`{"hosts":[{"name":"`+node.Name+`","kind":"container","container":{"image":"x","lifetime":"persistent","worker":true,"project":"p","runtime":"driver:docker"}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	node.MustOp(t, "node", "down")
+	op1.MustOp(t, "container", "up", node.Name)
+	op1.MustOp(t, "container", "down", node.Name)
+	op1.Bg(t, "resume", node.Name+"/"+s)
+	fx.Eventually(t, 30*time.Second, func() bool {
+		out, _ := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", node.Name).Output()
+		return strings.TrimSpace(string(out)) == "true"
+	})
+	node.MustOp(t, "node", "up")
+	node.WaitState(t, s, "idle")
 }
 
 func resumeReadsSecret(t *testing.T, op1 *fx.Node) {

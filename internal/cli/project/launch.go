@@ -208,7 +208,7 @@ func peerStart(deps base.Deps, node, trace, name, topicID string, params session
 				return err
 			}
 			conn.Close()
-			_, err = link.JoinAndBind(deps, trace, cmp.Or(res.Host, node), topicID, res.Name, target, p.Tool, params.Message != "", true, 0)
+			_, err = link.JoinAndBind(deps, trace, cmp.Or(res.Host, node), topicID, res.Name, target, p.Tool, "", params.Message != "", true, 0)
 			return err
 		}
 	}
@@ -277,7 +277,7 @@ func buildPeerFrame(deps base.Deps, ctx context.Context, peer *client.Conn, node
 		return nil, err
 	}
 	mode := session.EffectiveWorkerMode(p.Workers, peerMode)
-	frame, perr := session.PeerStartFrame(deps.StateDir, p, mode)
+	frame, perr := session.PeerStartFrame(p, mode)
 	if perr != nil {
 		return nil, link.NodeCallError(hosts.Local, perr)
 	}

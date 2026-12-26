@@ -92,11 +92,14 @@ func (p Source) addPeers(ctx context.Context, nodes []page.Node) []page.Node {
 		if i := slices.IndexFunc(file.Hosts, func(h hosts.Host) bool {
 			return h.Kind == hosts.KindContainer && (h.Name == peer.Name || h.TailnetName() == peer.Name)
 		}); i >= 0 {
-			n.Kind, n.Parent = hosts.KindContainer, p.Local.Self().Name
+			n.Kind, n.Parent, n.RuntimeKind = hosts.KindContainer, p.Local.Self().Name, file.RuntimeKind(file.Hosts[i])
 		} else if h, ok := file.Find(peer.Name); ok && h.Kind != hosts.KindLocal {
 			n.Kind = h.Kind
 		} else if parent := parentOf(peer.Name); parent != "" {
 			n.Kind, n.Parent = hosts.KindContainer, parent
+			if j := slices.IndexFunc(res.Peers, func(q mesh.PeerInfo) bool { return q.Name == parent && q.State == "online" }); j >= 0 {
+				n.RuntimeKind = res.Peers[j].ContainerKinds[peer.Name]
+			}
 		}
 		if !n.Online && peer.LastSeen != nil {
 			t := peer.LastSeen.UTC().Truncate(time.Second)

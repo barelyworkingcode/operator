@@ -1,0 +1,558 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# External driver for Apple Silicon macOS Tart VMs.
+# Speaks the op 7-verb JSON/stdio driver contract:
+#   info, up, stop, destroy, status, list, pipe
+
+STATE_DIR="${OP_STATE_DIR:-$HOME/.op}"
+META_DIR="$STATE_DIR/cache/drivers/tart-meta"
+LOG_DIR="$STATE_DIR/cache/drivers/tart-logs"
+DEFAULT_BASE_IMAGE="${OP_TART_BASE_IMAGE:-op-macos-base}"
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+require_bin() {
+  command -v "$1" >/dev/null 2>&1 || die "required binary not found on PATH: $1"
+}
+
+host_arch() {
+  case "$(uname -m)" in
+    arm64|aarch64) printf 'arm64' ;;
+    x86_64|amd64)  printf 'amd64' ;;
+    *)             uname -m ;;
+  esac
+}
+
+tart_list_json() {
+  local out
+  if ! out="$(tart list --format json)"; then
+    die "tart list --format json failed"
+  fi
+  printf '%s' "$out"
+}
+
+vm_row_from_json() {
+  local list_json="$1"
+  local name="$2"
+  printf '%s' "$list_json" | jq -c --arg n "$name" '.[] | select(.Name == $n)' | head -n 1
+}
+
+tart_get_json() {
+  local name="$1"
+  local out
+  if ! out="$(tart get "$name" --format json)"; then
+    die "tart get $name --format json failed"
+  fi
+  printf '%s' "$out"
+}
+
+meta_matches_cfg() {
+  local cfg_json="$1"
+  local meta_file="$2"
+  [ -f "$meta_file" ] || return 1
+  local meta_mac live_mac
+  meta_mac="$(jq -r '.mac_address // empty' "$meta_file")"
+  live_mac="$(printf '%s' "$cfg_json" | jq -r '.MACAddress // empty')"
+  [ -n "$meta_mac" ] && [ -n "$live_mac" ] && [ "$meta_mac" = "$live_mac" ]
+}
+
+parse_memory_mb() {
+  local mem="$1"
+  [ -n "$mem" ] || return 0
+  case "$mem" in
+    *g|*G)
+      local n="${mem%[gG]}"
+      printf '%d' $(( n * 1024 ))
+      ;;
+    *m|*M)
+      printf '%s' "${mem%[mM]}"
+      ;;
+    *)
+      printf '%s' "$mem"
+      ;;
+  esac
+}
+
+write_meta() {
+  local meta_file="$1"
+  local content="$2"
+  local tmp_meta="$meta_file.tmp.$$"
+  printf '%s\n' "$content" >"$tmp_meta"
+  chmod 0600 "$tmp_meta"
+  mv -f "$tmp_meta" "$meta_file"
+}
+
+wait_guest_ready() {
+  local name="$1"
+  local i=0
+  while [ "$i" -lt 120 ]; do
+    if tart exec "$name" true >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    i=$(( i + 1 ))
+  done
+  die "timed out waiting for Tart VM $name guest agent"
+}
+
+ensure_guest_node() {
+  local name="$1"
+  local host_key_sha="$2"
+  local tz="$3"
+  local has_work_mount="$4"
+  local err
+  err="$(tart exec "$name" /bin/sh -c '
+    set -e
+    mkdir -p "$HOME/.op"
+    if [ "$3" = "true" ]; then
+      if [ ! -L "$HOME/op-work" ] || [ "$(readlink "$HOME/op-work")" != "/Volumes/My Shared Files/work" ]; then
+        if [ -L "$HOME/op-work" ]; then
+          rm -f "$HOME/op-work"
+        elif [ -e "$HOME/op-work" ]; then
+          if ! rmdir "$HOME/op-work" 2>/dev/null; then
+            printf "cannot link %s/op-work to /Volumes/My Shared Files/work: non-empty path already exists\n" "$HOME" >&2
+            exit 1
+          fi
+        fi
+        ln -s "/Volumes/My Shared Files/work" "$HOME/op-work"
+      fi
+      if [ "$(readlink "$HOME/op-work")" != "/Volumes/My Shared Files/work" ]; then
+        printf "failed to verify %s/op-work symlink target\n" "$HOME" >&2
+        exit 1
+      fi
+    else
+      if [ -L "$HOME/op-work" ]; then
+        rm -f "$HOME/op-work"
+      fi
+      mkdir -p "$HOME/op-work"
+    fi
+    if pgrep -f "[o]p node up" >/dev/null 2>&1; then
+      exit 0
+    fi
+    export OP_CONTAINER=1
+    if [ -n "$1" ]; then export OP_HOST_KEY_SHA256="$1"; fi
+    if [ -n "$2" ]; then export TZ="$2"; fi
+    nohup /usr/local/bin/op node up --foreground </dev/null >>"$HOME/.op/node.log" 2>&1 &
+  ' sh "$host_key_sha" "$tz" "$has_work_mount" 2>&1 >/dev/null)" || die "failed to start guest op node in VM $name: $err"
+}
+
+cmd_info() {
+  require_bin tart
+  require_bin jq
+  tart --version >/dev/null 2>&1 || die "tart is not responding"
+  jq -nc --arg arch "$(host_arch)" '{api_version:1, isolation:"vm", arch:$arch, build:true}'
+}
+
+cmd_build() {
+  require_bin tart
+  require_bin jq
+  local req proj_name hash ref op_bin base_macos tools_json setup_macos vm_ref list_json base build_vm
+  req="$(cat)"
+  proj_name="$(printf '%s' "$req" | jq -r '.spec.name // empty')"
+  hash="$(printf '%s' "$req" | jq -r '.hash // empty')"
+  ref="$(printf '%s' "$req" | jq -r '.ref // empty')"
+  op_bin="$(printf '%s' "$req" | jq -r '.op_bin // empty')"
+  base_macos="$(printf '%s' "$req" | jq -r '.spec.base.macos // empty')"
+  tools_json="$(printf '%s' "$req" | jq -c '.spec.tools // {}')"
+  setup_macos="$(printf '%s' "$req" | jq -c '.spec.setup.macos // []')"
+
+  [ -n "$op_bin" ] && [ -f "$op_bin" ] || die "build requires a readable op_bin file"
+  if [ -n "$proj_name" ] && [ -n "$hash" ]; then
+    vm_ref="op-env-${proj_name}-${hash}"
+  elif [ -n "$ref" ]; then
+    vm_ref="${ref//:/-}"
+  else
+    die "build requires ref or spec.name and hash"
+  fi
+
+  list_json="$(tart_list_json)"
+  if [ -n "$(vm_row_from_json "$list_json" "$vm_ref")" ]; then
+    jq -nc --arg image "$vm_ref" '{image:$image}'
+    return 0
+  fi
+
+  base="${base_macos:-$DEFAULT_BASE_IMAGE}"
+  if [ -z "$(vm_row_from_json "$list_json" "$base")" ]; then
+    die "base Tart VM '$base' not found; run drivers/tart-setup.sh or set OP_TART_BASE_IMAGE"
+  fi
+
+  mkdir -p "$LOG_DIR"
+  build_vm="${vm_ref}-building-$$"
+  local err
+  err="$(tart clone "$base" "$build_vm" 2>&1 >/dev/null)" || die "tart clone $base $build_vm failed: $err"
+  trap "tart stop $(printf '%q' "$build_vm") >/dev/null 2>&1 || true; tart delete $(printf '%q' "$build_vm") >/dev/null 2>&1 || true" EXIT
+
+  local op_dir op_base log_file
+  op_dir="$(dirname "$op_bin")"
+  op_base="$(basename "$op_bin")"
+  log_file="$LOG_DIR/$build_vm.log"
+  nohup tart run "$build_vm" --no-graphics --dir "opbin:${op_dir}:ro" </dev/null >>"$log_file" 2>&1 &
+  wait_guest_ready "$build_vm"
+
+  tart exec "$build_vm" /bin/sh -ec '
+    sudo install -m 0755 "/Volumes/My Shared Files/opbin/$1" /usr/local/bin/op
+  ' sh "$op_base" >&2 || die "failed to install op into Tart VM $build_vm"
+
+  local tool_count
+  tool_count="$(printf '%s' "$tools_json" | jq -r 'length')"
+  if [ "$tool_count" -gt 0 ]; then
+    local mise_toml
+    mise_toml="$(printf '[tools]\n'; printf '%s' "$tools_json" | jq -r 'to_entries | sort_by(.key)[] | (.key | tojson) + " = " + (.value | tojson)')"
+    tart exec "$build_vm" /bin/sh -ec '
+      export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+      if ! command -v mise >/dev/null 2>&1; then
+        curl -fsSL https://mise.run | sh
+      fi
+      mkdir -p "$HOME/.config/mise"
+      printf "%s\n" "$1" >"$HOME/.config/mise/config.toml"
+      mise trust "$HOME/.config/mise/config.toml"
+      mise install --yes
+    ' sh "$mise_toml" >&2 || die "failed to install mise tools in Tart VM $build_vm"
+  fi
+
+  local setup_cmd
+  while IFS= read -r setup_cmd; do
+    [ -n "$setup_cmd" ] || continue
+    tart exec "$build_vm" /bin/sh -ec "export PATH=\"\$HOME/.local/share/mise/shims:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\"; $setup_cmd" >&2 ||
+      die "setup command failed in Tart VM $build_vm: $setup_cmd"
+  done <<<"$(printf '%s' "$setup_macos" | jq -r '.[]')"
+
+  # tart stop can cut power, which drops guest writes that are not yet on disk.
+  tart exec "$build_vm" /bin/sync >&2 || die "failed to sync Tart VM $build_vm"
+  tart stop "$build_vm" >/dev/null 2>&1 || die "tart stop $build_vm failed"
+  tart rename "$build_vm" "$vm_ref" >/dev/null 2>&1 || die "tart rename $build_vm $vm_ref failed"
+  trap - EXIT
+
+  jq -nc --arg image "$vm_ref" '{image:$image}'
+}
+
+cmd_up() {
+  require_bin tart
+  require_bin jq
+  local req name resume image cpus memory host_key_sha tz labels mounts meta_file mac_address
+  req="$(cat)"
+  name="$(printf '%s' "$req" | jq -r '.name // empty')"
+  [ -n "$name" ] || die "up requires non-empty name"
+
+  resume="$(printf '%s' "$req" | jq -r '.resume // false')"
+  image="$(printf '%s' "$req" | jq -r '.image // empty')"
+  local template
+  template="$(printf '%s' "$req" | jq -r '.template // empty')"
+  cpus="$(printf '%s' "$req" | jq -r '.cpus // 0')"
+  memory="$(printf '%s' "$req" | jq -r '.memory // empty')"
+  host_key_sha="$(printf '%s' "$req" | jq -r '.host_key_sha256 // empty')"
+  tz="$(printf '%s' "$req" | jq -r '.tz // empty')"
+  labels="$(printf '%s' "$req" | jq -c '.labels // {}')"
+  mounts="$(printf '%s' "$req" | jq -c '.mounts // []')"
+
+  mkdir -p "$META_DIR" "$LOG_DIR"
+  meta_file="$META_DIR/$name.json"
+
+  local list_json existing_row cfg_json
+  list_json="$(tart_list_json)"
+  existing_row="$(vm_row_from_json "$list_json" "$name")"
+
+  if [ -n "$existing_row" ]; then
+    cfg_json="$(tart_get_json "$name")"
+    if ! meta_matches_cfg "$cfg_json" "$meta_file"; then
+      die "Tart VM '$name' does not match op metadata; refusing to touch unmanaged VM"
+    fi
+  elif [ "$resume" = "true" ]; then
+    die "cannot resume '$name': Tart VM not found"
+  fi
+
+  # Preserve sidecar metadata on resume or when callers omit fields on an existing VM.
+  mac_address=""
+  if [ -n "$existing_row" ] && [ -f "$meta_file" ]; then
+    mac_address="$(jq -r '.mac_address // empty' "$meta_file")"
+    if [ "$resume" = "true" ] || [ -z "$host_key_sha" ]; then
+      host_key_sha="$(jq -r '.host_key_sha256 // empty' "$meta_file")"
+    fi
+    if [ "$resume" = "true" ] || [ -z "$image" ]; then
+      image="$(jq -r '.image // empty' "$meta_file")"
+    fi
+    if [ "$resume" = "true" ] || [ "$labels" = "{}" ]; then
+      labels="$(jq -c '.labels // {}' "$meta_file")"
+    fi
+    if [ "$resume" = "true" ] || [ "$mounts" = "[]" ]; then
+      mounts="$(jq -c '.mounts // []' "$meta_file")"
+    fi
+  fi
+
+  if [ -z "$existing_row" ]; then
+    local base="$DEFAULT_BASE_IMAGE"
+    if [ -n "$template" ] && [ "$template" != "driver" ] && [ -n "$(vm_row_from_json "$list_json" "$template")" ]; then
+      base="$template"
+    elif [ -n "$image" ] && [ -n "$(vm_row_from_json "$list_json" "$image")" ]; then
+      base="$image"
+    fi
+    if [ -z "$(vm_row_from_json "$list_json" "$base")" ]; then
+      die "golden Tart image '$base' not found; run drivers/tart-setup.sh or set OP_TART_BASE_IMAGE"
+    fi
+    image="$base"
+    local err
+    err="$(tart clone "$base" "$name" 2>&1 >/dev/null)" || die "tart clone $base $name failed: $err"
+    # Without sidecar metadata, destroy refuses this VM, so up deletes it on any failure before write_meta.
+    trap "tart delete $(printf '%q' "$name") >/dev/null 2>&1 || true" EXIT
+
+    cfg_json="$(tart_get_json "$name")"
+    mac_address="$(printf '%s' "$cfg_json" | jq -r '.MACAddress // empty')"
+    [ -n "$mac_address" ] || die "cannot read MACAddress of Tart VM $name"
+
+    local set_args=()
+    if [ "$cpus" -gt 0 ] 2>/dev/null; then
+      set_args+=(--cpu "$cpus")
+    fi
+    # The golden image's memory is the floor: Apple Virtualization refuses less than 4 GiB, and op's default request is 2g.
+    local mem_mb base_mb
+    mem_mb="$(parse_memory_mb "$memory")"
+    base_mb="$(printf '%s' "$cfg_json" | jq -r '.Memory // 0')"
+    if [ -n "$mem_mb" ] && [ "$mem_mb" -gt "$base_mb" ] 2>/dev/null; then
+      set_args+=(--memory "$mem_mb")
+    fi
+    if [ "${#set_args[@]}" -gt 0 ]; then
+      err="$(tart set "$name" "${set_args[@]}" 2>&1 >/dev/null)" || die "tart set $name failed: $err"
+    fi
+  fi
+
+  local meta_json
+  meta_json="$(jq -nc \
+    --arg name "$name" \
+    --arg image "$image" \
+    --arg host_key_sha256 "$host_key_sha" \
+    --arg mac_address "$mac_address" \
+    --argjson labels "$labels" \
+    --argjson mounts "$mounts" \
+    '{name:$name, image:$image, host_key_sha256:$host_key_sha256, mac_address:$mac_address, labels:$labels, mounts:$mounts, stopped_at:""}')"
+  write_meta "$meta_file" "$meta_json"
+  trap - EXIT
+
+  local st="stopped"
+  if [ -n "$existing_row" ]; then
+    local raw_st
+    raw_st="$(printf '%s' "$existing_row" | jq -r '.State // "stopped"')"
+    if [ "$raw_st" = "running" ]; then
+      st="running"
+    fi
+  fi
+
+  local has_work_mount
+  has_work_mount="$(printf '%s' "$mounts" | jq -r 'any(.[]; ((.volume // false) | not) and (.target == "/work"))')"
+
+  if [ "$st" != "running" ]; then
+    local run_args=("$name" --no-graphics)
+    while IFS=$'\t' read -r m_src m_tgt m_ro; do
+      [ -n "$m_src" ] && [ -n "$m_tgt" ] || continue
+      local share_name
+      share_name="$(basename "$m_tgt")"
+      [ -n "$share_name" ] && [ "$share_name" != "/" ] || continue
+      if [ "$m_ro" = "true" ]; then
+        run_args+=(--dir "${share_name}:${m_src}:ro")
+      else
+        run_args+=(--dir "${share_name}:${m_src}")
+      fi
+    done <<<"$(printf '%s' "$mounts" | jq -r '.[] | select((.volume // false) | not) | [(.source // ""), (.target // ""), ((.readonly // false) | tostring)] | @tsv')"
+
+    local log_file="$LOG_DIR/$name.log"
+    nohup tart run "${run_args[@]}" </dev/null >>"$log_file" 2>&1 &
+  fi
+
+  wait_guest_ready "$name"
+  ensure_guest_node "$name" "$host_key_sha" "$tz" "$has_work_mount"
+
+  jq -nc --arg name "$name" '{name:$name, state:"running"}'
+}
+
+cmd_stop() {
+  require_bin tart
+  require_bin jq
+  local req name meta_file list_json row st now_utc
+  req="$(cat)"
+  name="$(printf '%s' "$req" | jq -r '.name // empty')"
+  [ -n "$name" ] || die "stop requires non-empty name"
+
+  meta_file="$META_DIR/$name.json"
+  list_json="$(tart_list_json)"
+  row="$(vm_row_from_json "$list_json" "$name")"
+
+  if [ -n "$row" ]; then
+    local cfg_json
+    cfg_json="$(tart_get_json "$name")"
+    if ! meta_matches_cfg "$cfg_json" "$meta_file"; then
+      die "Tart VM '$name' does not match op metadata; refusing to stop unmanaged VM"
+    fi
+    st="$(printf '%s' "$row" | jq -r '.State // "stopped"')"
+    if [ "$st" = "running" ]; then
+      tart stop "$name" >/dev/null 2>&1 || die "tart stop $name failed"
+    fi
+    now_utc="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    local updated
+    updated="$(jq -c --arg ts "$now_utc" '.stopped_at = $ts' "$meta_file")"
+    write_meta "$meta_file" "$updated"
+  fi
+
+  jq -nc --arg name "$name" '{name:$name, state:"stopped"}'
+}
+
+cmd_destroy() {
+  require_bin tart
+  require_bin jq
+  local req name meta_file list_json row st
+  req="$(cat)"
+  name="$(printf '%s' "$req" | jq -r '.name // empty')"
+  [ -n "$name" ] || die "destroy requires non-empty name"
+
+  meta_file="$META_DIR/$name.json"
+  list_json="$(tart_list_json)"
+  row="$(vm_row_from_json "$list_json" "$name")"
+
+  if [ -n "$row" ]; then
+    local cfg_json
+    cfg_json="$(tart_get_json "$name")"
+    if ! meta_matches_cfg "$cfg_json" "$meta_file"; then
+      die "Tart VM '$name' does not match op metadata; refusing to destroy unmanaged VM"
+    fi
+    st="$(printf '%s' "$row" | jq -r '.State // "stopped"')"
+    if [ "$st" = "running" ]; then
+      tart stop "$name" >/dev/null 2>&1 || true
+    fi
+    tart delete "$name" >/dev/null 2>&1 || die "tart delete $name failed"
+  fi
+  rm -f "$meta_file"
+
+  jq -nc --arg name "$name" '{name:$name, destroyed:true}'
+}
+
+cmd_status() {
+  require_bin tart
+  require_bin jq
+  local req name meta_file list_json row st image labels cpus mem_bytes cfg_json
+  req="$(cat)"
+  name="$(printf '%s' "$req" | jq -r '.name // empty')"
+  [ -n "$name" ] || die "status requires non-empty name"
+
+  meta_file="$META_DIR/$name.json"
+  list_json="$(tart_list_json)"
+  row="$(vm_row_from_json "$list_json" "$name")"
+
+  if [ -z "$row" ] || [ ! -f "$meta_file" ]; then
+    exit 4
+  fi
+  cfg_json="$(tart_get_json "$name")"
+  if ! meta_matches_cfg "$cfg_json" "$meta_file"; then
+    exit 4
+  fi
+  st="$(printf '%s' "$row" | jq -r 'if .State == "running" then "running" else "stopped" end')"
+
+  image="$(jq -r '.image // empty' "$meta_file")"
+  labels="$(jq -c '.labels // {}' "$meta_file")"
+
+  cpus="$(printf '%s' "$cfg_json" | jq -r '.CPU // 0')"
+  local mem_mb
+  mem_mb="$(printf '%s' "$cfg_json" | jq -r '.Memory // 0')"
+  mem_bytes=$(( mem_mb * 1024 * 1024 ))
+
+  jq -nc \
+    --arg name "$name" \
+    --arg state "$st" \
+    --arg image "$image" \
+    --argjson cpus "$cpus" \
+    --argjson memory_bytes "$mem_bytes" \
+    --argjson labels "$labels" \
+    '{name:$name, state:$state, image:$image, cpus:$cpus, memory_bytes:$memory_bytes, labels:$labels}'
+}
+
+cmd_list() {
+  require_bin tart
+  require_bin jq
+  local req label_filter
+  req="$(cat)"
+  label_filter="$(printf '%s' "$req" | jq -r '.label // empty')"
+
+  local tart_json
+  tart_json="$(tart_list_json)"
+
+  if [ ! -d "$META_DIR" ]; then
+    printf '[]\n'
+    return 0
+  fi
+
+  local items=()
+  local meta_file
+  shopt -s nullglob
+  for meta_file in "$META_DIR"/*.json; do
+    local name image labels row state finished_at cfg_json
+    name="$(jq -r '.name // empty' "$meta_file")"
+    [ -n "$name" ] || continue
+    row="$(vm_row_from_json "$tart_json" "$name")"
+    [ -n "$row" ] || continue
+    cfg_json="$(tart_get_json "$name")"
+    if ! meta_matches_cfg "$cfg_json" "$meta_file"; then
+      continue
+    fi
+    labels="$(jq -c '.labels // {}' "$meta_file")"
+    if [ -n "$label_filter" ]; then
+      if ! printf '%s' "$labels" | jq -e --arg k "$label_filter" 'has($k)' >/dev/null 2>&1; then
+        continue
+      fi
+    fi
+    image="$(jq -r '.image // empty' "$meta_file")"
+    if [ "$(printf '%s' "$row" | jq -r '.State // "stopped"')" = "running" ]; then
+      state="running"
+      finished_at=""
+    else
+      state="exited"
+      finished_at="$(jq -r '.stopped_at // empty' "$meta_file")"
+    fi
+    items+=("$(jq -nc \
+      --arg name "$name" \
+      --arg state "$state" \
+      --arg image "$image" \
+      --arg finished_at "$finished_at" \
+      --argjson labels "$labels" \
+      '{name:$name, state:$state, image:$image, labels:$labels, finished_at:$finished_at}')")
+  done
+  shopt -u nullglob
+
+  if [ "${#items[@]}" -eq 0 ]; then
+    printf '[]\n'
+  else
+    printf '%s\n' "${items[@]}" | jq -sc '.'
+  fi
+}
+
+cmd_pipe() {
+  require_bin tart
+  local name="${1:-}"
+  shift || true
+  [ -n "$name" ] || die "pipe requires <name>"
+  local attach=""
+  for arg in "$@"; do
+    if [ "$arg" = "--attach" ]; then
+      attach="--attach"
+    fi
+  done
+  if [ -n "$attach" ]; then
+    exec tart exec -i "$name" /usr/local/bin/op node pipe --attach
+  else
+    exec tart exec -i "$name" /usr/local/bin/op node pipe
+  fi
+}
+
+verb="${1:-}"
+shift || true
+case "$verb" in
+  info)    cmd_info ;;
+  build)   cmd_build ;;
+  up)      cmd_up ;;
+  stop)    cmd_stop ;;
+  destroy) cmd_destroy ;;
+  status)  cmd_status ;;
+  list)    cmd_list ;;
+  pipe)    cmd_pipe "$@" ;;
+  *)       die "unknown verb: $verb (expected info|build|up|stop|destroy|status|list|pipe)" ;;
+esac

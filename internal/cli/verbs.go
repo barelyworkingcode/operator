@@ -9,6 +9,7 @@ import (
 	"barelyworkingcode/operator/internal/cli/base"
 	clicancel "barelyworkingcode/operator/internal/cli/cancel"
 	"barelyworkingcode/operator/internal/cli/chief"
+	"barelyworkingcode/operator/internal/cli/cp"
 	"barelyworkingcode/operator/internal/cli/events"
 	"barelyworkingcode/operator/internal/cli/gitcred"
 	"barelyworkingcode/operator/internal/cli/goal"
@@ -19,17 +20,19 @@ import (
 	"barelyworkingcode/operator/internal/cli/observe"
 	"barelyworkingcode/operator/internal/cli/page"
 	"barelyworkingcode/operator/internal/cli/pair"
+	"barelyworkingcode/operator/internal/cli/port"
 	projectcli "barelyworkingcode/operator/internal/cli/project"
 	"barelyworkingcode/operator/internal/cli/release"
 	"barelyworkingcode/operator/internal/cli/resume"
+	"barelyworkingcode/operator/internal/cli/schedule"
 	"barelyworkingcode/operator/internal/cli/secret"
 	"barelyworkingcode/operator/internal/cli/self"
 	"barelyworkingcode/operator/internal/cli/send"
 	servicecli "barelyworkingcode/operator/internal/cli/service"
 	"barelyworkingcode/operator/internal/cli/setup"
+	"barelyworkingcode/operator/internal/cli/snapshot"
 	"barelyworkingcode/operator/internal/cli/start"
 	"barelyworkingcode/operator/internal/cli/stats"
-	tmplcli "barelyworkingcode/operator/internal/cli/template"
 	"barelyworkingcode/operator/internal/cli/tool"
 	topiccli "barelyworkingcode/operator/internal/cli/topic"
 	"barelyworkingcode/operator/internal/cli/trace"
@@ -52,7 +55,6 @@ func Verbs(deps base.Deps) []base.Verb {
 		},
 		usage.Verb(deps),
 		agent.Verb(deps),
-		tmplcli.Verb(deps, host.TemplateApply),
 		host.Verb(deps),
 		secret.Verb(deps),
 		release.Verb(deps),
@@ -62,8 +64,12 @@ func Verbs(deps base.Deps) []base.Verb {
 		servicecli.Verb(deps),
 		setup.Verb(deps),
 		page.Verb(deps),
+		cp.Verb(deps),
 		chief.Verb(deps),
 		goal.Verb(deps),
+		schedule.Verb(deps),
+		snapshot.Verb(deps),
+		port.Verb(deps),
 		topiccli.Verb(deps), // reaches the node on every sub-verb, so the node refuses a worker and logs the decision
 		clinode.Verb(deps),
 		gitcred.Verb(deps),

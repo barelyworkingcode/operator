@@ -56,14 +56,22 @@ func (m *Manager) wait(ctx context.Context, req serve.Request, st *serve.Stream)
 	if err != nil {
 		return nil, err
 	}
-	terminal := isTerminalSession(rec)
 	a, err := adapterOf(rec)
 	if err != nil {
 		return nil, err
 	}
+	res, err := m.waitFor(ctx, rec, a, st.Event, st.Done())
+	if err != nil || res == nil {
+		return nil, err
+	}
+	return *res, nil
+}
 
+// waitFor is the wait loop; emit gets each event and a closed done ends it with no result.
+func (m *Manager) waitFor(ctx context.Context, rec *Record, a adapter.Adapter, emit func(any) error, done <-chan struct{}) (*WaitResult, error) {
+	terminal := isTerminalSession(rec)
 	start := rec.Status()
-	if err := st.Event(StatusEvent{Kind: "status", State: start.State, Reason: start.Reason, Seq: start.Seq}); err != nil {
+	if err := emit(StatusEvent{Kind: "status", State: start.State, Reason: start.Reason, Seq: start.Seq}); err != nil {
 		return nil, err
 	}
 	eventsPath := filepath.Join(rec.Dir(), eventsFile)
@@ -86,7 +94,7 @@ func (m *Manager) wait(ctx context.Context, req serve.Request, st *serve.Stream)
 			if ev.Kind == EventState && ev.State == Stalled {
 				sawStall = true
 			}
-			if err := st.Event(json.RawMessage(line)); err != nil {
+			if err := emit(json.RawMessage(line)); err != nil {
 				return nil, err
 			}
 		}
@@ -125,13 +133,13 @@ func (m *Manager) wait(ctx context.Context, req serve.Request, st *serve.Stream)
 				res.Questions = rec.Pending()
 			}
 			res.Stall = stallOf(cur)
-			return res, nil
+			return &res, nil
 		}
 		select {
 		case <-changed:
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-st.Done():
+		case <-done:
 			return nil, nil
 		}
 	}

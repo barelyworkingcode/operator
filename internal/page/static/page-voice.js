@@ -12,6 +12,12 @@ const opVoice=(()=>{
   const mics=[], speakers=[];
   let stopPlayer=null;
 
+  // The iOS app's on-device dictation and speech: the page posts `voice` commands and the app answers with `op-host-stt` / `op-host-tts`.
+  const hostVoice=()=>!!(window.opHost && window.opHost.voice===true && window.webkit && webkit.messageHandlers && webkit.messageHandlers.opHost);
+  const hostPost=(command,text)=>webkit.messageHandlers.opHost.postMessage(text===undefined ? {type:"voice",command} : {type:"voice",command,text});
+  let hostMic=null, hostSpk=null;
+  const HOST_TTS_MAX=65536;
+
   const micOK=()=>!!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   const errText=e=>(e && e.message) ? String(e.message) : "The service could not be reached.";
   const CANCELLED={cancelled:true};
@@ -143,8 +149,8 @@ const opVoice=(()=>{
 
   // ----- mic -----
   function micSync(s){
-    const entry=svc[STT];
-    if(!entry || !micOK()){ if(s.btn){ if(s.rec) { try{ s.rec.stop(); }catch(e){} s.rec=null; } if(s.ctl) s.ctl.cancel(); s.btn.remove(); s.btn=null; } return; }
+    const host=hostVoice(), entry=host ? {} : svc[STT];
+    if(!entry || (!host && !micOK())){ if(s.btn){ if(s.rec) { try{ s.rec.stop(); }catch(e){} s.rec=null; } if(s.ctl) s.ctl.cancel(); s.btn.remove(); s.btn=null; } return; }
     if(!s.btn){
       const b=document.createElement("button");
       b.type="button"; b.className="btn imgbtn iconbtn micbtn"; b.dataset.state="idle"; b.setAttribute("aria-label","Dictate");
@@ -165,7 +171,43 @@ const opVoice=(()=>{
     s.err.textContent=msg||"";
   }
   function micIdle(s){ if(s.btn){ s.btn.dataset.state="idle"; s.btn.removeAttribute("data-frames"); } s.ctl=null; s.rec=null; }
+  function hostMicIdle(s){ if(hostMic===s) hostMic=null; if(s.btn) s.btn.dataset.state="idle"; }
+  // The text this dictation wrote sits at [liveStart, liveStart+liveLen) of the box.
+  function hostMicWrite(s,text){
+    const ta=s.ta, v=ta.value, at=s.liveStart;
+    const w=text && at>0 && !/\s/.test(v[at-1]) ? " "+text : text;
+    ta.value=v.slice(0,at)+w+v.slice(at+s.liveLen);
+    ta.setSelectionRange(at+w.length,at+w.length);
+    s.liveLen=w.length; s.liveText=w;
+    ta.dispatchEvent(new Event("input",{bubbles:true}));
+  }
+  function hostMicTap(s){
+    const st=s.btn.dataset.state;
+    if(st==="recording"){ hostPost("sttStop"); s.btn.dataset.state="working"; return; }
+    if(st==="working"){
+      hostPost("sttCancel");
+      if(s.ta.value.slice(s.liveStart,s.liveStart+s.liveLen)===s.liveText) hostMicWrite(s,"");
+      hostMicIdle(s);
+      return;
+    }
+    micError(s,"");
+    if(hostMic && hostMic!==s) hostMicIdle(hostMic);
+    hostMic=s; s.liveStart=s.ta.selectionStart; s.liveLen=0; s.liveText="";
+    hostPost("sttStart");
+    micWatch();
+    s.btn.dataset.state="recording";
+  }
+  document.addEventListener("op-host-stt",ev=>{
+    const s=hostMic, d=ev.detail||{};
+    if(!s||!s.btn) return;
+    if(d.state==="error"){ micError(s,d.error); hostMicIdle(s); return; }
+    if(d.state!=="recording" && d.state!=="done") return;
+    if(s.ta.value.slice(s.liveStart,s.liveStart+s.liveLen)!==s.liveText){ hostPost("sttCancel"); hostMicIdle(s); return; }
+    hostMicWrite(s,String(d.text||""));
+    if(d.state==="done") hostMicIdle(s);
+  });
   async function micTap(s){
+    if(hostVoice()){ hostMicTap(s); return; }
     const b=s.btn, entry=svc[STT];
     if(!b||!entry) return;
     const st=b.dataset.state;
@@ -210,8 +252,9 @@ const opVoice=(()=>{
   // the new form adopts it: the live state follows the visible button and box.
   const micSlots=new Map();
   let watch=null;
-  function micBusy(s){ return !!(s.rec||s.ctl); }
+  function micBusy(s){ return !!(s.rec||s.ctl||hostMic===s); }
   function micAbort(s){
+    if(hostMic===s){ hostPost("sttCancel"); hostMic=null; }
     if(s.rec){ try{ s.rec.stop(); }catch(e){} s.rec=null; }
     if(s.ctl){ s.ctl.cancel(); s.ctl=null; }
     s.run=(s.run||0)+1;
@@ -251,10 +294,10 @@ const opVoice=(()=>{
 
   // ----- speaker -----
   function spkSync(s){
-    const entry=svc[TTS];
+    const host=hostVoice(), entry=host ? {} : svc[TTS], n=new TextEncoder().encode(s.text).length;
     const outType=entry && (entry.out||[]).find(t=>typeof t==="string" && t.startsWith("audio/"));
     const max=entry && (entry.limits||{}).max_input_bytes;
-    const fits=entry && outType && new TextEncoder().encode(s.text).length<=(max>0?max:INLINE_MAX);
+    const fits=host ? n<=HOST_TTS_MAX : entry && outType && n<=(max>0?max:INLINE_MAX);
     if(!fits){ if(s.btn){ if(s.stop) s.stop(); s.btn.remove(); s.btn=null; if(s.err) s.err.remove(); s.err=null; } return; }
     s.outType=outType;
     if(!s.btn){
@@ -285,7 +328,22 @@ const opVoice=(()=>{
     const p=a.play(); if(p && p.catch) p.catch(()=>{});
     return {a,silence};
   }
+  function hostSpkIdle(s){ if(hostSpk===s) hostSpk=null; if(s.btn) s.btn.dataset.state="idle"; }
+  function hostSpkTap(s){
+    if(s.btn.dataset.state==="playing"){ hostPost("ttsStop"); hostSpkIdle(s); return; }
+    spkError(s,"");
+    if(hostSpk) hostSpkIdle(hostSpk);
+    hostSpk=s; s.btn.dataset.state="playing";
+    hostPost("ttsSpeak",s.text);
+  }
+  document.addEventListener("op-host-tts",ev=>{
+    const s=hostSpk, d=ev.detail||{};
+    if(!s) return;
+    hostSpkIdle(s);
+    if(d.state==="error") spkError(s,d.error);
+  });
   async function spkTap(s){
+    if(hostVoice()){ hostSpkTap(s); return; }
     const b=s.btn, entry=svc[TTS];
     if(!b||!entry) return;
     if(b.dataset.state!=="idle"){ if(s.stop) s.stop(); return; }

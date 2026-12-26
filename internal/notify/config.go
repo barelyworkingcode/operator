@@ -29,11 +29,15 @@ type Config struct {
 	Device string `json:"device,omitempty"`
 	// NodeDown controls node-down notifications; unset or true sends them, false turns them off.
 	NodeDown *bool `json:"node_down,omitempty"`
+	// APNs turns on with ApnsKeyID; the key itself is the secret apns-key. ApnsURL replaces both Apple endpoints.
+	ApnsKeyID  string `json:"apns_key_id,omitempty"`
+	ApnsTeamID string `json:"apns_team_id,omitempty"`
+	ApnsURL    string `json:"apns_url,omitempty"`
 }
 
 const maxDeviceName = 25
 
-var configKeys = []string{"kind", "quiet", "pushover_url", "classes", "device", "node_down"}
+var configKeys = []string{"kind", "quiet", "pushover_url", "classes", "device", "node_down", "apns_key_id", "apns_team_id", "apns_url"}
 
 func ConfigPath(stateDir string) string { return filepath.Join(stateDir, configFile) }
 
@@ -69,7 +73,7 @@ func LoadConfig(stateDir string) (Config, bool, error) {
 	slices.Sort(names)
 	for _, k := range names {
 		if !slices.Contains(configKeys, k) {
-			return c, false, fmt.Errorf("%s: unknown key %q; the keys are kind, quiet, pushover_url, classes, device and node_down", path, k)
+			return c, false, fmt.Errorf("%s: unknown key %q; the keys are kind, quiet, pushover_url, classes, device, node_down, apns_key_id, apns_team_id and apns_url", path, k)
 		}
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
@@ -101,6 +105,9 @@ func LoadConfig(stateDir string) (Config, bool, error) {
 		if err := validDevice(c.Device); err != nil {
 			return c, false, fmt.Errorf("%s: %w", path, err)
 		}
+	}
+	if err := c.validAPNs(); err != nil {
+		return c, false, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, true, nil
 }

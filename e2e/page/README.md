@@ -13,6 +13,15 @@ page.Views(t, func(t *testing.T, v *page.View) {         // subtests phone and t
 })
 ```
 
+Waits and frames: `tab.Wait` polls on animation frames, so it sees what was painted. `tab.WaitSel` (element presence)
+and `tab.Settled` poll on a timer instead (50 ms), because presence and layout settle are DOM state a page with no
+frames must still reach. `tab.WaitTimer` is `Wait` with timer polling, for a predicate that must be read without a
+frame. `tab.Tap`/`Click`/`Press` are plain Playwright actionability: no forced retry. The page mirrors this split:
+`layout()` marks a pass painted on the second frame, but a 1 s timer fallback runs the same paint work and marks it
+painted when no frame comes, only after the work succeeds; the store flushes subscribers on a frame, with the same
+1 s timer fallback. A headless page under load produces no frames, so a test that needs frames must not rely on
+`Wait` alone.
+
 A failed command fails the test with the path of a screenshot and the DOM, under `/t/page-artifacts/<test>/` in the box.
 
 Guide: [docs/testing-page.md](../../docs/testing-page.md). Rules: the state is set and confirmed with CLI verbs through `fx`; the display is read from the DOM; unique names
@@ -30,6 +39,8 @@ Double click (story 37, tablet only): `tab.DblClick(sel)` is a mouse double clic
 Mockup frames (story 31): `tab.FrameEval(match, expr, &v)` evaluates in the first frame whose URL contains match (the mockup frame is sandboxed and cross-site, so only the driver reads it). `tab.Scheme("dark")` sets the system colour scheme of the page and its frames; a mockup follows it, not the page's own theme setting.
 
 Init script (story 32): `tab.InitScript(script)` adds JS that runs before the page's scripts on every later load; follow it with `Reload`. Used to stand in for the microphone (`getUserMedia`) that headless WebKit lacks.
+`tab.MacHost(t)` installs the macOS host stub for the next `Reload` and records messages in `window.__hostPosts`.
+`tab.IOSHost(t)` does the same for the iOS host; `tab.IOSHost(t, true)` adds `voice: true` to `window.opHost`.
 
 Chromium (story 34): `page.Main(m, page.Chromium)` launches Chromium instead of WebKit, and the runner builds the Chromium image for it. Only `e2e/page/serial/passkey` may use it (lint fails the identifier `Chromium` anywhere else). `tab.WebAuthn(t)` adds a virtual authenticator over CDP that approves every ceremony. `v.OpenURL(t, url)` is a fresh context at the view that loads url and does not wait for `#ws` (a device link); `v.OpenURLClocked` is the same with the browser clock installed for `tab.Clock`. A passkey's relying-party id must be a domain: open the link as `http://localhost:<page port>` (`op owner passkey --base`).
 Requests (story 42): `tab.Requests()` is every URL the tab asked for since it opened, to count requests to a host that must not be reached.

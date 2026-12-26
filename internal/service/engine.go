@@ -117,6 +117,9 @@ func (e *Engine) submit(_ context.Context, req serve.Request) (any, error) {
 	if err := decode(req.Params, &p); err != nil {
 		return nil, err
 	}
+	if err := e.store.checkWorker(req.Caller, p); err != nil {
+		return nil, err
+	}
 	entry, ok, err := e.store.Find(p.Interface)
 	if err != nil {
 		telemetry.LogOp(e.log, "error", "service.submit", err)
@@ -529,6 +532,33 @@ func (e *Engine) result(ctx context.Context, req serve.Request) (any, error) {
 		}
 	}
 	return e.answer(t, p.Offset)
+}
+
+// RunText runs a service of this node on text and waits for its answer. The job ends when ctx does. The error holds the
+// job's reason and not its message, which can quote the input.
+func (e *Engine) RunText(ctx context.Context, iface, text string) (string, error) {
+	call := func(params any) serve.Request {
+		b, _ := json.Marshal(params)
+		return serve.Request{Params: b, Caller: protocol.Caller{Role: protocol.RoleChief, Internal: true}}
+	}
+	res, err := e.submit(ctx, call(SubmitParams{Interface: iface, Type: "text/plain", Out: "text/plain", Size: int64(len(text)), Data: []byte(text)}))
+	if err != nil {
+		return "", err
+	}
+	id := res.(SubmitResult).Job
+	defer func() { _, _ = e.cancel(context.WithoutCancel(ctx), call(CancelParams{Job: id})) }()
+	for {
+		res, err := e.result(ctx, call(ResultParams{Job: id, WaitS: MaxWaitS}))
+		if err != nil {
+			return "", err
+		}
+		switch a := res.(ResultAnswer); {
+		case a.State == StateDone:
+			return string(a.Data), nil
+		case terminal(a.State):
+			return "", fmt.Errorf("service %s: the job failed: %s", iface, a.Reason)
+		}
+	}
 }
 
 var errPollEnded = fmt.Errorf("poll ended")

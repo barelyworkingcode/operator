@@ -80,17 +80,26 @@ func (b *Tab) Wait(t testing.TB, expr string, arg any) {
 	b.cmd(t, map[string]any{"cmd": "wait", "expr": expr, "arg": arg})
 }
 
+// WaitTimer is Wait polling on a timer instead of animation frames, for a predicate a page with no frames must still reach.
+func (b *Tab) WaitTimer(t testing.TB, expr string, arg any) {
+	t.Helper()
+	b.cmd(t, map[string]any{"cmd": "wait", "expr": expr, "arg": arg, "polling": 50})
+}
+
 // Settled waits until the page's layout has settled: the last layout pass ran and neither the resize nor the mode timer is pending
 // (window.opLayoutSettled, #ws data-layout). Call it after anything that lays out, before reading geometry.
 func (b *Tab) Settled(t testing.TB) {
 	t.Helper()
-	b.Wait(t, "(_) => !!window.opLayoutSettled && window.opLayoutSettled()", true)
+	// Poll on a timer: a layout settles on a timer fallback when no animation frame comes, so the wait must
+	// re-read the predicate without one. Other waits keep frame polling, which sees what was painted.
+	b.cmd(t, map[string]any{"cmd": "wait", "expr": "(_) => !!window.opLayoutSettled && window.opLayoutSettled()", "arg": true, "polling": 50})
 }
 
-// WaitSel waits until sel matches an element.
+// WaitSel waits until sel matches an element. Presence is DOM state, so poll on a timer: a page with no
+// animation frames still gains elements, and frame polling would never re-read the predicate.
 func (b *Tab) WaitSel(t testing.TB, sel string) {
 	t.Helper()
-	b.Wait(t, "(s) => !!document.querySelector(s)", sel)
+	b.cmd(t, map[string]any{"cmd": "wait", "expr": "(s) => !!document.querySelector(s)", "arg": sel, "polling": 50})
 }
 
 // WaitText waits until an element matching sel has text containing want.
@@ -274,5 +283,34 @@ func (b *Tab) OpenPanes(t testing.TB, ids ...string) {
 }
 
 // Close ends the tab's browser context now. A test that reopens the page several times closes the old tab first: each context is a
-// web process with dozens of threads, and a worker container allows 1024 processes and threads in all. A second close, at cleanup, is harmless.
+// web process with dozens of threads, and a worker container allows 2048 processes and threads in all. A second close, at cleanup, is harmless.
 func (b *Tab) Close() { drv.do(map[string]any{"cmd": "close", "tab": b.id}) }
+
+// MacHost installs the macOS host stub for the next load and records posts in window.__hostPosts.
+// A solo ref makes it the host of a single-session window.
+func (b *Tab) MacHost(t testing.TB, solo ...string) {
+	t.Helper()
+	soloJS := ""
+	if len(solo) > 0 {
+		soloJS = "window.opHost.solo = " + JS(solo[0]) + ";"
+	}
+	b.InitScript(t, `
+		window.opHost = {platform: "macos", version: 4};`+soloJS+`
+		window.webkit = {messageHandlers: {opHost: {
+			postMessage: m => (window.__hostPosts = window.__hostPosts || []).push(m)
+		}}};`)
+}
+
+// IOSHost installs the iOS host stub for the next load and records posts in window.__hostPosts. voice true adds the host's voice flag.
+func (b *Tab) IOSHost(t testing.TB, voice ...bool) {
+	t.Helper()
+	voiceFlag := ""
+	if len(voice) > 0 && voice[0] {
+		voiceFlag = ", voice: true"
+	}
+	b.InitScript(t, `
+		Object.defineProperty(window, "opHost", {value: Object.freeze({platform: "ios", version: 1`+voiceFlag+`})});
+		window.webkit = {messageHandlers: {opHost: {
+			postMessage: m => (window.__hostPosts = window.__hostPosts || []).push(m)
+		}}};`)
+}

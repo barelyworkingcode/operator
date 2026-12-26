@@ -15,9 +15,9 @@ import (
 // Value is a secret value from the chief.
 type Value = chiefpin.Secret
 
-// ownName is a secret that belongs to this machine and never moves: the page keys and the krun channel keys.
+// ownName is a secret that belongs to this machine and never moves: the page keys.
 func ownName(name string) bool {
-	return name == "page-key" || name == "page-session-key" || strings.HasPrefix(name, "op-channel-")
+	return name == "page-key" || name == "page-session-key"
 }
 
 type store struct {

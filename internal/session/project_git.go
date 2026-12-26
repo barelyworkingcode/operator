@@ -75,7 +75,12 @@ func projectCheckout(ctx context.Context, state, name, dir string, source projec
 }
 
 func useExistingCheckout(ctx context.Context, dest string, source project.Git, secrets []Secret) (bool, error) {
-	info, err := os.Lstat(dest)
+	// Resolved so a symlinked folder (macOS /work) is used and the size walk reads its contents.
+	dest, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(dest)
 	if err != nil {
 		return false, err
 	}
@@ -116,12 +121,13 @@ func cleanGitURL(raw string) string {
 	return s
 }
 
-// configureGuestClone sets the guest's global GitHub credential helper so agent commands
-// use the session's GH_TOKEN.
+// configureGuestClone sets the guest's global GitHub and Azure DevOps credential helpers so agent
+// commands use the session's GH_TOKEN and ADO_PAT.
 func configureGuestClone(ctx context.Context, dir string) error {
 	for _, args := range [][]string{
 		{"config", "--global", "--replace-all", "credential.helper", ""},
 		{"config", "--global", "--replace-all", "credential.https://github.com.helper", "!op git-credential"},
+		{"config", "--global", "--replace-all", "credential.https://dev.azure.com.helper", "!op git-credential --env ADO_PAT --host dev.azure.com"},
 		{"config", "--global", "--replace-all", "url.https://github.com/.insteadOf", "git@github.com:"},
 		{"config", "--global", "--add", "url.https://github.com/.insteadOf", "ssh://git@github.com/"},
 	} {
@@ -184,6 +190,12 @@ func gitProtocol(raw string) string {
 	return "ssh"
 }
 
+// gitCredentials pairs each Git host op authenticates with the variable that holds its token.
+var gitCredentials = []struct{ env, host string }{
+	{"GH_TOKEN", "github.com"},
+	{"ADO_PAT", "dev.azure.com"},
+}
+
 func hardenedGitConfig(checkout, sourceURL string, secrets []Secret) (args, env []string, err error) {
 	proto := gitProtocol(sourceURL)
 	args = []string{
@@ -193,15 +205,18 @@ func hardenedGitConfig(checkout, sourceURL string, secrets []Secret) (args, env 
 		"-c", "credential.helper=",
 	}
 	var credentialEnv []string
-	for _, s := range secrets {
-		if s.Deliver == DeliverEnv && s.Env == "GH_TOKEN" {
+	for _, c := range gitCredentials {
+		for _, s := range secrets {
+			if s.Deliver != DeliverEnv || s.Env != c.env {
+				continue
+			}
 			op, err := os.Executable()
 			if err != nil {
 				return nil, nil, errors.New("cannot locate the Git credential helper")
 			}
 			quoted := "'" + strings.ReplaceAll(filepath.ToSlash(op), "'", "'\\''") + "'"
-			args = append(args, "-c", "credential.https://github.com.helper=!"+quoted+" git-credential")
-			credentialEnv = []string{"GH_TOKEN=" + s.Value}
+			args = append(args, "-c", "credential.https://"+c.host+".helper=!"+quoted+" git-credential --env "+c.env+" --host "+c.host)
+			credentialEnv = append(credentialEnv, c.env+"="+s.Value)
 			break
 		}
 	}

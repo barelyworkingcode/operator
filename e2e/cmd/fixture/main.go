@@ -31,7 +31,7 @@ func main() {
 	case len(os.Args) >= 2 && os.Args[1] == "login":
 		err = login(os.Args[2:])
 	case len(os.Args) >= 2 && os.Args[1] == "key":
-		err = key()
+		err = key(len(os.Args) == 3 && os.Args[2] == "--chief")
 	case len(os.Args) == 3 && os.Args[1] == "rmdev":
 		err = rmdev(os.Args[2])
 	case len(os.Args) >= 2 && os.Args[1] == "hold":
@@ -43,7 +43,7 @@ func main() {
 	case len(os.Args) >= 2 && os.Args[1] == "down":
 		err = down()
 	default:
-		fmt.Fprintln(os.Stderr, "usage: fixture up [--nodes 3] [--net loop] [--run id] | fixture down | fixture login --home <dir> --key <file> | fixture key (tailscale: prints one join key) | fixture rmdev <hostname> (tailscale: deletes that device) | fixture settle (kills left nodes, stale registry entries and left sessions) | fixture hold --home <dir> (credential on stdin)")
+		fmt.Fprintln(os.Stderr, "usage: fixture up [--nodes 3] [--net loop] [--run id] | fixture down | fixture login --home <dir> --key <file> | fixture key [--chief] (tailscale: prints one join key, tag:op or tag:op-chief) | fixture rmdev <hostname> (tailscale: deletes that device) | fixture settle (kills left nodes, stale registry entries and left sessions) | fixture hold --home <dir> (credential on stdin)")
 		os.Exit(2)
 	}
 	if err != nil {

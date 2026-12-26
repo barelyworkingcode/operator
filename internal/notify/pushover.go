@@ -30,10 +30,13 @@ const (
 )
 
 // ValidPushoverURL accepts https, or http to a loopback address: the POST body carries both secrets.
-func ValidPushoverURL(raw string) error {
+func ValidPushoverURL(raw string) error { return validURL("pushover_url", raw, DefaultPushoverURL) }
+
+// validURL is the rule of the notifier URL keys: https, or http to this machine only.
+func validURL(key, raw, example string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("pushover_url %q is not a URL such as %s", raw, DefaultPushoverURL)
+		return fmt.Errorf("%s %q is not a URL such as %s", key, raw, example)
 	}
 	switch u.Scheme {
 	case "https":
@@ -42,9 +45,9 @@ func ValidPushoverURL(raw string) error {
 		if ip, err := netip.ParseAddr(u.Hostname()); (err == nil && ip.IsLoopback()) || u.Hostname() == "localhost" {
 			return nil
 		}
-		return fmt.Errorf("pushover_url %q would send the token in clear; use https unless the host is this machine", raw)
+		return fmt.Errorf("%s %q would send the token in clear; use https unless the host is this machine", key, raw)
 	}
-	return fmt.Errorf("pushover_url %q must use https", raw)
+	return fmt.Errorf("%s %q must use https", key, raw)
 }
 
 // pushover reads both secrets at each send, so op secret add --replace takes effect at the next one.

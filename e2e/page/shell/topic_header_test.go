@@ -15,13 +15,13 @@ import (
 )
 
 // TestTopicHeader: a topic PM's pane shows its issue as a link with the topic title and chips for project, status and workflow, folded behind a centred handle on its border that pulls the whole block down and folds it up again; a topic
-// with no issue shows a "no issue" chip and no link; a global project links to its issue without a folder;
+// with no issue shows a "no issue" chip and no link; a global Azure DevOps project links to its work item without a folder;
 // a rename shows in the header with a leading ref dropped and the link unchanged; on the phone it does not scroll sideways; on the tablet a double-click on the zoomed pane's head zooms back out. Kind: per view,
 // cross-platform. No fetch is made for it (read from the diff).
 func TestTopicHeader(t *testing.T) {
 	op1 := fx.Load(t).Node(0)
 	global := fx.Name(t, "hdr-global")
-	op1.MustOp(t, "project", "create", global, "--scope", "global", "--git-url", "https://github.com/acme/global.git", "--tool", "claude", "--nodes", "op2")
+	op1.MustOp(t, "project", "create", global, "--scope", "global", "--git-url", "https://dev.azure.com/acme/global/_git/global", "--tool", "claude", "--nodes", "op2")
 	t.Cleanup(func() { op1.Op(t, "project", "rm", global) })
 	var globalTopic struct{ ID, Lead string }
 	op1.MustOpJSON(t, &globalTopic, "topic", "new", fx.Name(t, "hdr-global-title"), "--project", global, "--issue", "2646", "--json")
@@ -132,7 +132,7 @@ func TestTopicHeader(t *testing.T) {
 		var link struct{ Href, Text string }
 		tab.Eval(t, `(() => { const a = `+q(".topichead a.issueref")+`;
 			return {Href: a.getAttribute("href"), Text: a.textContent}; })()`, &link)
-		if link.Href != "https://github.com/acme/global/issues/2646" || link.Text != global+"#2646" {
+		if link.Href != "https://dev.azure.com/acme/global/_workitems/edit/2646" || link.Text != global+"#2646" {
 			t.Errorf("global topic issue link %+v; want %s#2646", link, global)
 		}
 	})

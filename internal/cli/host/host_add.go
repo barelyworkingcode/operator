@@ -3,19 +3,20 @@ package host
 import (
 	"barelyworkingcode/operator/internal/cli/base"
 	"barelyworkingcode/operator/internal/cli/hostenv"
-	tmplcli "barelyworkingcode/operator/internal/cli/template"
 
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 
 	"barelyworkingcode/operator/internal/container"
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mount"
-	"barelyworkingcode/operator/internal/template"
+	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/workers"
 )
 
@@ -32,7 +33,7 @@ func hostAdd(deps base.Deps) func(base.Call) (base.Result, error) {
 			}
 		}()
 		for _, phase := range []func(base.Call) error{
-			p.parse, p.checkFree, p.resolveImage, p.resolveMounts, p.makeVolumes, p.create, p.record,
+			p.parse, p.checkFree, p.resolveMounts, p.makeVolumes, p.create, p.record,
 		} {
 			if err := phase(c); err != nil {
 				return base.Result{}, err
@@ -53,15 +54,15 @@ type hostAddPlan struct {
 	ctx       context.Context
 	rt        container.Runtime
 	name      string
-	tname     string
+	imageRef  string
+	cpus      int
+	memory    string
 	user      []hosts.Mount
 	ephemeral bool
 
-	tmpl     template.Template
-	revision string
-	image    string
-	entry    hosts.Host
-	spec     container.CreateSpec
+	image string
+	entry hosts.Host
+	spec  container.CreateSpec
 
 	made      []string // volumes this call created; a failed add removes them
 	reused    bool
@@ -71,15 +72,25 @@ type hostAddPlan struct {
 
 func (p *hostAddPlan) parse(c base.Call) error {
 	if kind := c.Args[0]; kind != hosts.KindContainer {
-		return base.Usage("use the kind node or container: op container add node "+p.name+", or op container add container "+p.name+" --template <t>",
+		return base.Usage("use the kind node or container: op container add node "+p.name+", or op container add container "+p.name,
 			"host kind %q is not supported", kind)
 	}
 	if err := hosts.ValidName(p.name); err != nil {
 		return base.Usage("run: op help container add", "%v", err)
 	}
-	p.tname = c.Flags["--template"]
-	if _, ok := c.Flags["--template"]; !ok || p.tname == "" {
-		return base.Usage("run: op help container add", "missing flag --template <t>")
+	p.imageRef = c.Flags["--image"]
+	p.memory = c.Flags["--memory"]
+	if v, ok := c.Flags["--cpus"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return base.Usage("run: op help container add", "--cpus %q is not a positive whole number", v)
+		}
+		p.cpus = n
+	}
+	if p.memory != "" {
+		if err := (project.Env{Memory: p.memory}).Validate(); err != nil {
+			return base.Usage("run: op help container add", "--memory: %v", err)
+		}
 	}
 	for _, s := range c.Lists["--mount"] {
 		m, err := mount.Parse(s)
@@ -94,6 +105,9 @@ func (p *hostAddPlan) parse(c base.Call) error {
 		return err
 	}
 	p.rt = rt
+	p.image = cmp.Or(p.imageRef, rt.Name())
+	p.cpus = cmp.Or(p.cpus, project.DefaultEnvCPUs)
+	p.memory = cmp.Or(p.memory, project.DefaultEnvMemory)
 	_, p.ephemeral = c.Flags["--ephemeral"]
 	return nil
 }
@@ -121,46 +135,18 @@ func (p *hostAddPlan) checkFree(base.Call) error {
 	return nil
 }
 
-// resolveImage loads the template and finds its built image.
-func (p *hostAddPlan) resolveImage(base.Call) error {
-	t, err := template.Load(p.deps.StateDir, p.tname)
-	if err != nil {
-		return hostTemplateError(p.tname, err)
-	}
-	revision, image, err := builtImage(p.ctx, p.deps, p.rt, t)
-	if err != nil {
-		return err
-	}
-	p.tmpl, p.revision, p.image = t, revision, image
-	return nil
-}
-
-// builtImage computes the template's revision and checks its image is built.
-func builtImage(ctx context.Context, deps base.Deps, rt container.Runtime, t template.Template) (revision, image string, err error) {
-	img, err := tmplcli.ResolveImage(ctx, deps, rt, t, func(err error) error { return hostTemplateError(t.Name, err) })
-	if err != nil {
-		return "", "", err
-	}
-	if !img.Built {
-		return "", "", base.Failed("run: op template build "+t.Name,
-			"image %s for template %q is not built", img.Image, t.Name)
-	}
-	return img.Rev, img.Image, nil
-}
-
 // resolveMounts checks the user's mounts, then builds the registry entry and the create spec.
 func (p *hostAddPlan) resolveMounts(base.Call) error {
-	t := p.tmpl
 	mounts := p.user
 	if err := checkHostMounts(mounts); err != nil {
 		return err
 	}
 	p.entry = hosts.Host{Name: p.name, Kind: hosts.KindContainer, Container: &hosts.Container{
-		Template: t.Name, TemplateRevision: p.revision, Image: p.image,
-		Lifetime: hosts.Persistent, CPUs: t.CPUs, Memory: t.Memory, Mounts: mounts, NodeMain: true,
+		Image:    p.image,
+		Lifetime: hosts.Persistent, CPUs: p.cpus, Memory: p.memory, Mounts: mounts, NodeMain: true,
 		Runtime: p.rt.Name(),
 	}}
-	spec, hostKey, err := newSpec(p.deps, p.name, p.image, t, mounts)
+	spec, hostKey, err := newSpec(p.deps, p.name, p.image, p.rt.Name(), p.cpus, p.memory, mounts)
 	if err != nil {
 		return err
 	}
@@ -170,12 +156,15 @@ func (p *hostAddPlan) resolveMounts(base.Call) error {
 }
 
 // newSpec builds the create spec of a host: node labels, a new host key and the user's mounts. The caller adds its volumes.
-func newSpec(deps base.Deps, name, image string, t template.Template, mounts []hosts.Mount) (spec container.CreateSpec, hostKey string, err error) {
+func newSpec(deps base.Deps, name, image, rtName string, cpus int, memory string, mounts []hosts.Mount) (spec container.CreateSpec, hostKey string, err error) {
 	labels, err := hostenv.NodeLabels(deps)
 	if err != nil {
 		return spec, "", err
 	}
-	spec = container.CreateSpec{Name: name, Image: image, CPUs: t.CPUs, Memory: t.Memory, Init: true, Labels: labels}
+	spec = container.CreateSpec{Name: name, Image: image, CPUs: cpus, Memory: memory, Init: true, Labels: labels}
+	if image != rtName {
+		labels[container.TemplateLabel] = image // up.template carries the chosen image to the driver
+	}
 	hostKey, spec.HostKeySum = hosts.NewHostKey()
 	for _, m := range mounts {
 		spec.Mounts = append(spec.Mounts, container.Mount{Source: m.Source, Target: m.Target, ReadOnly: m.Mode == "ro"})
@@ -282,16 +271,6 @@ func removeOurVolume(ctx context.Context, rt container.Runtime, vol string) (con
 	return vs, nil
 }
 
-func hostTemplateError(name string, err error) *base.Error {
-	switch {
-	case errors.Is(err, template.ErrNotFound):
-		return &base.Error{Message: err.Error(), Hint: "run: op template ls", Code: base.CodeNotFound}
-	case errors.Is(err, template.ErrInvalidName):
-		return base.Usage("run: op help container add", "%v", err)
-	}
-	return tmplcli.ShowError(name, err)
-}
-
 // checkHostMounts refuses what the runtime would refuse later, and names the path.
 func checkHostMounts(mounts []hosts.Mount) error {
 	targets := map[string]bool{path.Clean(hostenv.HostWork): true}
@@ -315,8 +294,8 @@ func checkHostMounts(mounts []hosts.Mount) error {
 func hostAddText(h hosts.Host, reused bool) string {
 	c := h.Container
 	var b strings.Builder
-	fmt.Fprintf(&b, "added host %s (stopped)\ntemplate: %s\nrevision: %s\nimage: %s\nlifetime: %s\n",
-		h.Name, c.Template, c.TemplateRevision, c.Image, c.Lifetime)
+	fmt.Fprintf(&b, "added host %s (stopped)\nimage: %s\nlifetime: %s\n",
+		h.Name, c.Image, c.Lifetime)
 	if c.Volume != "" {
 		note := "created"
 		if reused {

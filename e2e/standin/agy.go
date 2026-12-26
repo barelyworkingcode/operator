@@ -35,18 +35,6 @@ func agyRemember(id, line string) { appendLine(agyFile(id), line) }
 
 func agyEarlier(id string) []string { return readLines(agyFile(id)) }
 
-func loadAddDirInstructions(dir string) {
-	b, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
-	if err != nil {
-		return
-	}
-	if appendedSet && appended != "" {
-		appended += "\n"
-	}
-	appended += string(b)
-	appendedSet = true
-}
-
 func runAgyModel(args []string) {
 	var model, effort string
 	for i := 0; i < len(args); i++ {
@@ -91,9 +79,6 @@ func runAgy(args []string) {
 		case a == "--conversation" && i+1 < len(args):
 			i++
 			s.id = args[i]
-		case a == "--add-dir" && i+1 < len(args):
-			i++
-			loadAddDirInstructions(args[i])
 		case a == "--model" && i+1 < len(args):
 			i++
 			modelArg = args[i]
@@ -143,7 +128,7 @@ func runAgy(args []string) {
 			} `json:"message"`
 		}
 		if json.Unmarshal(line, &m) == nil && m.Event == "user" {
-			s.turn(unwrap(m.Message.Content))
+			s.turn(unwrap(takeInstructions(m.Message.Content)))
 		}
 	})
 	os.Exit(0)
@@ -364,4 +349,19 @@ func agyTyped(id string) {
 	for _, l := range readLines("standin-typed") {
 		agyLog(id, [2]string{"USER_INPUT", l}, [2]string{"GENERIC", "tool output: " + l}, [2]string{"PLANNER_RESPONSE", "typed: " + l})
 	}
+}
+
+// takeInstructions keeps the <op-instructions> block op puts at the head of an agy process's first message as the
+// appended prompt, and returns the message after it.
+func takeInstructions(content string) string {
+	rest, ok := strings.CutPrefix(content, "<op-instructions>\n")
+	if !ok {
+		return content
+	}
+	brief, msg, ok := strings.Cut(rest, "\n</op-instructions>\n")
+	if !ok {
+		return content
+	}
+	appended, appendedSet = brief, true
+	return msg
 }

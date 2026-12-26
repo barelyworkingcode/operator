@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/serve"
 )
@@ -38,6 +39,7 @@ type viaClient struct {
 	mu    sync.Mutex
 	node1 *EndpointResult
 	cred  string
+	host  string // the node that made this worker container; set instead of node1 and cred
 	idle  []*viaConn
 	seq   int64
 }
@@ -55,9 +57,11 @@ func newViaClient() *viaClient {
 	return v
 }
 
+// HoldParams is node1 with its credential, or host alone. Each form replaces the other.
 type HoldParams struct {
-	Node1      EndpointResult `json:"node1"`
-	Credential string         `json:"credential"` // required: a hold replaces the endpoint and the credential together
+	Node1      EndpointResult `json:"node1,omitzero"`
+	Credential string         `json:"credential,omitempty"` // required with node1: a hold replaces the endpoint and the credential together
+	Host       string         `json:"host,omitempty"`
 }
 
 type HoldResult struct {
@@ -96,8 +100,19 @@ func (s *Service) hold(_ context.Context, req serve.Request) (any, error) {
 		return nil, err
 	}
 	var p HoldParams
-	if err := json.Unmarshal(req.Params, &p); err != nil {
-		return nil, badParams(`mcp.hold params are {"node1": {"name", "addr", "port"}, "credential": "<credential>"}`)
+	var sent struct{ Node1, Credential, Host json.RawMessage } // which keys came, even with an empty value
+	if json.Unmarshal(req.Params, &p) != nil || json.Unmarshal(req.Params, &sent) != nil {
+		return nil, badParams(`mcp.hold params are {"node1": {"name", "addr", "port"}, "credential": "<credential>"} or {"host": "<node>"}`)
+	}
+	if sent.Host != nil {
+		if sent.Node1 != nil || sent.Credential != nil {
+			return nil, badParams("mcp.hold: host goes without node1 and credential")
+		}
+		if hosts.ValidName(p.Host) != nil || p.Host == hosts.Local {
+			return nil, badParams("mcp.hold: host is not a node name")
+		}
+		s.via.hold(p)
+		return HoldResult{Held: true}, nil
 	}
 	if err := validEndpoint(p.Node1); err != nil {
 		return nil, badParams("mcp.hold: " + err.Error())
@@ -158,8 +173,20 @@ func probeVerdict(reached bool, err error) string {
 	return "yes"
 }
 
+// viaDoor admits a local caller and a worker container's node. SessionProject then proves which project the node is for.
+func viaDoor(c protocol.Caller, verb string) error {
+	if c.WorkerNode() {
+		return nil
+	}
+	return localDoor(c, verb)
+}
+
+func noAccess(code string) error {
+	return &protocol.Error{Code: code, Message: "this session has no MCP access", Hint: "relaunch the project: op project launch <project>"}
+}
+
 func (s *Service) viaTools(ctx context.Context, req serve.Request) (any, error) {
-	if err := localDoor(req.Caller, "mcp.via.tools"); err != nil {
+	if err := viaDoor(req.Caller, "mcp.via.tools"); err != nil {
 		return nil, err
 	}
 	var p ViaToolsParams
@@ -174,12 +201,19 @@ func (s *Service) viaTools(ctx context.Context, req serve.Request) (any, error) 
 			return s.tools(ToolsParams{MCP: p.MCP}, project)
 		}
 	}
+	// What this node holds is for its own sessions, never for another node.
+	if req.Caller.WorkerNode() {
+		return nil, noAccess(protocol.CodeForbidden)
+	}
+	if host := s.via.heldHost(); host != "" {
+		return s.relay(ctx, host, "mcp.via.tools", p)
+	}
 	res, _, err := s.via.roundTrip(ctx, s.lis, "list", frameReq{Op: "list", MCP: p.MCP}, s.via.list, true)
 	return res, err
 }
 
 func (s *Service) viaCall(ctx context.Context, req serve.Request) (any, error) {
-	if err := localDoor(req.Caller, "mcp.via.call"); err != nil {
+	if err := viaDoor(req.Caller, "mcp.via.call"); err != nil {
 		return nil, err
 	}
 	var p ViaCallParams
@@ -194,6 +228,12 @@ func (s *Service) viaCall(ctx context.Context, req serve.Request) (any, error) {
 			return s.call(ctx, CallParams{MCP: p.MCP, Tool: p.Tool, Arguments: p.Arguments}, project)
 		}
 	}
+	if req.Caller.WorkerNode() {
+		return nil, noAccess(protocol.CodeForbidden)
+	}
+	if host := s.via.heldHost(); host != "" {
+		return s.relay(ctx, host, "mcp.via.call", p)
+	}
 	res, _, err := s.via.roundTrip(ctx, s.lis, "call", frameReq{Op: "call", MCP: p.MCP, Tool: p.Tool, Arguments: p.Arguments}, s.via.call, false)
 	return res, err
 }
@@ -201,14 +241,22 @@ func (s *Service) viaCall(ctx context.Context, req serve.Request) (any, error) {
 func (v *viaClient) hold(p HoldParams) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	n := p.Node1
-	v.node1 = &n
-	v.cred = p.Credential
+	v.node1, v.cred, v.host = nil, p.Credential, p.Host
+	if p.Host == "" {
+		n := p.Node1
+		v.node1 = &n
+	}
 	// A connection made under the old endpoint or credential must not serve the new one.
 	for _, c := range v.idle {
 		_ = c.c.Close()
 	}
 	v.idle = nil
+}
+
+func (v *viaClient) heldHost() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.host
 }
 
 func (v *viaClient) snapshotEndpoint() (*EndpointResult, bool) {
@@ -310,7 +358,7 @@ func (v *viaClient) roundTrip(ctx context.Context, lis *listener, op string, rq 
 	for attempt := 0; ; attempt++ {
 		c, n, cred, ok := v.take()
 		if !ok {
-			return nil, false, &protocol.Error{Code: protocol.CodeFailed, Message: "this node holds no credential for node1", Hint: "relaunch the project: op project launch <project>"}
+			return nil, false, noAccess(protocol.CodeFailed)
 		}
 		fresh := c == nil
 		if fresh {

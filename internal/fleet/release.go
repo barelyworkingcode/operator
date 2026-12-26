@@ -10,7 +10,6 @@ import (
 
 	"barelyworkingcode/operator/internal/buildinfo"
 	"barelyworkingcode/operator/internal/chiefpin"
-	"barelyworkingcode/operator/internal/protocol"
 	"barelyworkingcode/operator/internal/release"
 	"barelyworkingcode/operator/internal/zero"
 )
@@ -34,7 +33,6 @@ type Upgrader interface {
 // startVer is set by the first refreshLinux (the Linux build is the running version) or stageRelease (a
 // different build found) and cleared when stageRelease errs. installing holds the ready gate while
 // startVer != "" and either !checked or the swap has not started (Upgrade.Waiting() == startVer).
-// rebuilt is the one-shot for the first template rebuild.
 func (s *Service) checkRelease(ctx context.Context, zc *zero.Client) error {
 	rerr := s.refreshLinux(ctx, zc)
 	s.mu.Lock()
@@ -168,9 +166,6 @@ func (s *Service) StageOwn(ctx context.Context) error {
 	if _, pinned, _ := chiefpin.Pinned(s.o.StateDir); s.o.Upgrade != nil && !pinned {
 		store := release.New(s.o.StateDir)
 		err = errors.Join(s.stageOwn(ctx, store), s.refreshOwnLinux(ctx, store))
-	}
-	if err == nil && !chiefpin.IsContainerNode() && s.srv != nil && slices.Contains(s.srv.NodeRoles(), protocol.NodeRoleChief) {
-		s.maybeRebuild(false, false)
 	}
 	return err
 }

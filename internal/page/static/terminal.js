@@ -22,7 +22,21 @@ function el(tag, cls, text){ const e = document.createElement(tag); if(cls) e.cl
 function fromB64(s){ const b = atob(s), u = new Uint8Array(b.length); for(let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
 function toB64(u){ let s = ""; for(let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); }
 
+// The Mac host (opHost.version 2) draws a live terminal itself: the page keeps an empty slot and reports its rect.
+const NATIVE = !!(window.opHost && window.opHost.version >= 2 && window.webkit && webkit.messageHandlers.opHost);
+// Page overlays the native terminals would be drawn over.
+const OCCLUDERS = '#ws[data-drawer], .scrim, #hmenu, .pickback, .zoom, .dragghost, #keysPanel:not([hidden]), .mark-detail:not([hidden]), section.panel, dialog[open], #modeview:not([hidden])';
+
+function createNative(s){
+  const v = {sid: s.id, node: s.node, name: s.name, dead: false, input: false, stream: null, term: null, native: true};
+  v.root = el("div", "tview");
+  v.screen = el("div", "term native-term-slot");
+  v.screen.dataset.term = "native"; v.screen.dataset.session = s.node + "/" + s.name;
+  v.root.append(v.screen);
+  return v;
+}
 function create(s, api){
+  if(NATIVE) return createNative(s);
   const v = {sid: s.id, node: s.node, name: s.name, dead: false, input: false, stream: null, term: null,
     fit: {on: false, cols: 0, rows: 0, sends: 0}, fitTimer: null, ro: null};
   v.root = el("div", "tview");
@@ -206,9 +220,34 @@ function active(node){ const v = [...views.values()].find(x => x.root.contains(n
 function refit(sid){
   if(document.querySelector(".gutter.drag")) return; // a held gutter sends once, at pointer-up
   views.forEach(v => { if(sid && v.sid !== sid) return; if(v.term){ try{ v.term.refresh(0, v.term.rows - 1); }catch(e){} fitNow(v); } }); }
+// syncSlots tells the host where each native terminal's slot is, and whether an overlay or a zoom animation (held)
+// means the host must hide them. It posts only when the message changed.
+let slotsHeld = false, slotsSent = "";
+function syncSlots(held){
+  if(!NATIVE) return;
+  slotsHeld = !!held;
+  const slots = [], bar = document.querySelector("#asks:not(:empty)"), a = bar && bar.getBoundingClientRect();
+  views.forEach(v => {
+    if(!v.native) return;
+    const r = v.screen.getBoundingClientRect();
+    const under = a && r.left < a.right && a.left < r.right && r.top < a.bottom && a.top < r.bottom; // the ask bar hides only the slots it covers
+    slots.push({id: v.node + "/" + v.name, x: r.x, y: r.y, width: under ? 0 : r.width, height: under ? 0 : r.height});
+  });
+  const msg = {type: "terminalSlots", occluded: slotsHeld || !!document.querySelector(OCCLUDERS), slots};
+  const j = JSON.stringify(msg);
+  if(j === slotsSent) return;
+  slotsSent = j;
+  webkit.messageHandlers.opHost.postMessage(msg);
+}
+if(NATIVE){
+  let raf = 0;
+  const later = () => { if(!raf) raf = requestAnimationFrame(() => { raf = 0; syncSlots(slotsHeld); }); };
+  new MutationObserver(later).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "open", "data-drawer"]});
+  later();
+}
 // fitState reads what the view last told the node, for a view whose slot is detached (a tile).
 function fitState(sid){ const v = views.get(sid); return v && v.fit ? {counted: v.fit.on, cols: v.fit.cols, rows: v.fit.rows, sends: v.fit.sends} : null; }
 document.addEventListener("visibilitychange", () => views.forEach(v => fitNow(v)));
 
-window.OpTerminal = {mount, drop, refocus, active, refit, fitState};
+window.OpTerminal = {mount, drop, refocus, active, refit, fitState, syncSlots};
 })();

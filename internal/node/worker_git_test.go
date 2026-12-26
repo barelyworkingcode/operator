@@ -55,6 +55,8 @@ func TestCloneScriptOK(t *testing.T) {
 	git("-C", src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "one")
 	commit := git("-C", src, "rev-parse", "HEAD")
 	git("clone", "-q", "--bare", src, mirror)
+	git("config", "--global", "--add", "credential.helper", "store")
+	git("config", "--global", "--add", "credential.helper", "osxkeychain")
 	script := strings.ReplaceAll(strings.ReplaceAll(cloneScript, "/mirror", mirror), "/work", work)
 	c := exec.Command("sh", "-c", script, "sh", "fix-1", commit, "git@github.com:acme/x.git", "Acme Dev", "dev@acme.example")
 	c.Env = env
@@ -67,6 +69,7 @@ func TestCloneScriptOK(t *testing.T) {
 		{git("-C", work, "config", "remote.origin.url"), "git@github.com:acme/x.git"},
 		{git("-C", work, "config", "user.name"), "Acme Dev"},
 		{git("-C", work, "config", "user.email"), "dev@acme.example"},
+		{git("config", "--global", "--get-all", "credential.helper"), ""},
 		{git("config", "--global", "credential.https://github.com.helper"), "!op git-credential"},
 		{git("config", "--global", "--get-all", "url.https://github.com/.insteadOf"), "git@github.com:\nssh://git@github.com/"},
 	} {

@@ -61,6 +61,9 @@ func main() {
 	if len(args) > 0 && args[0] == "app-server" {
 		runCodex()
 	}
+	if len(args) > 0 && args[0] == "acp" {
+		runACP()
+	}
 	if i := slices.Index(args, "--mode"); i >= 0 && i+1 < len(args) && args[i+1] == "rpc" {
 		runPi(args)
 	}
@@ -97,11 +100,6 @@ func main() {
 	}
 	initLine["slash_commands"] = slashCommands
 	emit(initLine)
-	for _, typed := range takeTyped(id) {
-		emit(map[string]any{"type": "user", "message": map[string]any{
-			"role": "user", "content": []any{map[string]any{"type": "text", "text": typed}},
-		}})
-	}
 
 	msgs := make(chan string, 1024)
 	go readInput(os.Stdin, args, msgs)
@@ -113,6 +111,7 @@ func main() {
 				open = false
 				break
 			}
+			replayTaken()
 			s.turn(text)
 		case reply := <-bgDone:
 			s.usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
@@ -214,9 +213,21 @@ func parseInts(s string, count int) []int {
 	return out
 }
 
-// readInput turns each user line into a message. With --replay-user-messages
-// the line is written back at once, so a message that arrives during a turn is
-// echoed when it arrives.
+// replays holds the user lines --replay-user-messages writes back, in message order. As the real
+// harness does, a line is written back when its message is taken: at its turn's start or when a held
+// turn folds it in.
+var replays = make(chan []byte, 1024)
+
+// replayTaken writes back the oldest user line not yet replayed, if any.
+func replayTaken() {
+	select {
+	case line := <-replays:
+		write(line)
+	default:
+	}
+}
+
+// readInput turns each user line into a message, queuing its replay with --replay-user-messages.
 func readInput(in io.Reader, args []string, msgs chan<- string) {
 	replay := slices.Contains(args, "--replay-user-messages")
 	eachLine(in, func(line []byte) {
@@ -239,7 +250,7 @@ func readInput(in io.Reader, args []string, msgs chan<- string) {
 		}
 		if json.Unmarshal(line, &m) == nil && m.Type == "user" {
 			if replay {
-				write(append([]byte(strings.TrimRight(string(line), "\r\n")), '\n'))
+				replays <- append([]byte(strings.TrimRight(string(line), "\r\n")), '\n')
 			}
 			raw := contentText(m.Message.Content)
 			text := unwrap(raw)
@@ -334,6 +345,8 @@ type harness struct {
 	ctx *ctxFill
 	// rawResult is the file `standin raw-result` names: its line is the turn's result.
 	rawResult string
+	// holdNotice is the FIFO `standin hold-notice` names: the next turn on a node notice holds on it once.
+	holdNotice string
 	// cacheTier is set by `standin cache <5m|1h|mixed>`: how ctx's cache-create
 	// tokens split by tier. Empty leaves cache_creation out, as an older harness.
 	cacheTier string
@@ -367,6 +380,14 @@ func (h *harness) turn(text string) {
 	waited := false
 	h.usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
 	h.ctx, h.rawResult, h.cacheTier = nil, "", ""
+	if fifo := h.holdNotice; fifo != "" && strings.Contains(text, "notice: ") {
+		h.holdNotice = ""
+		if waitFifo(fifo) {
+			h.endInterrupted("")
+			return
+		}
+		waited = true
+	}
 	for _, c := range commands(text) {
 		switch c.name {
 		case "lines":
@@ -387,6 +408,8 @@ func (h *harness) turn(text string) {
 				return
 			}
 			waited = true
+		case "hold-notice":
+			h.holdNotice = c.arg
 		case "gate":
 			if gate(c.arg) {
 				h.endInterrupted("")
@@ -518,6 +541,7 @@ func (h *harness) turn(text string) {
 			select {
 			case m, ok := <-h.msgs:
 				if ok {
+					replayTaken()
 					reply += " + " + firstLine(m)
 					remember(h.id, firstLine(m))
 				}
@@ -553,6 +577,11 @@ func (h *harness) turn(text string) {
 // finish writes the reply and the turn's result. The spontaneous turn calls it
 // with no message behind it.
 func (h *harness) finish(reply string) {
+	if acpMode {
+		acpChunk(reply)
+		acpEnd("end_turn")
+		return
+	}
 	if codexMode {
 		codexFinish(h, reply)
 		return
@@ -628,6 +657,10 @@ func (h *harness) finish(reply string) {
 // rejected, the notice goes into the conversation, and the result is marked aborted, not failed
 // (PROTOCOL.md, interrupt). toolID is the open call, empty when none is open.
 func (h *harness) endInterrupted(toolID string) {
+	if acpMode {
+		acpEnd("cancelled")
+		return
+	}
 	if codexMode {
 		codexInterrupted()
 		return
@@ -679,6 +712,12 @@ func journal(path string) {
 }
 
 func assistant(block map[string]any) {
+	if acpMode {
+		if text, ok := block["text"].(string); ok {
+			acpChunk(text)
+		}
+		return
+	}
 	if codexMode {
 		codexAssistant(block)
 		return

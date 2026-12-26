@@ -5,7 +5,6 @@ import (
 
 	"barelyworkingcode/operator/internal/project"
 	"barelyworkingcode/operator/internal/protocol"
-	"barelyworkingcode/operator/internal/template"
 	"barelyworkingcode/operator/internal/workers"
 )
 
@@ -22,9 +21,8 @@ func EffectiveWorkerMode(projectWorkers string, peerMode workers.Mode) workers.M
 }
 
 // PeerStartFrame builds an ordinary start request without the project's bindings.
-// With a contained effective mode, the frame carries workers and, when the project names a worker template,
-// the template document loaded from stateDir.
-func PeerStartFrame(stateDir string, p project.Project, mode workers.Mode) (map[string]any, *protocol.Error) {
+// With a contained effective mode, the frame carries workers, the project's env and mcp_project.
+func PeerStartFrame(p project.Project, mode workers.Mode) (map[string]any, *protocol.Error) {
 	if p.Host != "" {
 		return nil, &protocol.Error{Code: protocol.CodeFailed, Message: fmt.Sprintf("project %q runs in a container", p.Name), Hint: "run on that machine: op project launch " + p.Name}
 	}
@@ -42,13 +40,9 @@ func PeerStartFrame(stateDir string, p project.Project, mode workers.Mode) (map[
 	}
 	if mode.Contained() {
 		frame["workers"] = string(mode)
-		if p.WorkerTemplate != "" {
-			frame["worker_template"] = p.WorkerTemplate
-			def, err := template.Load(stateDir, p.WorkerTemplate)
-			if err != nil {
-				return nil, &protocol.Error{Code: protocol.CodeNotFound, Message: fmt.Sprintf("worker template %q: %v", p.WorkerTemplate, err), Hint: "run: op template show " + p.WorkerTemplate}
-			}
-			frame["worker_template_def"] = def
+		frame["mcp_project"] = p.Name
+		if p.Env != nil {
+			frame["env"] = p.Env
 		}
 	}
 	return frame, nil

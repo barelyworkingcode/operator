@@ -185,7 +185,11 @@ type piIn struct {
 	Aborted    bool      `json:"aborted"`
 	Message    piMessage `json:"message"`
 	ToolCallID string    `json:"toolCallId"`
-	Data       struct {
+	Result     struct {
+		Content json.RawMessage `json:"content"`
+	} `json:"result"`
+	IsError bool `json:"isError"`
+	Data    struct {
 		Disposition   string `json:"disposition"`
 		SessionID     string `json:"sessionId"`
 		ThinkingLevel string `json:"thinkingLevel"`
@@ -358,7 +362,9 @@ func (*pi) Entries(line []byte) []Entry {
 			var out []Entry
 			m.walkBlocks(
 				func(t string) { out = append(out, Entry{Kind: "assistant", Text: t, Assets: markdownAssets(t)}) },
-				func(b piBlock, line string) { out = append(out, Entry{Kind: "tool", Text: line, Tool: b.Name}) },
+				func(b piBlock, line string) {
+					out = append(out, Entry{Kind: "tool", Text: line, Tool: b.Name, ID: b.ID})
+				},
 			)
 			if m.StopReason == "error" && m.ErrorMessage != "" {
 				out = append(out, Entry{Kind: "result", Text: m.ErrorMessage})
@@ -367,6 +373,59 @@ func (*pi) Entries(line []byte) []Entry {
 		}
 	}
 	return nil
+}
+
+// Call takes the input from the toolCall block with that id and the output from its tool_execution_end.
+func (*pi) Call(lines [][]byte, id string) (CallDetail, bool) {
+	var d CallDetail
+	found := false
+	for _, line := range lines {
+		var in piIn
+		if json.Unmarshal(line, &in) != nil {
+			continue
+		}
+		switch {
+		case in.Type == "message_end" && in.Message.Role == "assistant" && !found:
+			for _, b := range in.Message.blocks() {
+				if b.Type == "toolCall" && b.ID == id {
+					found, d.Pending = true, true
+					d.Input = claudeCallInput(b.Arguments)
+				}
+			}
+		case in.Type == "tool_execution_end" && in.ToolCallID == id && found:
+			d.Pending = false
+			d.Failed = in.IsError
+			d.Output = resultText(in.Result.Content)
+		}
+	}
+	return d, found
+}
+
+// TerminalLog is pi's own session file, which it writes in its terminal as in rpc mode. The node names a
+// pi conversation at launch, so "*" adopts nothing.
+func (p *pi) TerminalLog(env []string, id string) string {
+	if id == "" || id == "*" {
+		return ""
+	}
+	return firstGlob(filepath.Join(p.Home(env), "agent", "sessions", "*", "*_"+id+".jsonl"))
+}
+
+// TerminalLines copies the user and assistant message entries as the message_end events rpc mode sends.
+func (*pi) TerminalLines(log []byte, after int) ([][]byte, int) {
+	return lineLog(log, after, func(line []byte) []byte {
+		var e struct {
+			Type    string          `json:"type"`
+			Message json.RawMessage `json:"message"`
+		}
+		var m struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(line, &e) != nil || e.Type != "message" || json.Unmarshal(e.Message, &m) != nil || (m.Role != "user" && m.Role != "assistant") {
+			return nil
+		}
+		b, _ := marshal(map[string]any{"type": "message_end", "message": e.Message})
+		return b
+	})
 }
 
 func (p *pi) Caps() Capabilities { return Capabilities{RawSlash: true, LaunchEffort: p.LaunchEffort} }

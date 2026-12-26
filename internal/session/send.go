@@ -24,6 +24,7 @@ type SendParams struct {
 	// Signed is set by the page relay when the owner is signed in with the passkey. The node honours it only from
 	// the page channel.
 	Signed bool `json:"signed,omitempty"`
+	Voice  bool `json:"voice,omitempty"` // dictated and read aloud; honoured only from the operator's page, never read by authz
 }
 
 // reForm is a session as <node>/<session>. Its charset has no quote, space, newline, < > or =, so the value
@@ -48,6 +49,7 @@ type SendResult struct {
 	Queued      bool        `json:"queued,omitempty"`
 	Images      []ImageInfo `json:"images,omitempty"` // what the node stored, in order
 	Topic       string      `json:"topic,omitempty"`  // the topic the node stamped on the message; none when it has none
+	Btw         string      `json:"btw,omitempty"`    // a /btw send: the answer of the fork
 }
 
 // NotRunningHint names the state of a session that cannot take a message and the next command.
@@ -132,19 +134,37 @@ func (m *Manager) send(ctx context.Context, req serve.Request) (any, error) {
 			return nil, notRunning(rec, state, reason)
 		}
 	}
+	if isBtw(rec, p.Text) {
+		return m.btw(ctx, rec, run, p, req, len(imgs) > 0)
+	}
 	if perr := checkRawSlash(rec, p, len(imgs) > 0); perr != nil {
 		return nil, perr
+	}
+	if isRawSlash(rec, p.Text) && strings.Fields(p.Text)[0] == "/clear" && clearsByRestart(rec) {
+		before, err := m.clearByRestart(ctx, rec.Name(), req.Trace, false)
+		if err != nil {
+			return nil, err
+		}
+		return SendResult{
+			Name: rec.Name(), MessageID: rec.nextMessageID(), ReceivedAt: time.Now().UTC(),
+			StateBefore: before, StateAfter: rec.Status().State,
+		}, nil
 	}
 	topicID, err := m.stampTopic(rec, req.Caller, &p)
 	if err != nil {
 		return nil, err
 	}
-	res, err := m.deliverMsg(ctx, rec, run, p.Text, imgs, req, p.Re, topicID, isRawSlash(rec, p.Text))
+	res, err := m.deliverWith(ctx, rec, run, p.Text, imgs, req, p.Re, topicID, isRawSlash(rec, p.Text), false, p.Voice, p.Name)
 	if err != nil {
 		return nil, err
 	}
 	res.Topic = topicID
-	m.afterDeliver(rec, Message{ID: res.MessageID, Text: p.Text, From: req.Caller, Re: p.Re, Topic: topicID}, req.Caller, p.Name)
+	msg := Message{ID: res.MessageID, Text: p.Text, From: req.Caller, Re: p.Re, Topic: topicID, Voice: p.Voice}
+	if isTerminalSession(rec) { // typed keys are never queued, so deliverWith logged no row
+		m.afterDeliver(rec, msg, req.Caller, p.Name)
+	} else {
+		m.afterTaken(rec, msg, req.Caller)
+	}
 	return res, nil
 }
 
@@ -162,15 +182,15 @@ func refuseTerminalImages(name string, req serve.Request) *protocol.Error {
 
 // deliver queues a text for a session and writes it to the harness: the part of send that answer shares.
 func (m *Manager) deliver(ctx context.Context, rec *Record, run Running, text string, req serve.Request) (SendResult, error) {
-	return m.deliverWith(ctx, rec, run, text, nil, req, "", "", false, true)
+	return m.deliverWith(ctx, rec, run, text, nil, req, "", "", false, true, false, "")
 }
 
 // deliverMsg queues text, with a reply link and the topic the node stamped, and writes it to the harness; raw sends it as typed, with no wrapper. A terminal session types the text and ignores both.
-func (m *Manager) deliverMsg(ctx context.Context, rec *Record, run Running, text string, imgs []checkedImage, req serve.Request, re, topicID string, raw bool) (SendResult, error) {
-	return m.deliverWith(ctx, rec, run, text, imgs, req, re, topicID, raw, false)
+func (m *Manager) deliverMsg(ctx context.Context, rec *Record, run Running, text string, imgs []checkedImage, req serve.Request, re, topicID string, raw, voice bool) (SendResult, error) {
+	return m.deliverWith(ctx, rec, run, text, imgs, req, re, topicID, raw, false, voice, "")
 }
 
-func (m *Manager) deliverWith(ctx context.Context, rec *Record, run Running, text string, imgs []checkedImage, req serve.Request, re, topicID string, raw, noNote bool) (SendResult, error) {
+func (m *Manager) deliverWith(ctx context.Context, rec *Record, run Running, text string, imgs []checkedImage, req serve.Request, re, topicID string, raw, noNote, voice bool, logTo string) (SendResult, error) {
 	p := SendParams{Name: rec.Name(), Text: text}
 	if isTerminalSession(rec) {
 		if len(imgs) > 0 {
@@ -189,9 +209,12 @@ func (m *Manager) deliverWith(ctx context.Context, rec *Record, run Running, tex
 	if err := ctx.Err(); err != nil {
 		return SendResult{}, err // the caller left before the message was queued
 	}
-	msg, err := rec.enqueueRaw(p.Text, imgs, req.Caller, m.authorityOf(req.Caller), req.Trace, re, topicID, raw, noNote)
+	msg, err := rec.enqueueRaw(p.Text, imgs, req.Caller, m.authorityOf(req.Caller), req.Trace, re, topicID, raw, noNote, voice)
 	if err != nil {
 		return SendResult{}, failed(err)
+	}
+	if logTo != "" {
+		m.logQueued(rec, msg, req.Caller, logTo)
 	}
 	receipt, err := run.Deliver(ctx, msg)
 	if errors.Is(err, ErrAttached) {
@@ -235,6 +258,11 @@ func (m *Manager) authorityOf(c protocol.Caller) *authz.MessageAuthority {
 // isRawSlash is true for a send to a headless session whose text starts with / at byte zero.
 func isRawSlash(rec *Record, text string) bool {
 	return strings.HasPrefix(text, "/") && !isTerminalSession(rec)
+}
+
+func clearsByRestart(rec *Record) bool {
+	a, ok := adapter.Lookup(rec.Meta().Adapter)
+	return ok && a.Caps().ClearByRestart
 }
 
 // checkRawSlash refuses a slash line the session's harness cannot take as a command, so it is never sent as chat.

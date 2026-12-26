@@ -10,6 +10,8 @@
   const CACHE_CHARS = 4 * 1024 * 1024;
   const RAW_TOKENS = 400; /* sanitiser calls per render; later raw HTML draws as source */
   const SLASHES = "/".repeat(2);
+  /* document.currentScript is set only while this file first runs. */
+  const BASE = document.currentScript && document.currentScript.src ? new URL("markdown/", document.currentScript.src).href : "/static/markdown/";
 
   const TAGS = ("a b blockquote br caption code del details em h1 h2 h3 h4 h5 h6 hr i ins kbd li mark " +
     "ol p pre s strong sub summary sup table tbody td tfoot th thead tr u ul").split(" ");
@@ -271,8 +273,6 @@
   }
 
   function loadLibraries() {
-    const script = document.currentScript;
-    const base = script && script.src ? new URL("markdown/", script.src).href : "/static/markdown/";
     const files = ["markdown-it.umd.min.js", "purify.min.js"];
     let pending = files.length;
     function settled() {
@@ -284,7 +284,7 @@
       s.async = false;
       s.addEventListener("load", settled);
       s.addEventListener("error", settled);
-      s.src = base + file;
+      s.src = BASE + file;
       document.head.appendChild(s);
     });
   }
@@ -301,16 +301,16 @@
   }
 
   /* Counts every node and the deepest element; stops as soon as a limit is passed. */
-  function measure(top) {
+  function measure(top, lim) {
     let nodes = 0;
     const stack = [[top, 0]];
     while (stack.length) {
       const [n, d] = stack.pop();
       for (let c = n.firstChild; c; c = c.nextSibling) {
         nodes += 1;
-        if (nodes > LIMITS.nodes) return "nodes";
+        if (nodes > lim.nodes) return "nodes";
         if (c.nodeType === 1) {
-          if (d + 1 > LIMITS.depth) return "deep";
+          if (d + 1 > lim.depth) return "deep";
           stack.push([c, d + 1]);
         }
       }
@@ -410,13 +410,13 @@
     return root;
   }
 
-  function buildHtml(src) {
+  function buildHtml(src, lim) {
     const env = { rawMemo: new Map(), rawCalls: 0, open: Object.create(null) };
     const out = md.render(src, env);
     const fragment = sanitize(out);
     const root = element("div", { class: "md", "data-md": "html", "data-why": "" });
     root.appendChild(fragment);
-    const over = measure(root);
+    const over = measure(root, lim);
     if (over) return plainRoot(src, over);
     flattenHidden(root);
     decorateLinks(root);
@@ -566,19 +566,130 @@
     return root;
   }
 
-  function render(input) {
+  /* Diagrams. Mermaid loads on the first mermaid fence. Its SVG passes a second sanitiser that knows only SVG,
+     so the Markdown policy never meets SVG and no label reaches the page as HTML. A failed draw leaves the code block. */
+  const DIAGRAM_CACHE = 50; /* a streaming reply is rebuilt on every chunk; a hit redraws before paint */
+  const SECURE_KEYS = ["secure", "securityLevel", "startOnLoad", "maxTextSize", "suppressErrorRendering", "maxEdges",
+    "theme", "themeCSS", "themeVariables", "fontFamily", "altFontFamily", "darkMode", "htmlLabels"];
+  const SVG_POLICY = { USE_PROFILES: { svg: true, svgFilters: true }, FORBID_TAGS: ["image"], RETURN_DOM_FRAGMENT: true };
+  const XLINK = "http://www.w3.org/1999/xlink";
+  const diagrams = new Map();
+  let mermaidLoad = null;
+  let svgPurify = null;
+  let layoutBox = null;
+  let diagramSeq = 0;
+
+  function startMermaid() {
+    const top = document.documentElement;
+    const dark = top.hasAttribute("data-dark") || top.dataset.theme === "contrast";
+    window.mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: "strict",
+      htmlLabels: false,
+      flowchart: { htmlLabels: false },
+      suppressErrorRendering: true,
+      theme: dark ? "dark" : "default",
+      secure: SECURE_KEYS,
+    });
+    svgPurify = window.DOMPurify(window);
+    /* A diagram refers only to its own parts: a link or resource elsewhere is dropped. */
+    svgPurify.addHook("uponSanitizeAttribute", function (node, data) {
+      const name = String(data.attrName).toLowerCase();
+      if ((name === "href" || name === "xlink:href") && String(data.attrValue).charAt(0) !== "#") data.keepAttr = false;
+    });
+    /* Mermaid lays a diagram out in the page before it hands back the markup; it does so in a slot of this hidden box, one per draw. */
+    layoutBox = element("div", { class: "mmdlayout", "aria-hidden": "true" });
+    document.body.appendChild(layoutBox);
+    return window.mermaid;
+  }
+
+  function loadMermaid() {
+    if (!mermaidLoad) {
+      mermaidLoad = new Promise(function (resolve, reject) {
+        const s = document.createElement("script");
+        s.addEventListener("load", function () {
+          try {
+            resolve(startMermaid());
+          } catch (e) {
+            reject(e);
+          }
+        });
+        s.addEventListener("error", reject);
+        s.src = BASE + "mermaid.min.js";
+        document.head.appendChild(s);
+      });
+    }
+    return mermaidLoad;
+  }
+
+  /* A link left without an address keeps only what it holds. */
+  function unwrapLinks(svg) {
+    Array.from(svg.querySelectorAll("a")).forEach(function (a) {
+      if (a.getAttribute("href") || a.getAttributeNS(XLINK, "href")) return;
+      while (a.firstChild) a.parentNode.insertBefore(a.firstChild, a);
+      a.remove();
+    });
+  }
+
+  /* The SVG takes its natural width, so a wide diagram scrolls instead of shrinking to the pane. */
+  async function diagramFor(src) {
+    let svg = diagrams.get(src);
+    if (!svg) {
+      const mermaid = await loadMermaid();
+      diagramSeq += 1;
+      const slot = layoutBox.appendChild(element("div"));
+      let out;
+      try {
+        out = await mermaid.render("opmmd-" + diagramSeq, src, slot);
+      } finally {
+        slot.remove();
+      }
+      svg = svgPurify.sanitize(out.svg, SVG_POLICY).querySelector("svg");
+      if (!svg) throw new Error("no diagram");
+      unwrapLinks(svg);
+      const w = Number((svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/)[2]);
+      if (w > 0) svg.setAttribute("width", String(Math.ceil(w)));
+      svg.style.maxWidth = "";
+      if (diagrams.size >= DIAGRAM_CACHE) diagrams.clear();
+      diagrams.set(src, svg);
+    }
+    return svg.cloneNode(true);
+  }
+
+  async function drawDiagrams(root) {
+    for (const block of root.querySelectorAll('.codeblock[data-lang="mermaid"]')) {
+      const pre = block.querySelector("pre");
+      try {
+        const box = element("div", { class: "diagram" });
+        box.appendChild(await diagramFor(codeText(pre)));
+        block.insertBefore(box, pre);
+        block.dataset.diagram = "drawn";
+      } catch (e) {
+        block.dataset.diagram = "failed";
+      }
+    }
+  }
+
+  function withDiagrams(root) {
+    if (root.querySelector('.codeblock[data-lang="mermaid"]')) drawDiagrams(root);
+    return root;
+  }
+
+  /* opts may raise chars and nodes (maxChars, maxNodes; a file pane); a call with opts skips the cache, which is keyed by source alone. */
+  function render(input, opts) {
     const t0 = performance.now();
     let src = "";
     try {
       src = typeof input === "string" ? input : String(input == null ? "" : input);
       if (state === "loading") return result(plainRoot(src, "loading"), t0);
       if (state !== "ready" || !md || !purify) return result(plainRoot(src, "lib"), t0);
-      if (src.length > LIMITS.chars) return result(plainRoot(src, "big"), t0);
-      const hit = cache.get(src);
-      if (hit) return { root: bind(hit.cloneNode(true)), mode: hit.dataset.md, why: hit.dataset.why, ms: 0 };
-      const root = buildHtml(src);
-      remember(src, root);
-      return result(bind(root.cloneNode(true)), t0);
+      const lim = opts ? { chars: opts.maxChars || LIMITS.chars, nodes: opts.maxNodes || LIMITS.nodes, depth: LIMITS.depth } : LIMITS;
+      if (src.length > lim.chars) return result(plainRoot(src, "big"), t0);
+      const hit = opts ? null : cache.get(src);
+      if (hit) return { root: withDiagrams(bind(hit.cloneNode(true))), mode: hit.dataset.md, why: hit.dataset.why, ms: 0 };
+      const root = buildHtml(src, lim);
+      if (!opts) remember(src, root);
+      return result(withDiagrams(bind(root.cloneNode(true))), t0);
     } catch (e) {
       return result(plainRoot(src, "error"), t0);
     }

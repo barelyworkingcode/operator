@@ -76,11 +76,11 @@ type Host struct {
 	Isolation *Isolation `json:"isolation,omitempty"`
 }
 
-// Isolation is a node's record: Minimum is host, container or vm; Offers maps container and vm to the engine that runs it; Nested enables nested virtualization for cloudhv VMs.
+// Isolation is a node's record: Minimum is host, container or vm; Offers maps container and vm to the engine that runs it. Nested is a retired key kept so old files load; nothing reads it.
 type Isolation struct {
 	Minimum string            `json:"minimum"`
 	Offers  map[string]string `json:"offers"`
-	Nested  bool              `json:"nested,omitempty"`
+	Nested  bool              `json:"nested,omitempty"` // retired
 }
 
 // Validate checks the words of a record: the minimum is host, container or vm, the offers are keyed container or vm and name an engine, and a minimum above host has its engine.
@@ -127,9 +127,10 @@ type Mount struct {
 // FromHost is true for a mount the host added itself, and for one with no origin.
 func (m Mount) FromHost() bool { return m.Origin != OriginTemplate }
 
+// Template and TemplateRevision are read from older files and ignored.
 type Container struct {
-	Template         string  `json:"template"`
-	TemplateRevision string  `json:"template_revision"`
+	Template         string  `json:"template,omitempty"`
+	TemplateRevision string  `json:"template_revision,omitempty"`
 	Image            string  `json:"image"`
 	Lifetime         string  `json:"lifetime"`
 	Volume           string  `json:"volume,omitempty"`
@@ -144,14 +145,18 @@ type Container struct {
 	NodeVolume string `json:"node_volume,omitempty"`
 	// DeviceID is the tailnet's id of the host's device, kept for rm --destroy.
 	DeviceID string `json:"device_id,omitempty"`
+	// PeerID is the tailnet's id of the host's device, however it joined; it names a container worker as a caller.
+	PeerID string `json:"peer_id,omitempty"`
 	// HostKey is the key the host's own doors present to the container's node as the operator; the container holds only its hash. Containers from before it have none.
 	HostKey string `json:"host_key,omitempty"`
-	// Runtime is the container runtime that holds the host's container: docker, apple or krun; "" is docker.
+	// Runtime is the container runtime that holds the host's container: driver:<name>. A retired "docker" or "cloudhv" still loads, and "" reads as "docker".
 	Runtime string `json:"runtime,omitempty"`
 	// Engine is a read-only alias of Runtime: Load moves it into Runtime, so op writes only runtime.
 	Engine string `json:"engine,omitempty"`
 	// Project is the project this host was made for; "" for any other host.
 	Project string `json:"project,omitempty"`
+	// MCPGrants opens Project's MCP grants to every session of the container. Only a start by the chief or the owner sets it.
+	MCPGrants bool `json:"mcp_grants,omitempty"`
 	// Worker marks a container made for one worker session that op may start on demand.
 	Worker bool   `json:"worker,omitempty"`
 	Dir    string `json:"dir,omitempty"`
@@ -163,10 +168,10 @@ type Container struct {
 	Starting bool `json:"starting,omitempty"`
 }
 
-// RuntimeName is the runtime of the host: docker unless the entry says otherwise.
+// RuntimeName is the runtime of the host: "docker", a retired engine, when the entry names none.
 func (c Container) RuntimeName() string {
 	if c.Runtime == "" {
-		return container.Docker
+		return "docker"
 	}
 	return c.Runtime
 }
@@ -412,8 +417,8 @@ func (h Host) validate() error {
 }
 
 func (c Container) validate(name string) error {
-	if c.Template == "" || c.Image == "" {
-		return fmt.Errorf("host %q: container needs template and image", name)
+	if c.Image == "" {
+		return fmt.Errorf("host %q: container needs an image", name)
 	}
 	if c.Lifetime != Persistent && c.Lifetime != Ephemeral {
 		return fmt.Errorf("host %q: lifetime %q is not persistent or ephemeral", name, c.Lifetime)
@@ -421,8 +426,8 @@ func (c Container) validate(name string) error {
 	if c.CPUs < 0 {
 		return fmt.Errorf("host %q: cpus must not be negative", name)
 	}
-	if c.Runtime != "" && !container.Valid(c.Runtime) {
-		return fmt.Errorf("host %q: runtime %q is not %s", name, c.Runtime, strings.Join(container.Known(), ", "))
+	if c.Runtime != "" && !container.Valid(c.Runtime) && !container.Retired(c.Runtime) {
+		return fmt.Errorf("host %q: runtime %q is not driver:<name>", name, c.Runtime)
 	}
 	for _, m := range c.Mounts {
 		switch m.Origin {
@@ -449,6 +454,23 @@ func ValidName(name string) error {
 // KnowsPeer reports whether a row is named name, or reaches it on the tailnet by that name.
 func KnowsPeer(rows []Host, name string) bool {
 	return slices.ContainsFunc(rows, func(h Host) bool { return h.Name == name || h.TailnetName() == name })
+}
+
+// RuntimeKind is how container row h isolates its node: "container" on the engine the local row offers
+// for container, "vm" on the engine it offers for vm, "" when neither
+// names the row's runtime. A start checks that the engine's isolation matches its level, so the level decides.
+func (f File) RuntimeKind(h Host) string {
+	local, _ := f.Find(Local)
+	if h.Container == nil || local.Isolation == nil {
+		return ""
+	}
+	switch h.Container.RuntimeName() {
+	case local.Isolation.Offers["container"]:
+		return "container"
+	case local.Isolation.Offers["vm"]:
+		return "vm"
+	}
+	return ""
 }
 
 func (f File) Find(name string) (Host, bool) {

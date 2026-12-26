@@ -38,7 +38,7 @@ type RecordEntry struct {
 	Tool    string `json:"tool,omitempty"`
 	Outcome string `json:"outcome,omitempty"`
 	Reason  string `json:"reason,omitempty"`
-	Who     string `json:"who,omitempty"` // the caller of a grant change: role and session
+	Who     string `json:"who,omitempty"` // the caller of a grant change or a direct call: role and session
 }
 
 var recordMu sync.Mutex // one line is one write; keep lines whole

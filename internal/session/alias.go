@@ -25,6 +25,48 @@ func (m *Manager) lookupTarget(name string) (*Record, Running, error) {
 	return m.Lookup(rec.Name())
 }
 
+// resolveChiefAlias is the session a request naming ChiefAlias reaches: a session literally named
+// ChiefAlias first, else the live chief, else, when allowEnded, the root chief that ended last (the
+// first name of equal times). Any other name, or no match, comes back unchanged.
+func (m *Manager) resolveChiefAlias(name string, allowEnded bool) string {
+	if name != ChiefAlias {
+		return name
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := m.entry(ChiefAlias); err == nil {
+		return name
+	}
+	if rec := m.liveChiefLocked(); rec != nil {
+		return rec.Name()
+	}
+	if !allowEnded {
+		return name
+	}
+	names, err := m.folderNames()
+	if err != nil {
+		return name
+	}
+	var last *Record
+	for _, n := range names {
+		e, err := m.entry(n)
+		if err != nil {
+			continue
+		}
+		meta, st := e.rec.Meta(), e.rec.Status()
+		if meta.Role != SessionRoleChief || meta.LeadOf != "" || !st.State.Ended() {
+			continue
+		}
+		if last == nil || st.Since.After(last.Status().Since) {
+			last = e.rec
+		}
+	}
+	if last == nil {
+		return name
+	}
+	return last.Name()
+}
+
 // liveChiefLocked is the earliest created session with role operator, not a topic's lead, that has not ended, or nil.
 // The caller holds m.mu.
 func (m *Manager) liveChiefLocked() *Record {

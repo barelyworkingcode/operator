@@ -11,18 +11,50 @@ import (
 	"barelyworkingcode/operator/internal/adapter"
 )
 
-// adoptTerminalConversation stores the conversation a new-session Codex terminal made. Codex
-// chooses the thread id and writes its rollout at the first turn, so the node learns the id by
-// reading CODEX_HOME/sessions after the terminal ends. A terminal that held no turn leaves no rollout.
-func adoptTerminalConversation(rec *Record, a adapter.Adapter, since time.Time) error {
-	if a.Name() != "codex-app-server" || rec.Meta().Conversation != "" || since.IsZero() {
+// adoptTerminalConversation stores the conversation a new-session terminal made, for a tool that
+// chooses its own id and names it only in its headless output. Codex writes its rollout at the first
+// turn, so the node reads CODEX_HOME/sessions after the terminal ends; agy is read from its own logs.
+// A terminal that held no turn leaves no file. An id taken by another session is never adopted.
+func adoptTerminalConversation(rec *Record, a adapter.Adapter, since time.Time, taken func(id string) bool) error {
+	if rec.Meta().Conversation != "" || since.IsZero() {
 		return nil
 	}
-	id := newestRollout(codexHome(), rec.Meta().Dir, since)
+	var id string
+	if a.Name() == "codex-app-server" {
+		id = newestRollout(codexHome(), rec.Meta().Dir, since)
+	} else if tl, ok := a.(adapter.TerminalLogger); ok {
+		id = newestTerminalLog(tl.TerminalLog(os.Environ(), "*"), since, taken)
+	}
 	if id == "" {
 		return nil
 	}
 	return rec.setConversation(id)
+}
+
+// fileClockSlack covers a file time from the kernel's coarse clock, which can read a little before
+// the start time the node took after it started the tool.
+const fileClockSlack = time.Second
+
+// newestTerminalLog is the conversation, not taken, whose log under pattern (one * for the id)
+// changed last, at or after since.
+func newestTerminalLog(pattern string, since time.Time, taken func(id string) bool) string {
+	before, after, ok := strings.Cut(pattern, "*")
+	if !ok {
+		return ""
+	}
+	paths, _ := filepath.Glob(pattern)
+	since = since.Add(-fileClockSlack)
+	var id string
+	var newest time.Time
+	for _, p := range paths {
+		c := strings.TrimSuffix(strings.TrimPrefix(p, before), after)
+		info, err := os.Stat(p)
+		if err != nil || info.ModTime().Before(since) || !info.ModTime().After(newest) || taken(c) {
+			continue
+		}
+		id, newest = c, info.ModTime()
+	}
+	return id
 }
 
 func codexHome() string {

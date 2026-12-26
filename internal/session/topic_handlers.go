@@ -103,10 +103,12 @@ type TopicNewParams struct {
 	Issue    int             `json:"issue,omitempty"`
 	Agent    *agent.Snapshot `json:"agent,omitempty"`
 	Brief    string          `json:"brief,omitempty"`
+	Post     string          `json:"post,omitempty"`
 	Project  string          `json:"project,omitempty"`
 	Tool     string          `json:"tool,omitempty"`
 	Model    string          `json:"model,omitempty"`
 	Effort   string          `json:"effort,omitempty"`
+	Quote    *Quote          `json:"quote,omitempty"`
 }
 
 var workflowForm = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -188,11 +190,25 @@ func (m *Manager) topicNew(ctx context.Context, req serve.Request) (any, error) 
 			Hint:    "pass one model name of letters, digits and . _ : / @ [ ] -, not starting with a dash",
 		}
 	}
-	if hasBrief && (hasWorkflow || hasIssue) {
-		return nil, badParams("--brief and --workflow give the first message twice; use one")
-	}
 	if hasBrief && (len(p.Brief) == 0 || len(p.Brief) > 65536 || !utf8.ValidString(p.Brief)) {
 		return nil, badParams("brief must be valid UTF-8 of 1 to 65536 bytes")
+	}
+	if _, hasQuote := fields["quote"]; hasQuote {
+		if !hasBrief {
+			return nil, badParams("quote requires brief")
+		}
+		q, err := m.checkQuote(p.Quote)
+		if err != nil {
+			return nil, err
+		}
+		p.Quote = q
+	}
+	_, hasPost := fields["post"]
+	if hasPost && (hasBrief || hasWorkflow || hasIssue || hasAgent || p.Join != nil) {
+		return nil, badParams("post cannot be combined with brief, workflow, issue, agent or join")
+	}
+	if hasPost && (len(p.Post) == 0 || len(p.Post) > 65536 || !utf8.ValidString(p.Post)) {
+		return nil, badParams("post must be valid UTF-8 of 1 to 65536 bytes")
 	}
 	if p.Agent != nil {
 		if err := p.Agent.Verify(); err != nil {
@@ -214,7 +230,22 @@ func (m *Manager) topicNew(ctx context.Context, req serve.Request) (any, error) 
 	if err := ValidateTopicBrief(p.Workflow, p.Issue); err != nil {
 		return nil, badParams("%s", err)
 	}
+	// A brief that opens with @<project> binds the topic to that project: a one-node project's worker leads it, any
+	// other project gets a PM that knows it.
 	projectDir := ""
+	if hasBrief && !hasProject && !hasWorkflow && !hasIssue && !hasAgent && !joining {
+		if proj, rest, ok := m.atProject(p.Brief); ok {
+			if p.Quote == nil && !hasTool && !hasModel && !hasEffort && runsDirect(proj) {
+				return m.openDirect(ctx, s, req, p.Title, proj, rest)
+			}
+			p.Project, p.Brief = proj.Name, rest
+			if proj.Scope != project.ScopeGlobal && m.onThisNode(proj) {
+				if projectDir, err = m.resolveProjectDir(proj); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	if hasProject {
 		if err := project.ValidName(p.Project); err != nil {
 			return nil, badParams("%v", err)
@@ -270,7 +301,10 @@ func (m *Manager) topicNew(ctx context.Context, req serve.Request) (any, error) 
 			return nil, topicFailed(err)
 		}
 	}
-	if rec, err = m.leadNewTopic(ctx, s, rec, req.Trace, leadOpts{Agent: p.Agent, Brief: p.Brief, Resolved: &resolved}); err != nil {
+	if hasPost {
+		return m.openPost(ctx, rec, p.Post, req)
+	}
+	if rec, err = m.leadNewTopic(ctx, s, rec, req.Trace, leadOpts{Agent: p.Agent, Brief: p.Brief, Quote: p.Quote, Resolved: &resolved}); err != nil {
 		return nil, err
 	}
 	if p.Join != nil {
@@ -283,6 +317,28 @@ func (m *Manager) topicNew(ctx context.Context, req serve.Request) (any, error) 
 	}
 	m.log("", "topic.new", "info", fmt.Sprintf("topic %s opened", rec.ID), req.Trace, nil)
 	return rec, nil
+}
+
+// checkQuote answers q with From set from its row when q.Text is 1 to 4096 bytes of the text of message row q.N in the
+// log of topic q.Post.
+func (m *Manager) checkQuote(q *Quote) (*Quote, error) {
+	refused := &protocol.Error{
+		Code:    protocol.CodeBadParams,
+		Message: "quote must name a message row of this node's topics and hold 1 to 4096 bytes of its text",
+		Hint:    "select text from one message and quote again",
+	}
+	if q == nil || !topic.ValidID(q.Post) || q.N < 1 || len(q.Text) == 0 || len(q.Text) > 4096 || !utf8.ValidString(q.Text) {
+		return nil, refused
+	}
+	rows, err := topic.OpenLog(m.stateDir()).Read(q.Post, q.N-1, 1)
+	if err != nil || len(rows) != 1 || rows[0].N != q.N || rows[0].Kind != "message" || !strings.Contains(rows[0].Text, q.Text) {
+		return nil, refused
+	}
+	from := rows[0].From
+	if from == "" {
+		from = "operator"
+	}
+	return &Quote{Post: q.Post, N: q.N, From: from, Text: q.Text}, nil
 }
 
 // leadNewTopic gives a topic this call just allocated its PM. A failure closes the topic, so none is left half
@@ -298,16 +354,59 @@ func (m *Manager) leadNewTopic(ctx context.Context, s *topic.Store, rec topic.Re
 	return topic.Record{}, err
 }
 
+// openPost leaves a new topic with no PM and logs the post as its first row; the owner's first send starts the PM.
+// A post that cannot be logged closes the topic.
+func (m *Manager) openPost(ctx context.Context, rec topic.Record, post string, req serve.Request) (topic.Record, error) {
+	ln := topic.Line{Kind: "message", Time: time.Now().UTC(), ID: postID(rec.ID), Text: post, From: "operator", To: "operator", ToSession: "operator"}
+	if req.Caller.Role == protocol.RoleChief {
+		ln.FromSession = m.nodeName() + "/" + req.Caller.Session
+		ln.From = ln.FromSession
+	}
+	if _, err := topic.OpenLog(m.stateDir()).Append(rec.ID, ln); err != nil {
+		if _, cerr := m.closeTopic(ctx, rec.ID, "post failed", false); cerr != nil {
+			m.log("", "topic.done", "error", "cannot close topic "+rec.ID+" after its post failed", req.Trace, cerr)
+		}
+		return topic.Record{}, topicFailed(err)
+	}
+	m.log("", "topic.new", "info", fmt.Sprintf("topic %s opened as a post", rec.ID), req.Trace, nil)
+	return rec, nil
+}
+
+func postID(id string) string { return "post/" + id }
+
+// deliverPost gives a post's new PM the post text as its first message, from the post row's author, before any owner
+// message. A topic with no post row gets nothing.
+func (m *Manager) deliverPost(ctx context.Context, id, lead, trace string) error {
+	post, ok := m.postRow(id)
+	if !ok {
+		return nil
+	}
+	rec, run, err := m.Lookup(lead)
+	if err != nil {
+		return err
+	}
+	author := protocol.Caller{Carrier: "pipe", Role: protocol.RoleOperator, Human: true}
+	if _, name, found := strings.Cut(post.FromSession, "/"); found {
+		author = protocol.Caller{Carrier: "pipe", Role: protocol.RoleChief, Session: name}
+	}
+	if author.Role == protocol.RoleOperator {
+		notePost(rec, post.Text)
+	}
+	_, err = m.deliverMsg(ctx, rec, run, post.Text, nil, serve.Request{Method: "send", Caller: author, Trace: trace}, "", id, false, false)
+	return err
+}
+
 // attachLead starts the PM of rec and records it. A failure leaves the topic open with the lead it had.
 func (m *Manager) attachLead(ctx context.Context, s *topic.Store, rec topic.Record, trace string, o leadOpts) (topic.Record, error) {
 	prior := rec.Lead
 	name, err := m.startLead(ctx, rec, trace, o)
 	if err == nil {
 		var out topic.Record
-		if out, err = s.Update(rec.ID, func(r *topic.Record) { r.Lead = name }); err == nil {
+		if out, err = s.Update(rec.ID, func(r *topic.Record) { r.Lead = name }); err != nil {
+			err = topicFailed(err)
+		} else if err = m.deliverPost(ctx, rec.ID, name, trace); err == nil {
 			return out, nil
 		}
-		err = topicFailed(err)
 		rec.Lead = name
 		if serr := m.stopLead(ctx, rec); serr != nil {
 			m.log(name, "topic.lead", "error", "cannot stop the lead of topic "+rec.ID, trace, serr)

@@ -43,7 +43,6 @@ func cmdRun(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	pkgs := fs.String("pkg", "", "comma-separated packages, such as ./e2e/smoke")
 	inPlace := fs.Bool("in-place", false, "run CLI and wire packages inside this op container")
-	kvm := fs.Bool("kvm", false, "run on this Linux KVM host, outside a container, only the tests of files built -tags kvm")
 	full := fs.Bool("full", false, "packages under e2e/verbs, e2e/journeys, e2e/channel, e2e/page and internal (on --net tailscale: ./e2e/wire)")
 	re := fs.String("run", "", "test name regexp")
 	pl := fs.String("place", "", "docker|apple")
@@ -51,11 +50,11 @@ func cmdRun(args []string) (int, error) {
 	cover := fs.Bool("cover", false, "build op instrumented and write its coverage data to ./cover-<run> on the host (see docs/testing/coverage.md)")
 	pageFlag := fs.Bool("page", false, "op1 serves the page (hidden override; a run with a page package sets it itself)")
 	keep := fs.Bool("keep", false, "leave the box running and print its id (the devices of a tailscale run stay too)")
-	lanes := fs.Int("lanes", 2, "in place: CLI and page packages run on this many fixtures at once (1 to 3)")
+	lanes := fs.Int("lanes", 3, "in place: CLI and page packages run on this many fixtures at once (1 to 3; 3 runs as 2 where it does not fit)")
 	fs.Usage = usage
 	fs.Parse(args)
-	if *inPlace || *kvm {
-		return runInPlace(fs, *pkgs, *full, *re, *netw, *inPlace, *kvm, *lanes)
+	if *inPlace {
+		return runInPlace(fs, *pkgs, *full, *re, *netw, *lanes)
 	}
 	if *netw != "loop" && *netw != "tailscale" {
 		usage()
@@ -147,7 +146,7 @@ func cmdRun(args []string) (int, error) {
 		Keep:     *keep,
 	}, func(box place.Box) error {
 		defer func() { fnEnd = time.Now() }()
-		env := []string{boxPath, "OPTEST_FIXTURE=/t/fixture.json", "OP_RUNTIME=docker"}
+		env := []string{boxPath, "OPTEST_FIXTURE=/t/fixture.json"}
 		if needPage {
 			env = append(env, "OPTEST_BROWSER=/opt/pw")
 		}
@@ -184,7 +183,7 @@ func cmdRun(args []string) (int, error) {
 		var counts testCounts
 		exec1 := func(a []string) error {
 			var code int
-			err := execPhase(&counts, func(w io.Writer) error {
+			err := execPhase(&counts, nil, func(w io.Writer) error {
 				var execErr error
 				code, execErr = box.Exec(ctx, a, env, nil, w, os.Stderr)
 				return execErr
@@ -308,26 +307,6 @@ func lastTests(pkg string) []string {
 	return out
 }
 
-// kvmBuild marks a test file built only with -tags kvm: it needs a KVM host, not a container engine.
-var kvmBuild = regexp.MustCompile(`(?m)^//go:build kvm\s*$`)
-
-// kvmTests lists the tests of pkg's files built only with -tags kvm.
-func kvmTests(pkg string) []string {
-	dir := strings.TrimPrefix(pkg, "barelyworkingcode/operator/")
-	files, _ := filepath.Glob(filepath.Join(dir, "*_test.go"))
-	var names []string
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil || !kvmBuild.Match(b) {
-			continue
-		}
-		for _, m := range testFunc.FindAllStringSubmatch(string(b), -1) {
-			names = append(names, m[1])
-		}
-	}
-	return names
-}
-
 func finish(ctx context.Context, pass, fail, skip, npkg int, up, tests, down, phaseLine string, err error) (int, error) {
 	if phaseLine != "" {
 		phaseLine = " " + phaseLine
@@ -366,10 +345,9 @@ func expandPkgs(in []string, lenient bool) ([]string, error) {
 	return out, nil
 }
 
-// job is one package to test: its --run pattern and the build tags of its test binary.
+// job is one package to test and its --run pattern.
 type job struct {
 	pkg, re string
-	tags    string // build tags of the test binary; "kvm" on a KVM host
 }
 
 // hostJobs runs the lint here (it reads the git tree) and returns the rest for the box.
@@ -422,9 +400,6 @@ func compileTests(ctx context.Context, tests string, jobs []job) ([]string, erro
 				pkg := j.pkg
 				name := fmt.Sprintf("%d.test", i)
 				args := []string{"test", "-c", "-o", filepath.Join(tests, name)}
-				if j.tags != "" {
-					args = append(args, "-tags", j.tags)
-				}
 				c := exec.CommandContext(pctx, "go", append(args, pkg)...)
 				c.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
 				c.Stdout, c.Stderr = os.Stderr, os.Stderr
@@ -519,12 +494,17 @@ func (c *testCounts) bumpFail() {
 
 // execPhase streams stdout from run through scanTests, updating counts, and returns any error
 // from run or the scanner.
-func execPhase(counts *testCounts, run func(stdout io.Writer) error) error {
+func execPhase(counts *testCounts, hook func(string), run func(stdout io.Writer) error) error {
 	pr, pw := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
 		defer pr.Close()
-		done <- scanTests(pr, counts.count)
+		done <- scanTests(pr, func(line string) {
+			counts.count(line)
+			if hook != nil {
+				hook(line)
+			}
+		})
 	}()
 	runErr := run(pw)
 	_ = pw.Close()

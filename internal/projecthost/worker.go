@@ -12,20 +12,10 @@ import (
 	"barelyworkingcode/operator/internal/hosts"
 	"barelyworkingcode/operator/internal/mount"
 	"barelyworkingcode/operator/internal/project"
-	"barelyworkingcode/operator/internal/template"
-	"barelyworkingcode/operator/internal/workers"
 )
 
 // MirrorMount is where the read-only bare mirror sits in a worker's container.
 const MirrorMount = "/mirror"
-
-const workerTemplate = "worker"
-
-// Worker defaults, for a template that sets neither.
-const (
-	workerCPUs   = 4
-	workerMemory = "2g"
-)
 
 var keyChars = regexp.MustCompile(`[^a-z0-9-]+`)
 
@@ -43,53 +33,30 @@ func WorkerKey(projects []project.Project, resolvedDir string) string {
 	return strings.Trim(base+"-"+hex.EncodeToString(sum[:])[:6], "-")
 }
 
-func WorkerTemplate(projects []project.Project, resolvedDir string, set workers.Setting) string {
-	return WorkerTemplateFor(projects, "", resolvedDir, set)
-}
-
-// WorkerTemplateFor picks the worker template: the explicit project's worker_template first,
-// then the folder match's, then the node's workers.json template, then the built-in worker template.
-func WorkerTemplateFor(projects []project.Project, name, resolvedDir string, set workers.Setting) string {
-	file := project.File{Projects: projects}
-	if name != "" {
-		if p, ok := file.Find(name); ok && p.WorkerTemplate != "" {
-			return p.WorkerTemplate
-		}
-	}
-	if resolvedDir != "" {
-		home, _ := os.UserHomeDir()
-		if p, ok := file.ForDir(home, resolvedDir); ok && p.WorkerTemplate != "" {
-			return p.WorkerTemplate
-		}
-	}
-	if set.Template != "" {
-		return set.Template
-	}
-	return workerTemplate
-}
-
 // WorkerOptions are the inputs of WorkerSpec.
 type WorkerOptions struct {
-	Dir                 string
-	Key, Host           string // project key, worker host name
-	Template            template.Template
-	Image, Rev, Runtime string // runtime: the engine name the row records
-	Mirror              string // host path of the bare mirror
-	Cache               string // a volume name, a host folder, or "" for none
-	Home                string // the image user's home in the container, e.g. /home/dev
-	Topic, Node         string // topic the container serves and the node that made it; "" sets no label
-	NodeID              string // the id of the node that made it; labels the container
+	Dir            string
+	Key, Host      string // project key, worker host name
+	CPUs           int    // 0 = project.DefaultEnvCPUs
+	Memory         string // "" = project.DefaultEnvMemory
+	Image, Runtime string // runtime: the engine name the row records
+	Mirror         string // host path of the bare mirror
+	Mount          string // host folder bound read-write at Work; "" = the worker clones the mirror
+	Cache          string // a volume name, a host folder, or "" for none
+	Home           string // the image user's home in the container, e.g. /home/dev
+	Topic, Node    string // topic the container serves and the node that made it; "" sets no label
+	NodeID         string // the id of the node that made it; labels the container
 }
 
 // WorkerSpec is the host row and create spec of one worker's container. It holds no environment
 // variable but TZ, no port and no label but the project key, topic, node and node id, so a secret has no way in.
 func WorkerSpec(o WorkerOptions) (hosts.Host, container.CreateSpec) {
-	cpus, mem := o.Template.CPUs, o.Template.Memory
+	cpus, mem := o.CPUs, o.Memory
 	if cpus == 0 {
-		cpus = workerCPUs
+		cpus = project.DefaultEnvCPUs
 	}
 	if mem == "" {
-		mem = workerMemory
+		mem = project.DefaultEnvMemory
 	}
 	cacheTarget := o.Home + "/.cache"
 	var mounts []container.Mount
@@ -97,6 +64,10 @@ func WorkerSpec(o WorkerOptions) (hosts.Host, container.CreateSpec) {
 	if o.Mirror != "" {
 		mounts = append(mounts, container.Mount{Source: o.Mirror, Target: MirrorMount, ReadOnly: true})
 		rowMounts = append(rowMounts, hosts.Mount{Mount: mount.Mount{Source: o.Mirror, Target: MirrorMount, Mode: "ro"}, Origin: hosts.OriginHost})
+	}
+	if o.Mount != "" {
+		mounts = append(mounts, container.Mount{Source: o.Mount, Target: Work})
+		rowMounts = append(rowMounts, hosts.Mount{Mount: mount.Mount{Source: o.Mount, Target: Work, Mode: "rw"}, Origin: hosts.OriginHost})
 	}
 	if o.Cache != "" {
 		mounts = append(mounts, storageMount(o.Cache, cacheTarget))
@@ -114,7 +85,7 @@ func WorkerSpec(o WorkerOptions) (hosts.Host, container.CreateSpec) {
 	return hardenedSpec(
 		o.Host,
 		&hosts.Container{
-			Template: o.Template.Name, TemplateRevision: o.Rev, Image: o.Image, Lifetime: hosts.Persistent,
+			Image: o.Image, Lifetime: hosts.Persistent,
 			CPUs: cpus, Memory: mem, Mounts: rowMounts, Runtime: o.Runtime, Project: o.Key, Worker: true,
 			Dir: o.Dir, Topic: o.Topic,
 		},
@@ -122,6 +93,30 @@ func WorkerSpec(o WorkerOptions) (hosts.Host, container.CreateSpec) {
 		labels,
 		false,
 	)
+}
+
+// WorkMount is the host folder bound at Work in h's container, or "".
+func WorkMount(h hosts.Host) string {
+	for _, m := range h.Container.Mounts {
+		if m.Target == Work {
+			return m.Source
+		}
+	}
+	return ""
+}
+
+// MountedBy finds a worker other than skip whose container can write dir. Host git must not run there: it obeys
+// the .git/config the container can write.
+func MountedBy(file hosts.File, dir, skip string) (hosts.Host, bool) {
+	for _, h := range file.Hosts {
+		if dir == "" || h.Name == skip || h.Container == nil || !h.Container.Worker {
+			continue
+		}
+		if m := WorkMount(h); m != "" && within(dir, m) {
+			return h, true
+		}
+	}
+	return hosts.Host{}, false
 }
 
 // storageMount mounts a worker's cache: a host folder when source is a path, else the engine's volume of that name.

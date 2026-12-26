@@ -5,16 +5,20 @@ import (
 	"barelyworkingcode/operator/internal/cli/link"
 	"barelyworkingcode/operator/internal/cli/mockup"
 
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,7 +34,7 @@ func Verb(deps base.Deps) base.Verb {
 	return base.Verb{
 		Name:    "page",
 		Summary: "get the link to this node's page, and open it",
-		Usage:   "op page link|focus|apps|mockup",
+		Usage:   "op page link|focus|apps|counts|mockup|open",
 		Subs: []base.Verb{
 			{
 				Name:    "link",
@@ -52,15 +56,23 @@ func Verb(deps base.Deps) base.Verb {
 			},
 			{
 				Name:    "apps",
-				Summary: "chief only: list the paired native apps, or remove one",
+				Summary: "chief only: list the paired native apps and their push registrations, or remove one",
 				Usage:   "op page apps [--json] | op page apps rm <id> [--json]",
 				Args: []base.Arg{
 					{Name: "rm", Summary: "the word rm, to remove an app"},
-					{Name: "id", Summary: "the app id from op page apps, with rm"},
+					{Name: "id", Summary: "the app or push id from op page apps, with rm"},
 				},
 				Handler: pageApps(deps),
 			},
+			{
+				Name:    "counts",
+				Summary: "print how often each screen and feature of the page and the app was used, highest first",
+				Usage:   "op page counts [--days <n>] [--json]",
+				Flags:   []base.Flag{{Name: "--days", Value: "n", Summary: "the last n days, today included; default 7"}},
+				Handler: pageCounts(deps),
+			},
 			mockup.Verb(deps),
+			openVerb(deps),
 		},
 	}
 }
@@ -295,8 +307,18 @@ type appDevice struct {
 	CreatedAt string `json:"created_at"`
 }
 
+type appPush struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Device    string `json:"device"`
+	NodeID    string `json:"node_id"`
+	Env       string `json:"env"`
+	CreatedAt string `json:"created_at"`
+}
+
 type appsResult struct {
 	Apps []appDevice `json:"apps"`
+	Push []appPush   `json:"push"`
 }
 
 func pageApps(deps base.Deps) func(base.Call) (base.Result, error) {
@@ -308,13 +330,17 @@ func pageApps(deps base.Deps) func(base.Call) (base.Result, error) {
 		if err := link.CallNode(deps, hosts.Local, c.Trace, "page.apps", struct{}{}, &res); err != nil {
 			return base.Result{}, err
 		}
-		if len(res.Apps) == 0 {
+		if len(res.Apps) == 0 && len(res.Push) == 0 {
 			return base.Result{Text: "no paired apps\n", Data: res}, nil
 		}
 		var b strings.Builder
 		for _, a := range res.Apps {
 			created, _, _ := strings.Cut(a.CreatedAt, "T")
 			fmt.Fprintf(&b, "%s  %s  %s  created %s\n", a.ID, a.Label, a.Device, created)
+		}
+		for _, p := range res.Push {
+			created, _, _ := strings.Cut(p.CreatedAt, "T")
+			fmt.Fprintf(&b, "%s  %s  %s  push %s  registered %s\n", p.ID, p.Label, p.Device, p.Env, created)
 		}
 		return base.Result{Text: b.String(), Data: res}, nil
 	}
@@ -332,5 +358,105 @@ func pageAppsRm(deps base.Deps) func(base.Call) (base.Result, error) {
 			return base.Result{}, err
 		}
 		return base.Result{Text: "removed " + res.Removed + "\n", Data: res}, nil
+	}
+}
+
+func pageCounts(deps base.Deps) func(base.Call) (base.Result, error) {
+	return func(c base.Call) (base.Result, error) {
+		days := 7
+		if v, ok := c.Flags["--days"]; ok {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return base.Result{}, base.Usage("run: op page counts --days 7", "--days %q is not a whole number above zero", v)
+			}
+			days = n
+		}
+		res, err := page.ReadCounts(deps.StateDir, days, time.Now())
+		if err != nil {
+			return base.Result{}, base.Failed("check ~/.op/counts.json", "read the counts: %v", err)
+		}
+		highestFirst(res.Counts)
+		if len(res.Counts) == 0 {
+			return base.Result{Text: "no counts\n", Data: res}, nil
+		}
+		var sums []page.CountRow
+		for _, row := range res.Counts {
+			i := slices.IndexFunc(sums, func(s page.CountRow) bool { return s.Name == row.Name && s.Client == row.Client })
+			if i < 0 {
+				sums = append(sums, row)
+				continue
+			}
+			sums[i].N += row.N
+		}
+		highestFirst(sums)
+		var b strings.Builder
+		for _, s := range sums {
+			fmt.Fprintf(&b, "%s  %s  %d\n", s.Name, s.Client, s.N)
+		}
+		return base.Result{Text: b.String(), Data: res}, nil
+	}
+}
+
+func highestFirst(rows []page.CountRow) {
+	slices.SortFunc(rows, func(a, b page.CountRow) int {
+		return cmp.Or(cmp.Compare(b.N, a.N), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Client, b.Client), cmp.Compare(b.Day, a.Day))
+	})
+}
+
+func openVerb(deps base.Deps) base.Verb {
+	return base.Verb{
+		Name:    "open",
+		Summary: "operator and root chief only: open a read-only file from this node or a mesh peer as a pane on every open page",
+		Usage:   "op page open [<node>:]<path> [--json]",
+		Args:    []base.Arg{{Name: "path", Summary: "[<node>:]<path>; a leading ~ is the home folder of that node; a relative path is read against the working directory", Required: true}},
+		Handler: pageOpen(deps),
+	}
+}
+
+// SplitFileTarget separates a leading node name from the path. A prefix with a slash, or a Windows drive letter, is part of the path.
+func SplitFileTarget(arg string) (host, path string) {
+	prefix, rest, ok := strings.Cut(arg, ":")
+	if !ok || prefix == "" || strings.ContainsAny(prefix, `/\`) {
+		return hosts.Local, arg
+	}
+	if len(prefix) == 1 && (prefix[0]|0x20 >= 'a' && prefix[0]|0x20 <= 'z') && (strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, `\`)) {
+		return hosts.Local, arg
+	}
+	return prefix, rest
+}
+
+func pageOpen(deps base.Deps) func(base.Call) (base.Result, error) {
+	return func(c base.Call) (base.Result, error) {
+		if len(c.Args) != 1 || c.Args[0] == "" {
+			return base.Result{}, base.Usage("run: op page open [<node>:]<path>", "pass one file path")
+		}
+		host, path := SplitFileTarget(c.Args[0])
+		if path == "" {
+			return base.Result{}, base.Usage("run: op page open [<node>:]<path>", "pass one file path")
+		}
+		if host == hosts.Local && !strings.HasPrefix(path, "~") && !filepath.IsAbs(path) {
+			abs, err := filepath.Abs(path)
+			if err != nil {
+				return base.Result{}, base.Failed("pass an absolute path", "resolve %s: %v", path, err)
+			}
+			path = abs
+		}
+		var res page.FileOpenResult
+		if err := link.CallNode(deps, hosts.Local, c.Trace, "page.open", page.FileOpenParams{Host: host, Path: path}, &res); err != nil {
+			var be *base.Error
+			if errors.As(err, &be) && be.Code == base.CodeNotFound {
+				be.Code, be.Wire = base.CodeFailed, "not_found"
+			}
+			return base.Result{}, err
+		}
+		where := res.Path
+		if res.Host != hosts.Local {
+			where = res.Host + ":" + res.Path
+		}
+		text := fmt.Sprintf("opened %s on the page\n", where)
+		if res.Viewers == 0 {
+			text = fmt.Sprintf("registered %s; no page is open yet: run op page link --open\n", where)
+		}
+		return base.Result{Text: text, Data: res}, nil
 	}
 }

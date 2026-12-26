@@ -1,4 +1,0 @@
-docker rm --force -v -- <pre>-own
-docker volume rm -- <pre>-vol
-docker volume rm -- op-history-<pre>-old
-docker image rm -- sha256:<hex>
